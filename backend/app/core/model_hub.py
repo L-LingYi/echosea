@@ -605,6 +605,7 @@ class ModelHubService:
         if not providers:
             return None
         for provider in self._order_providers_with_cooldown(providers):
+            t0 = time.perf_counter()
             try:
                 api_key = decrypt_secret(provider.api_key_enc, self.master_key)
                 url = f"{provider.base_url.rstrip('/')}/embeddings"
@@ -621,6 +622,12 @@ class ModelHubService:
                 data = resp.json()
                 emb = ((data.get("data") or [{}])[0]).get("embedding")
                 if isinstance(emb, list) and emb:
+                    ms = int((time.perf_counter() - t0) * 1000)
+                    self.clear_cooldown(provider.id)
+                    provider.last_health_status = "healthy"
+                    provider.last_health_ms = ms
+                    provider.last_checked_at = datetime.now(timezone.utc)
+                    await session.flush()
                     return [float(x) for x in emb]
             except Exception as exc:
                 logger.debug("Embedding call skipped/failed for %s: %s", provider.name, exc)
@@ -644,6 +651,22 @@ class ModelHubService:
                 else:
                     res = await self._call_typesafe_systemone(provider, api_key, "ping", q)
                 reply = str(res.get("answers", res))[:80]
+            elif provider.slot == "embedding":
+                url = f"{provider.base_url.rstrip('/')}/embeddings"
+                headers = {"Content-Type": "application/json"}
+                if api_key:
+                    headers["Authorization"] = f"Bearer {api_key}"
+                resp = await self._http_client.post(
+                    url,
+                    headers=headers,
+                    json={"model": provider.model_name, "input": "ping"},
+                    timeout=min(10.0, float(provider.timeout_seconds)),
+                )
+                resp.raise_for_status()
+                emb = ((resp.json().get("data") or [{}])[0]).get("embedding") or []
+                if not isinstance(emb, list) or not emb:
+                    raise RuntimeError("Embedding probe returned empty vector")
+                reply = f"embedding_dim={len(emb)}"
             elif self._http_caller is not None:
                 res = await self._http_caller(provider, api_key, [{"role": "user", "content": "ping"}], 0.0, 16)
                 reply = res.get("choices", [{}])[0].get("message", {}).get("content", "ok")

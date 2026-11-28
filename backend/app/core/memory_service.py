@@ -71,6 +71,32 @@ class MemoryService:
         await session.flush()
         return len(msgs)
 
+    _AMBIENT_STOPWORDS = frozenset(
+        {
+            "什么", "怎么", "这个", "那个", "不是", "可以", "应该", "就是", "还是", "觉得",
+            "因为", "所以", "如果", "真的", "大家", "自己", "我们", "你们", "他们", "没有",
+            "知道", "现在", "今天", "明天", "昨天", "一下", "有点", "确实", "哈哈", "哈哈哈",
+            "表情", "图片", "表情包", "qq表情", "http", "https", "www", "com", "cn",
+        }
+    )
+
+    @classmethod
+    def _extract_ambient_topics(cls, lines: list[str], max_topics: int = 5) -> list[str]:
+        from collections import Counter
+
+        counts: Counter[str] = Counter()
+        for ln in lines:
+            # Strip sender prefix and media bracket placeholders
+            body = ln.split(":", 1)[1] if ":" in ln else ln
+            body = re.sub(r"\[[^\]]{1,60}\]", " ", body).lower()
+            line_tokens = set(re.findall(r"[a-z0-9_]{2,12}|[\u4e00-\u9fff]{2,6}", body))
+            for tok in line_tokens:
+                if tok in cls._AMBIENT_STOPWORDS or tok.isdigit():
+                    continue
+                counts[tok] += 1
+        topics = [tok for tok, cnt in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])) if cnt >= 2]
+        return topics[:max_topics]
+
     async def build_ambient_summary(
         self,
         session: AsyncSession,
@@ -98,16 +124,33 @@ class MemoryService:
             return None
 
         participants = sorted({m.sender_qq for m in msgs if m.gatekeeper_decision != "bot_reply"})
-        lines = [f"{m.sender_display_name}: {m.raw_text}" for m in msgs if m.raw_text.strip()]
+        url_desc_map = await MultimodalService.resolve_media_hints_map(session, [m.media_meta for m in msgs])
+        lines: list[str] = []
+        for m in msgs:
+            txt_part = (m.raw_text or "").strip()
+            media_part = MultimodalService.format_media_placeholder(m.media_meta, url_desc_map)
+            combined = " ".join(p for p in (txt_part, media_part) if p)
+            if combined:
+                lines.append(f"{m.sender_display_name}: {combined}")
         if not lines:
             return None
 
+        topics = self._extract_ambient_topics(lines, max_topics=5)
         if summarizer is not None:
             summary_text = await summarizer(lines)
         else:
             # Deterministic lightweight extractive summary when no reflection LLM is configured
-            snippet = " | ".join(lines[-8:])
-            summary_text = f"近{hours}小时群内共 {len(msgs)} 条消息，活跃 {len(participants)} 人。近期讨论片段：{snippet[:420]}"
+            snippet_parts: list[str] = []
+            char_budget = 0
+            for item in reversed(lines[-8:]):
+                clipped = item[:80]
+                if snippet_parts and char_budget + len(clipped) + 3 > 300:
+                    break
+                snippet_parts.append(clipped)
+                char_budget += len(clipped) + 3
+            snippet = " | ".join(reversed(snippet_parts))
+            topic_prefix = f"热点词：{'、'.join(topics)}。" if topics else ""
+            summary_text = f"近{hours}小时群内共 {len(msgs)} 条消息，活跃 {len(participants)} 人。{topic_prefix}近期讨论片段：{snippet}"
 
         summary = AmbientSummary(
             group_id=group_id,
@@ -115,7 +158,7 @@ class MemoryService:
             window_end=msgs[-1].created_at,
             summary_text=summary_text,
             active_participants=participants,
-            topics=[],
+            topics=topics,
             message_count=len(msgs),
         )
         session.add(summary)
@@ -201,7 +244,17 @@ class MemoryService:
         for rank, (idx, *_) in enumerate(sorted(scored, key=lambda x: x[4], reverse=True), start=1):
             rrf[idx] += 0.6 / (k + rank)
 
+        relevant_flags = [
+            (s[1] > 0.0) or (s[2] >= 0.38) or bool(candidates[s[0]].is_anniversary)
+            for s in scored
+        ]
         ranked_indices = sorted(range(len(candidates)), key=lambda i: rrf[i], reverse=True)
+        if q_tokens or query_embedding or pg_vec_sims:
+            relevant_indices = [i for i in ranked_indices if relevant_flags[i]]
+            if relevant_indices:
+                return [candidates[i] for i in relevant_indices[:limit]]
+            high_importance = [i for i in ranked_indices if float(candidates[i].importance or 0.0) >= 0.65]
+            return [candidates[i] for i in high_importance[: min(limit, 2)]]
         return [candidates[i] for i in ranked_indices[:limit]]
 
     async def reinforce_episodes(self, session: AsyncSession, episode_ids: list[int]) -> int:
@@ -308,19 +361,21 @@ class MemoryService:
             )
             group_bridge_msgs = list(reversed((await session.execute(bridge_stmt)).scalars().all()))
 
-        # L2 Ambient Rolling Summaries (group only)
+        # L2 Ambient Rolling Summaries (group only, bounded to last 24h)
         ambient_summaries: list[str] = []
         if scene == "group" and group_id is not None:
+            amb_cutoff = datetime.now(timezone.utc) - timedelta(hours=24)
             amb_stmt = (
                 select(AmbientSummary)
-                .where(AmbientSummary.group_id == group_id)
+                .where(AmbientSummary.group_id == group_id, AmbientSummary.window_end >= amb_cutoff)
                 .order_by(AmbientSummary.window_end.desc())
-                .limit(3)
+                .limit(2)
             )
             ambient_summaries = [s.summary_text for s in (await session.execute(amb_stmt)).scalars().all()]
 
         # L3 Episodic Memory (SQL-enforced semi-isolation + optional Hybrid FTS/Vector/RRF recall, excludes archived!)
-        ep_limit = 8 if scene == "group" else 10
+        clean_query = (query_text or "").strip()
+        ep_limit = (4 if scene == "group" else 6) if (clean_query or query_embedding) else (2 if scene == "group" else 4)
         iso_filter = (
             and_(
                 MemoryEpisode.is_archived.is_(False),
@@ -336,7 +391,6 @@ class MemoryService:
                 ),
             )
         )
-        clean_query = (query_text or "").strip()
         recall_mode = "default"
         candidate_count = 0
         if clean_query or query_embedding:

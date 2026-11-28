@@ -75,7 +75,7 @@ class StickerService:
                             "SELECT tag FROM ("
                             "  SELECT jsonb_array_elements_text(emotion_tags::jsonb) AS tag "
                             "  FROM sticker_assets WHERE status = 'approved'"
-                            ") t GROUP BY tag ORDER BY count(*) DESC LIMIT :lim"
+                            ") t GROUP BY tag ORDER BY count(*) DESC, tag ASC LIMIT :lim"
                         ),
                         {"lim": limit},
                     )
@@ -95,7 +95,7 @@ class StickerService:
                         t_str = str(t).strip()
                         if t_str:
                             counts[t_str] += 1
-                tags = [t for t, _ in counts.most_common(limit)]
+                tags = [t for t, _ in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[:limit]]
         except Exception as exc:
             logger.debug("get_top_approved_tags failed: %s", exc)
         if tags:
@@ -325,8 +325,9 @@ class StickerService:
         if model_hub is not None and (context_blob or vis_desc):
             import json as _json
             prompt_parts = [
-                "根据下面表情包的画面内容以及群友发它前后的聊天上下文，总结这张表情包的适用情绪标签(2-4个简短中文词)和你对它使用场景的理解(30字以内)。",
-                '仅输出 JSON：{"emotion_tags":["无语","吐槽"],"context_hint":"群友遇到离谱或踩坑时用来表达崩溃无语"}',
+                "根据下面表情包的画面内容以及群友发它前后的聊天上下文，总结这张表情包的适用情绪标签(2-4个简短中文词)和使用场景(30字以内)。"
+                "必须以【图片画面摘要】表达的表情、动作和图上配字为主要依据，【群聊上下文】仅作辅助参考，切勿被无关前文话题带偏。",
+                '仅输出 JSON：{"emotion_tags":["无语","吐槽"],"context_hint":"遇到离谱发言或卖萌撒娇时使用"}',
             ]
             if vis_desc:
                 prompt_parts.append(f"图片画面摘要：{vis_desc}")

@@ -542,18 +542,43 @@ class ReflectionService:
         llm_extracted: dict[str, Any],
         group_id: int | None,
     ) -> int:
+        active_persona = (
+            await session.execute(select(PersonaVersion).where(PersonaVersion.is_active.is_(True)).limit(1))
+        ).scalar_one_or_none()
+        excluded_phrases: set[str] = set()
+        if active_persona is not None:
+            for name in [active_persona.bot_name, *(active_persona.aliases or [])]:
+                clean_name = str(name or "").strip().lower()
+                if clean_name:
+                    excluded_phrases.add(clean_name)
+
+        def _is_valid_slang(phrase: str) -> bool:
+            if not (2 <= len(phrase) <= 10):
+                return False
+            if phrase.lower() in excluded_phrases:
+                return False
+            if not re.search(r"[\u4e00-\u9fffA-Za-z0-9]", phrase):
+                return False
+            return True
+
         slang_counter: Counter[tuple[int, str]] = Counter()
+        slang_meanings: dict[tuple[int, str], str] = {}
         for m in msgs:
             if m.scene == "group" and m.group_id and m.gatekeeper_decision != "bot_reply":
                 for match in SLANG_PATTERN.finditer(m.raw_text):
                     phrase = (match.group(1) or match.group(2) or "").strip()
-                    if phrase:
+                    if _is_valid_slang(phrase):
                         slang_counter[(m.group_id, phrase)] += 1
         for item in llm_extracted.get("slang_candidates", []):
+            if not isinstance(item, dict):
+                continue
             gid = int(item.get("group_id") or group_id or 0)
             phrase = str(item.get("phrase", "")).strip()
-            if gid and phrase:
+            meaning = str(item.get("meaning") or "").strip()[:80]
+            if gid and _is_valid_slang(phrase):
                 slang_counter[(gid, phrase)] += 2
+                if meaning:
+                    slang_meanings[(gid, phrase)] = meaning
 
         slang_discovered = 0
         for (gid, phrase), count in slang_counter.items():
@@ -561,12 +586,13 @@ class ReflectionService:
                 continue
             ex_stmt = select(GroupExpression).where(GroupExpression.group_id == gid, GroupExpression.phrase == phrase)
             ex = (await session.execute(ex_stmt)).scalar_one_or_none()
+            meaning = slang_meanings.get((gid, phrase)) or "离线反思自动发现（待审核）"
             if ex is None:
                 session.add(
                     GroupExpression(
                         group_id=gid,
                         phrase=phrase,
-                        meaning="离线反思自动发现（待审核）",
+                        meaning=meaning,
                         status="pending",
                         usage_count=count,
                     )
@@ -574,6 +600,8 @@ class ReflectionService:
                 slang_discovered += 1
             else:
                 ex.usage_count += count
+                if ex.meaning == "离线反思自动发现（待审核）" and slang_meanings.get((gid, phrase)):
+                    ex.meaning = slang_meanings[(gid, phrase)]
         return slang_discovered
 
     async def _extract_episodes(
@@ -795,18 +823,40 @@ class ReflectionService:
         }
 
     async def _record_persona_advices(self, session: AsyncSession, llm_extracted: dict[str, Any]) -> int:
+        existing_rows = (
+            await session.execute(
+                select(EvolutionSuggestion).where(
+                    EvolutionSuggestion.suggestion_type == "persona_advice",
+                    EvolutionSuggestion.status.in_(("pending", "approved")),
+                )
+            )
+        ).scalars().all()
+        seen_titles = {str(r.title or "").strip().lower() for r in existing_rows if r.title}
+        seen_advices = {
+            str((r.content_json or {}).get("advice") or "").strip().lower()
+            for r in existing_rows
+            if isinstance(r.content_json, dict) and r.content_json.get("advice")
+        }
+
         created = 0
         for adv in llm_extracted.get("persona_advices", []):
+            if created >= 2:
+                break
             if not isinstance(adv, dict):
                 continue
             advice_text = str(adv.get("advice") or adv.get("suggestion") or "").strip()
             if not advice_text:
                 continue
+            title = str(adv.get("title") or "人设微调建议（待人工审批）").strip()[:180]
+            if title.lower() in seen_titles or advice_text.lower() in seen_advices:
+                continue
+            seen_titles.add(title.lower())
+            seen_advices.add(advice_text.lower())
             session.add(
                 EvolutionSuggestion(
                     suggestion_type="persona_advice",
                     status="pending",
-                    title=str(adv.get("title") or "人设微调建议（待人工审批）")[:180],
+                    title=title,
                     content_json={"advice": advice_text},
                     reason=str(adv.get("reason") or "夜间反思分析提出的核心性格建议，绝不自动覆盖 System Prompt。"),
                 )
@@ -839,19 +889,30 @@ class ReflectionService:
         session: AsyncSession,
         scene: str,
         scene_msgs: list[ChatMessage],
+        bot_name: str = "小呆呆",
     ) -> dict[str, Any]:
-        transcript = "\n".join(
-            f"[{m.group_id or 'DM'}][QQ:{m.sender_qq}]{m.sender_display_name}: {m.raw_text}"
-            for m in scene_msgs[-60:]
-            if (m.raw_text or "").strip()
-        )
+        window_size = 80 if scene == "group" else 60
+        transcript_lines: list[str] = []
+        for m in scene_msgs[-window_size:]:
+            txt = (m.raw_text or "").strip()
+            if not txt:
+                continue
+            if m.gatekeeper_decision == "bot_reply":
+                transcript_lines.append(f"[我/机器人({bot_name})][群:{m.group_id or 'DM'}]: {txt}")
+            else:
+                transcript_lines.append(f"[群友][群:{m.group_id or 'DM'}][QQ:{m.sender_qq}]{m.sender_display_name}: {txt}")
+        transcript = "\n".join(transcript_lines)
         if not transcript.strip():
             return {}
         if scene == "group":
             prompt = (
                 "请从以下【群聊】记录提炼纯 JSON（不要输出 markdown 代码块或额外解释；严禁写入手机号/住址/工资等隐私）：\n"
+                "约束：\n"
+                "1. profile_clues 与 episodes 仅限提炼 [群友] 的线索与共同事件，严禁把 [我/机器人] 当成群友画像或写入 episodes。\n"
+                "2. slang_candidates 仅收录群内反复出现且有辨识度的黑话/热梗（2-8字）及简短释义，严禁收录机器人名字、单个emoji或普通完整句子。\n"
+                "3. persona_advices 仅针对 [我/机器人] 自身的回复语气/节奏/习惯提出改进建议（若机器人本轮几乎未发言或无明显问题则输出空数组 []），严禁评价或建议人类群友如何发言。\n"
                 '{"profile_clues":[{"qq_id":123,"category":"interests","value":"...","recent_state":"","ttl_days":10,"interaction_style":"","boundary":""}],'
-                '"slang_candidates":[{"group_id":123,"phrase":"..."}],'
+                '"slang_candidates":[{"group_id":123,"phrase":"...","meaning":"简短释义"}],'
                 '"episodes":[{"group_id":123,"qq_id":123,"title":"...","content":"...","importance":0.7,"is_anniversary":false}],'
                 '"persona_advices":[{"title":"...","advice":"...","reason":"..."}]}\n\n'
                 + transcript
@@ -894,7 +955,12 @@ class ReflectionService:
         return parsed
 
     async def _try_llm_reflection(self, session: AsyncSession, msgs: list[ChatMessage]) -> dict[str, Any]:
-        group_msgs = [m for m in msgs if m.scene == "group" and m.gatekeeper_decision != "bot_reply"]
+        active_persona = (
+            await session.execute(select(PersonaVersion).where(PersonaVersion.is_active.is_(True)).limit(1))
+        ).scalar_one_or_none()
+        bot_name = active_persona.bot_name if active_persona else "小呆呆"
+
+        group_msgs = [m for m in msgs if m.scene == "group"]
         private_msgs = [m for m in msgs if m.scene == "private" and m.gatekeeper_decision != "bot_reply"]
         merged: dict[str, list[Any]] = {
             "profile_clues": [],
@@ -903,9 +969,9 @@ class ReflectionService:
             "persona_advices": [],
         }
         for scene, bucket in (("group", group_msgs), ("private", private_msgs)):
-            if not bucket:
+            if not any(m.gatekeeper_decision != "bot_reply" for m in bucket):
                 continue
-            part = await self._run_scene_llm_reflection(session, scene, bucket)
+            part = await self._run_scene_llm_reflection(session, scene, bucket, bot_name=bot_name)
             for key in merged:
                 vals = part.get(key)
                 if isinstance(vals, list):

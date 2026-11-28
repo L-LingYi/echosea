@@ -122,7 +122,7 @@ class AutoStickerReactionPlugin(CompanionPlugin):
                 for item in media:
                     if _is_sticker_candidate(item):
                         fetcher = getattr(getattr(runtime, "multimodal_service", None), "image_fetcher", None)
-                        phash, img_bytes = await resolve_image_phash(str(item["url"]), timeout=2.5, fetcher=fetcher)
+                        phash, img_bytes = await resolve_image_phash(str(item["url"]), timeout=4.0, fetcher=fetcher)
                         asset = await runtime.sticker_service.observe_group_image(
                             session=session,
                             group_id=group_id,

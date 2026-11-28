@@ -1,6 +1,7 @@
 """Multimodal Vision Service: Perceptual Hash (dHash) dedup cache & 3x3 GIF frame-extraction grid."""
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import io
@@ -19,6 +20,10 @@ from app.models.db import ImageVisionCache
 logger = logging.getLogger(__name__)
 MAX_VISION_IMAGE_BYTES = 5 * 1024 * 1024
 _GENERIC_MEDIA_SUMMARIES = {"[图片]", "[动画表情]", "[表情]", "[表情包]"}
+_VISION_HTTP_HEADERS = {
+    "User-Agent": "EchoSea-Vision/1.6",
+    "Accept": "image/*,*/*;q=0.8",
+}
 
 
 def is_sticker_media(item: Any) -> bool:
@@ -55,11 +60,11 @@ def deterministic_url_hash(url: str, prefix: str = "url") -> str:
 
 async def download_image_bytes(
     url: str,
-    timeout: float = 3.0,
+    timeout: float = 4.5,
     max_bytes: int = MAX_VISION_IMAGE_BYTES,
     fetcher: Callable[[str], Awaitable[bytes | None]] | None = None,
 ) -> bytes | None:
-    """Fetch image bytes safely with SSRF validation, strict timeout, and size cap."""
+    """Fetch image bytes safely with SSRF validation, transient retry, strict timeout, and size cap."""
     clean_url = (url or "").strip()
     if not clean_url:
         return None
@@ -74,26 +79,63 @@ async def download_image_bytes(
     if not _is_public_http_url(clean_url):
         logger.debug("Blocked non-public image URL: %s", clean_url)
         return None
-    try:
-        async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
-            async with client.stream("GET", clean_url, headers={"User-Agent": "EchoSea-Vision/1.6"}) as resp:
-                if resp.status_code >= 400:
-                    return None
-                cl = resp.headers.get("content-length")
-                if cl and cl.isdigit() and int(cl) > max_bytes:
-                    return None
-                chunks: list[bytes] = []
-                total = 0
-                async for chunk in resp.aiter_bytes(65536):
-                    total += len(chunk)
-                    if total > max_bytes:
+    for attempt in range(2):
+        try:
+            async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
+                async with client.stream("GET", clean_url, headers=_VISION_HTTP_HEADERS) as resp:
+                    if resp.status_code >= 400:
                         return None
-                    chunks.append(chunk)
-                data = b"".join(chunks)
-                return data or None
-    except Exception as exc:
-        logger.debug("Image download failed for %s [%s]: %s", clean_url, type(exc).__name__, exc)
-        return None
+                    cl = resp.headers.get("content-length")
+                    if cl and cl.isdigit() and int(cl) > max_bytes:
+                        return None
+                    chunks: list[bytes] = []
+                    total = 0
+                    async for chunk in resp.aiter_bytes(65536):
+                        total += len(chunk)
+                        if total > max_bytes:
+                            return None
+                        chunks.append(chunk)
+                    data = b"".join(chunks)
+                    return data or None
+        except (httpx.TimeoutException, httpx.ConnectError, httpx.ReadError) as exc:
+            if attempt == 0:
+                await asyncio.sleep(0.2)
+                continue
+            logger.debug("Image download failed after retry for %s [%s]: %s", clean_url, type(exc).__name__, exc)
+            return None
+        except Exception as exc:
+            logger.debug("Image download failed for %s [%s]: %s", clean_url, type(exc).__name__, exc)
+            return None
+    return None
+
+
+def _prepare_static_image_bytes(
+    image_bytes: bytes,
+    max_edge: int = 768,
+    max_raw_bytes: int = 262144,
+) -> tuple[bytes, str]:
+    """Resize large screenshots/photos to reduce vision token/latency overhead while keeping small images intact."""
+    raw_mime = _detect_image_mime(image_bytes)
+    try:
+        with Image.open(io.BytesIO(image_bytes)) as img:
+            w, h = img.size
+            if max(w, h) <= max_edge and len(image_bytes) <= max_raw_bytes:
+                return image_bytes, raw_mime
+            work = img.copy()
+            if max(w, h) > max_edge:
+                work.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
+            if work.mode in ("RGBA", "LA") or (work.mode == "P" and "transparency" in work.info):
+                rgba = work.convert("RGBA")
+                bg = Image.new("RGB", rgba.size, (255, 255, 255))
+                bg.paste(rgba, mask=rgba.split()[3])
+                rgb = bg
+            else:
+                rgb = work.convert("RGB")
+            out = io.BytesIO()
+            rgb.save(out, format="JPEG", quality=82, optimize=True)
+            return out.getvalue(), "image/jpeg"
+    except Exception:
+        return image_bytes, raw_mime
 
 
 async def resolve_image_phash(
@@ -176,10 +218,25 @@ class MultimodalService:
         source_url: str = "",
         is_gif: bool = False,
         force_prepare: bool = False,
+        max_edge: int = 768,
     ) -> dict[str, Any]:
         phash = compute_dhash(image_bytes)
         stmt = select(ImageVisionCache).where(ImageVisionCache.phash == phash)
         cached = (await session.execute(stmt)).scalar_one_or_none()
+        if cached is None and not force_prepare:
+            recent_rows = (
+                await session.execute(
+                    select(ImageVisionCache.id, ImageVisionCache.phash)
+                    .where(ImageVisionCache.description != "")
+                    .order_by(ImageVisionCache.last_used_at.desc())
+                    .limit(500)
+                )
+            ).all()
+            for row_id, row_phash in recent_rows:
+                if hamming_distance(row_phash, phash) <= 4:
+                    cached = await session.get(ImageVisionCache, row_id)
+                    break
+
         if not force_prepare and cached is not None and cached.description:
             cached.hit_count += 1
             cached.last_used_at = datetime.now(timezone.utc)
@@ -188,7 +245,7 @@ class MultimodalService:
             await session.flush()
             return {
                 "cache_hit": True,
-                "phash": phash,
+                "phash": cached.phash or phash,
                 "description": cached.description,
                 "content_block": None,
             }
@@ -200,7 +257,7 @@ class MultimodalService:
             payload_bytes, frames_sampled = stitch_gif_3x3_grid(image_bytes)
             mime_type = "image/jpeg"
         else:
-            mime_type = _detect_image_mime(payload_bytes)
+            payload_bytes, mime_type = _prepare_static_image_bytes(image_bytes, max_edge=max_edge)
 
         b64 = base64.b64encode(payload_bytes).decode("ascii")
         if cached is None:

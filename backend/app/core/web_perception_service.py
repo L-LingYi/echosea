@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import html
 import ipaddress
 import logging
 import re
@@ -497,7 +498,7 @@ class WebPerceptionService:
     async def _fetch_feed(self, url: str) -> str:
         if self._feed_fetcher is not None:
             return await self._feed_fetcher(url)
-        async with httpx.AsyncClient(timeout=10.0, follow_redirects=True) as client:
+        async with httpx.AsyncClient(timeout=10.0, follow_redirects=True, headers=_BROWSER_HEADERS) as client:
             resp = await client.get(url)
             resp.raise_for_status()
             return resp.text
@@ -513,13 +514,44 @@ class WebPerceptionService:
             items = data if isinstance(data, list) else (data.get("items") or data.get("data") or [])
             return [str(it.get("title", "")).strip() for it in items if isinstance(it, dict) and it.get("title")]
 
-        root = ET.fromstring(raw)
+        clean_xml = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", raw)
+        root: ET.Element | None = None
+        try:
+            root = ET.fromstring(clean_xml)
+        except ET.ParseError:
+            fixed_xml = re.sub(
+                r"&(?!amp;|lt;|gt;|quot;|apos;|#\d+;|#x[0-9a-fA-F]+;)",
+                "&amp;",
+                clean_xml,
+            )
+            try:
+                root = ET.fromstring(fixed_xml)
+            except ET.ParseError:
+                root = None
+
         titles: list[str] = []
-        for elem in root.iter():
-            tag = elem.tag.split("}")[-1]
-            if tag in ("item", "entry"):
-                for child in elem:
-                    if child.tag.split("}")[-1] == "title" and child.text:
-                        titles.append(child.text.strip())
-                        break
+        if root is not None:
+            for elem in root.iter():
+                tag = elem.tag.split("}")[-1]
+                if tag in ("item", "entry"):
+                    for child in elem:
+                        if child.tag.split("}")[-1] == "title" and child.text:
+                            t = html.unescape(child.text.strip())
+                            if t:
+                                titles.append(t)
+                            break
+            return titles
+
+        # Regex fallback for malformed real-world RSS/Atom feeds
+        for block in re.findall(r"<(?:item|entry)\b[^>]*>(.*?)</(?:item|entry)>", clean_xml, flags=re.DOTALL | re.IGNORECASE):
+            m = re.search(r"<title\b[^>]*>(.*?)</title>", block, flags=re.DOTALL | re.IGNORECASE)
+            if not m:
+                continue
+            title_raw = m.group(1).strip()
+            cdata = re.match(r"^<!\[CDATA\[(.*?)\]\]>$", title_raw, flags=re.DOTALL)
+            if cdata:
+                title_raw = cdata.group(1)
+            title_clean = html.unescape(re.sub(r"<[^>]+>", "", title_raw)).strip()
+            if title_clean:
+                titles.append(title_clean)
         return titles

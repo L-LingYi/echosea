@@ -525,29 +525,20 @@ class CompanionPipeline:
 
         return image_blocks, vision_hints, pending_phashes, cache_hits
 
-    async def _evaluate_inbound_social_feedback(
+    async def _get_recent_pending_outbox_rows(
         self,
         session: AsyncSession,
-        envelope: MessageEnvelope,
-        persona: PersonaVersion,
-        replied_to_bot: bool,
-    ) -> str | None:
-        """Backfill implicit social feedback (engaged / rejected) on bot group replies within 120s."""
-        if envelope.scene != "group" or envelope.group_id is None:
-            return None
-        bot_qq = envelope.self_qq or self.adapter.bot_qq
-        if bot_qq and envelope.sender_qq == bot_qq:
-            return None
-
-        now_utc = datetime.now(timezone.utc)
+        group_id: int,
+        now_utc: datetime,
+    ) -> list[OutboxDelivery]:
         cutoff = now_utc - timedelta(seconds=120)
-        pending_rows = list(
+        return list(
             (
                 await session.execute(
                     select(OutboxDelivery)
                     .where(
                         OutboxDelivery.scene == "group",
-                        OutboxDelivery.target_id == envelope.group_id,
+                        OutboxDelivery.target_id == group_id,
                         OutboxDelivery.status == "sent",
                         OutboxDelivery.feedback_status == "pending",
                         OutboxDelivery.created_at >= cutoff,
@@ -559,43 +550,16 @@ class CompanionPipeline:
             .scalars()
             .all()
         )
-        if not pending_rows:
-            return None
 
+    async def _apply_social_feedback_verdict(
+        self,
+        session: AsyncSession,
+        envelope: MessageEnvelope,
+        pending_rows: list[OutboxDelivery],
+        verdict: str,
+        now_utc: datetime,
+    ) -> str:
         latest = pending_rows[0]
-        text = (envelope.raw_text or "").strip()
-        if not text:
-            return None
-
-        bot_mentioned = bool(bot_qq and bot_qq in envelope.mentioned_qqs)
-        other_mentioned = any(q != bot_qq for q in envelope.mentioned_qqs)
-        all_names = [n.strip().lower() for n in [persona.bot_name, *(persona.aliases or [])] if n and n.strip()]
-        mentions_bot_name = any(name in text.lower() for name in all_names)
-
-        verdict: str | None = None
-        if any(cue in text for cue in REJECTION_FEEDBACK_CUES) and (replied_to_bot or bot_mentioned or mentions_bot_name or not other_mentioned):
-            verdict = "rejected"
-        elif latest.trigger_msg_id:
-            orig_msg = (
-                await session.execute(
-                    select(ChatMessage)
-                    .where(ChatMessage.message_id == latest.trigger_msg_id, ChatMessage.group_id == envelope.group_id)
-                    .limit(1)
-                )
-            ).scalar_one_or_none()
-            if orig_msg is not None and orig_msg.sender_qq == envelope.sender_qq and not replied_to_bot:
-                q1 = self.memory_service._tokenize_for_recall(orig_msg.raw_text)
-                q2 = self.memory_service._tokenize_for_recall(text)
-                if q1 and q2 and (len(q1 & q2) / len(q1 | q2)) >= 0.75:
-                    verdict = "rejected"
-
-        if verdict is None and not other_mentioned:
-            if replied_to_bot or bot_mentioned or mentions_bot_name or any(cue in text for cue in ENGAGEMENT_FEEDBACK_CUES):
-                verdict = "engaged"
-
-        if verdict is None:
-            return None
-
         target_req_id = latest.request_id
         for row in pending_rows:
             if row.request_id == target_req_id or target_req_id is None:
@@ -622,6 +586,93 @@ class CompanionPipeline:
 
         await session.flush()
         return verdict
+
+    async def _evaluate_inbound_social_feedback(
+        self,
+        session: AsyncSession,
+        envelope: MessageEnvelope,
+        persona: PersonaVersion,
+        replied_to_bot: bool,
+    ) -> str | None:
+        """Backfill implicit social feedback (engaged / rejected) on bot group replies within 120s."""
+        if envelope.scene != "group" or envelope.group_id is None:
+            return None
+        bot_qq = envelope.self_qq or self.adapter.bot_qq
+        if bot_qq and envelope.sender_qq == bot_qq:
+            return None
+
+        now_utc = datetime.now(timezone.utc)
+        pending_rows = await self._get_recent_pending_outbox_rows(session, envelope.group_id, now_utc)
+        if not pending_rows:
+            return None
+
+        latest = pending_rows[0]
+        text = (envelope.raw_text or "").strip()
+        bot_mentioned = bool(bot_qq and bot_qq in envelope.mentioned_qqs)
+        if not text and not replied_to_bot and not bot_mentioned:
+            return None
+
+        other_mentioned = any(q != bot_qq for q in envelope.mentioned_qqs)
+        all_names = [n.strip().lower() for n in [persona.bot_name, *(persona.aliases or [])] if n and n.strip()]
+        mentions_bot_name = bool(text) and any(name in text.lower() for name in all_names)
+
+        verdict: str | None = None
+        if text and any(cue in text for cue in REJECTION_FEEDBACK_CUES) and (replied_to_bot or bot_mentioned or mentions_bot_name or not other_mentioned):
+            verdict = "rejected"
+        elif text and latest.trigger_msg_id:
+            orig_msg = (
+                await session.execute(
+                    select(ChatMessage)
+                    .where(ChatMessage.message_id == latest.trigger_msg_id, ChatMessage.group_id == envelope.group_id)
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            if orig_msg is not None and orig_msg.sender_qq == envelope.sender_qq and not replied_to_bot:
+                q1 = self.memory_service._tokenize_for_recall(orig_msg.raw_text)
+                q2 = self.memory_service._tokenize_for_recall(text)
+                if q1 and q2 and (len(q1 & q2) / len(q1 | q2)) >= 0.75:
+                    verdict = "rejected"
+
+        if verdict is None and not other_mentioned:
+            if replied_to_bot or bot_mentioned or mentions_bot_name or (text and any(cue in text for cue in ENGAGEMENT_FEEDBACK_CUES)):
+                verdict = "engaged"
+
+        if verdict is None:
+            return None
+
+        return await self._apply_social_feedback_verdict(session, envelope, pending_rows, verdict, now_utc)
+
+    async def _confirm_post_gatekeeper_engagement(
+        self,
+        session: AsyncSession,
+        envelope: MessageEnvelope,
+        decision: GatekeeperDecision,
+        pre_verdict: str | None,
+    ) -> str | None:
+        """Confirm engagement when gatekeeper recognizes active continuation/follow-up with the bot."""
+        if envelope.scene != "group" or envelope.group_id is None or pre_verdict is not None:
+            return None
+        bot_qq = envelope.self_qq or self.adapter.bot_qq
+        if bot_qq and envelope.sender_qq == bot_qq:
+            return None
+        if decision.action not in ("direct_pass", "soft_entry"):
+            return None
+        reason_code = self._gatekeeper_reason_code(decision)
+        if decision.target not in ("bot", "third_person_about_bot") and reason_code not in (
+            "attention_passed",
+            "group_warmth_passed",
+        ):
+            return None
+        bot_mentioned = bool(bot_qq and bot_qq in envelope.mentioned_qqs)
+        other_mentioned = any(q != bot_qq for q in envelope.mentioned_qqs)
+        if other_mentioned and not bot_mentioned:
+            return None
+
+        now_utc = datetime.now(timezone.utc)
+        pending_rows = await self._get_recent_pending_outbox_rows(session, envelope.group_id, now_utc)
+        if not pending_rows:
+            return None
+        return await self._apply_social_feedback_verdict(session, envelope, pending_rows, "engaged", now_utc)
 
     async def process_envelope(
         self,
@@ -681,8 +732,9 @@ class CompanionPipeline:
             return {"handled": "disabled_by_config", "request_id": request_id}
 
         # 2b. Implicit Social Feedback Backfill (observe group reactions within 120s of bot reply)
+        pre_feedback_verdict: str | None = None
         if envelope.scene == "group" and envelope.group_id is not None:
-            await self._evaluate_inbound_social_feedback(session, envelope, persona, replied_to_bot)
+            pre_feedback_verdict = await self._evaluate_inbound_social_feedback(session, envelope, persona, replied_to_bot)
 
         # 3. Three-Layer Gatekeeper Evaluation (lock-free threshold passed per request)
         t_gk = time.perf_counter()
@@ -822,6 +874,8 @@ class CompanionPipeline:
                 title=f"门卫耗时超过理想阈值 ({gk_ms}ms > {self.ideal_gatekeeper_ms}ms)",
                 detail=f"请求 {request_id} 门卫判定耗时 {gk_ms}ms，已继续正常处理未丢弃消息。",
             )
+        if envelope.scene == "group" and envelope.group_id is not None:
+            await self._confirm_post_gatekeeper_engagement(session, envelope, decision, pre_feedback_verdict)
 
         # 4. Dual-Path Persistence: ALWAYS record message (Ambient Memory never drops silent group chat!)
         recorded_msg: ChatMessage | None = None
@@ -1541,7 +1595,7 @@ class CompanionPipeline:
                             continue
                 is_gif = url.lower().endswith(".gif") or img_bytes.startswith((b"GIF87a", b"GIF89a"))
                 prep = await self.multimodal_service.lookup_or_prepare(
-                    s, img_bytes, source_url=url, is_gif=is_gif, force_prepare=overwrite_fallback
+                    s, img_bytes, source_url=url, is_gif=is_gif, force_prepare=overwrite_fallback, max_edge=640
                 )
                 if prep.get("cache_hit") and prep.get("description"):
                     if not overwrite_fallback or not str(prep["description"]).startswith("图意("):
@@ -1549,6 +1603,11 @@ class CompanionPipeline:
                 block = prep.get("content_block")
                 if not block:
                     continue
+                caption_sys_prompt = (
+                    "你是动态表情包摘要助手。这张3×3拼接图是同一个动态GIF按时间抽取的多帧，不是九宫格拼图。请用15-30字概括角色动作、表情情绪与配文，只输出一句话，不要提九宫格或拼接。"
+                    if prep.get("is_gif_grid")
+                    else "你是图片摘要助手。用15-30字客观概括图片内容（如游戏界面、聊天截图、表情包等），只输出一句话摘要，不要多余解释。"
+                )
                 try:
                     comp = await self.model_hub.chat_complete(
                         session=s,
@@ -1556,7 +1615,7 @@ class CompanionPipeline:
                         messages=[
                             {
                                 "role": "system",
-                                "content": "你是图片摘要助手。用15-30字客观概括图片内容（如游戏界面、聊天截图、表情包等），只输出一句话摘要，不要多余解释。",
+                                "content": caption_sys_prompt,
                             },
                             {"role": "user", "content": [block]},
                         ],

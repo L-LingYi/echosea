@@ -1,13 +1,13 @@
 """Character Circadian Life Schedule & State Machine (L5 Self Life Memory)."""
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.config import local_now
+from app.config import local_now, resolve_timezone
 from app.models.db import LifeScheduleSlot, SelfLifeState
 
 DEFAULT_SCHEDULE = [
@@ -56,11 +56,33 @@ class LifeScheduleService:
         if matched is None:
             matched = slots[0]
 
+        target_diary = diary_note or f"{hour:02d}:00 正在{matched.activity}"
+        latest = (
+            await session.execute(select(SelfLifeState).order_by(SelfLifeState.recorded_at.desc()).limit(1))
+        ).scalar_one_or_none()
+        if latest is not None and not diary_note:
+            tz = resolve_timezone(self.timezone_name)
+            now_utc = datetime.now(timezone.utc)
+            latest_dt = latest.recorded_at
+            if latest_dt.tzinfo is None:
+                latest_dt = latest_dt.replace(tzinfo=timezone.utc)
+            same_local_day = latest_dt.astimezone(tz).date() == now_utc.astimezone(tz).date()
+            if (
+                same_local_day
+                and latest.energy_level == matched.energy_target
+                and latest.mood == matched.default_mood
+                and latest.current_activity == matched.activity
+                and latest.diary_entry == target_diary
+            ):
+                latest.recorded_at = now_utc
+                await session.flush()
+                return latest
+
         state = SelfLifeState(
             energy_level=matched.energy_target,
             mood=matched.default_mood,
             current_activity=matched.activity,
-            diary_entry=diary_note or f"{hour:02d}:00 正在{matched.activity}",
+            diary_entry=target_diary,
         )
         session.add(state)
         await session.flush()

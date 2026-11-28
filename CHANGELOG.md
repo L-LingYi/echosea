@@ -1,5 +1,20 @@
 # 更新日志（Changelog）
 
+## v1.9.6 (2026-11-28)
+- **群聊社交反馈闭环与门卫自调参修正**：
+  - 修复 `CompanionPipeline._evaluate_inbound_social_feedback()` 忽略纯表情/图片引用且仅靠 19 个静态夸奖词判定 `engaged` 的问题，新增门卫后段 `_confirm_post_gatekeeper_engagement()` 闭环：当群友在 120 秒内通过关注窗口追问（`attention_passed`）、群话题余温接茬（`group_warmth_passed`）或直接跟 Bot 续聊时自动回填 `engaged` 并强化召回的 L3 记忆，消除连续对话被误记为冷场（`cold_drop`）抬高主动接话门槛的偏差。
+- **L3 情景记忆相关性门槛与 L2 旁听摘要瘦身**：
+  - `MemoryService._hybrid_rank_episodes()` 引入相关性门槛（词法命中、`vec >= 0.38` 或纪念日优先；纯闲聊无命中时仅保留最多 2 条高重要度记忆），并将默认召回上限收敛为群聊 `4` 条 / 私聊 `6` 条（无查询词时 `2` / `4` 条），显著降低每轮无关上下文与 Prompt Token 消耗。
+  - `build_ambient_summary()` 自动解析图片缓存摘要并提炼高频 `topics` 关键词，注入检索收紧至 24 小时内最近 2 条。
+- **多模态视觉压缩、GIF 识别纠偏、缓存与表情打标优化**：
+  - `MultimodalService` 对大图/长截屏按比例缩放至 768px 以内（后台摘要 640px）并转码轻量化 JPEG，大幅降低视觉摘要 Token 与耗时；`ImageVisionCache` 新增 Hamming 距离 `<= 4` 近似缓存命中；`download_image_bytes()` 增加瞬断重试并将超时放宽至 4.5s（偷图插件同步放宽至 4.0s）。
+  - `caption_image_items()` 为动态 GIF 3×3 抽帧图提供专属提示词，避免把动图抽帧误判为“九宫格”或“多个重复画面”；`StickerService.get_top_approved_tags()` 增加确定性排序稳定 KV Prefix Cache，`auto_tag_with_context()` 强化以图片画面为主导生成标签。
+- **夜间反思身份隔离、黑话过滤、RSS 容错、作息去重与 Embedding 探活**：
+  - `ReflectionService` 在群聊反思记录中显式区分 `[我/机器人]` 与 `[群友]`，严禁将人类群友行为写入人设建议或将机器人混入群友画像；过滤机器人本名、单个 Emoji 与超长句黑话，保留 LLM 释义并去重/限流人设建议。
+  - `WebPerceptionService._parse_feed_titles()` 增加非法控制字符清理、裸 `&` 自动转义及正则兜底解析，修复 `36氪快讯` 等不规范 RSS 解析失败；`_fetch_feed()` 补充标准浏览器请求头。
+  - `LifeScheduleService.sync_current_state()` 同日同时段状态未变化时就地刷新时间戳，避免 `self_life_states` 每日重复堆积近百条冗余记录。
+  - `ModelHubService.embed_text()` 成功时同步刷新健康状态与耗时，`probe_provider()` 支持对 `embedding` 槽位直接探活 `/embeddings` 接口。
+
 ## v1.9.5 (2026-11-27)
 - **群聊表情包当轮直看与多模态缓存全链路修复**：
   - **修复 `soft_entry` 群表情包失明**：`_collect_vision_context()` 在 `soft_entry` 下对纯图/纯表情消息、QQ 表情包（`mface` / 非 0 `sub_type` / 摘要含「表情」/ GIF）以及关注窗口内图片（`target="bot"`）立即同步解码或命中 `dHash` 缓存，当轮直通 `main_brain`；提高 `soft_entry` 输出上限（看图 `320` / 纯文 `220`）避免思考模型截断正文，并在 `prompt_builder.py` 的纯图/纯表情用户消息中显式标注附图或缓存画面摘要。
