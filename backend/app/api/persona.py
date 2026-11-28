@@ -9,11 +9,23 @@ from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_admin, get_db, get_runtime
+from app.core.access_control import get_access_control, save_access_control, update_action_blacklist
 from app.core.gatekeeper import GatekeeperService
 from app.core.prompt_builder import build_prompt_messages, detect_recent_bot_cliche_streak
 from app.core.redis_store import StateStore
-from app.models.db import ChatMessage, EvolutionSuggestion, ExpressionExample, PersonaVersion, SystemConfig
+from app.core.social_action_service import get_social_autonomy_config, save_social_autonomy_config
+from app.models.db import (
+    ActionAuditLog,
+    ChatMessage,
+    EvolutionSuggestion,
+    ExpressionExample,
+    PendingAdminApproval,
+    PersonaVersion,
+    SystemConfig,
+)
 from app.models.schemas import (
+    AccessControlUpdateRequest,
+    ApprovalResolveRequest,
     ConfigUpsert,
     MessageEnvelope,
     PersonaCreate,
@@ -186,7 +198,14 @@ async def delete_config(
     row = await session.get(SystemConfig, config_id)
     if row is None:
         raise HTTPException(status_code=404, detail="Config not found")
-    if row.scope_type == "global" and row.scope_id in ("backup_target", "auto_update", "dashboard_latency"):
+    if row.scope_type == "global" and row.scope_id in (
+        "backup_target",
+        "auto_update",
+        "dashboard_latency",
+        "access_control",
+        "action_blacklist",
+        "social_autonomy",
+    ):
         raise HTTPException(status_code=400, detail="内部系统保留配置不可在此删除")
     await session.delete(row)
     await session.flush()
@@ -630,3 +649,154 @@ async def sandbox_ab_replay(
         "summary": {"diff_count": diff_count, "cliche_streak_detected": bool(detect_recent_bot_cliche_streak(history_buf))},
         "items": items,
     }
+
+
+@router.get("/access-control")
+async def get_access_control_endpoint(
+    _admin=Depends(get_current_admin),
+    session: AsyncSession = Depends(get_db),
+    runtime=Depends(get_runtime),
+):
+    acl = await get_access_control(session)
+    autonomy = await get_social_autonomy_config(session)
+    return {
+        **acl,
+        "admin_qq": int(getattr(runtime.settings, "admin_qq", 0) or 0),
+        "social_autonomy": autonomy,
+        "adapter_capabilities": dict(getattr(runtime.adapter, "capabilities", {})),
+        "capabilities_probed": bool(getattr(runtime.adapter, "capabilities_probed", False)),
+    }
+
+
+@router.put("/access-control")
+async def put_access_control_endpoint(
+    payload: AccessControlUpdateRequest,
+    _admin=Depends(get_current_admin),
+    session: AsyncSession = Depends(get_db),
+    runtime=Depends(get_runtime),
+):
+    acl = await save_access_control(session, payload.model_dump(exclude={"social_autonomy"}))
+    autonomy = (
+        await save_social_autonomy_config(session, payload.social_autonomy)
+        if payload.social_autonomy is not None
+        else await get_social_autonomy_config(session)
+    )
+    return {
+        "ok": True,
+        **acl,
+        "admin_qq": int(getattr(runtime.settings, "admin_qq", 0) or 0),
+        "social_autonomy": autonomy,
+    }
+
+
+@router.post("/action-blacklist/{qq_id}")
+async def add_to_action_blacklist(
+    qq_id: int,
+    _admin=Depends(get_current_admin),
+    session: AsyncSession = Depends(get_db),
+):
+    if qq_id <= 0:
+        raise HTTPException(status_code=400, detail="无效 QQ 号")
+    cfg = await update_action_blacklist(session, qq_id, add=True)
+    return {"ok": True, "qq_id": qq_id, "action_blacklist": cfg["action_blacklist"]}
+
+
+@router.delete("/action-blacklist/{qq_id}")
+async def remove_from_action_blacklist(
+    qq_id: int,
+    _admin=Depends(get_current_admin),
+    session: AsyncSession = Depends(get_db),
+):
+    cfg = await update_action_blacklist(session, qq_id, add=False)
+    return {"ok": True, "qq_id": qq_id, "action_blacklist": cfg["action_blacklist"]}
+
+
+@router.get("/action-audit")
+async def list_action_audit_logs(
+    action_type: str | None = Query(default=None),
+    actor_qq: int | None = Query(default=None),
+    group_id: int | None = Query(default=None),
+    limit: int = Query(default=60, ge=1, le=200),
+    _admin=Depends(get_current_admin),
+    session: AsyncSession = Depends(get_db),
+):
+    stmt = select(ActionAuditLog).order_by(ActionAuditLog.id.desc()).limit(limit)
+    if action_type:
+        stmt = stmt.where(ActionAuditLog.action_type == action_type)
+    if actor_qq is not None:
+        stmt = stmt.where(ActionAuditLog.actor_qq == actor_qq)
+    if group_id is not None:
+        stmt = stmt.where(ActionAuditLog.group_id == group_id)
+    rows = list((await session.execute(stmt)).scalars().all())
+    return [
+        {
+            "id": r.id,
+            "request_id": r.request_id,
+            "action_type": r.action_type,
+            "actor_qq": r.actor_qq,
+            "target_qq": r.target_qq,
+            "group_id": r.group_id,
+            "decision_source": r.decision_source,
+            "status": r.status,
+            "summary": r.summary,
+            "receipt_json": r.receipt_json,
+            "created_at": r.created_at.isoformat(),
+        }
+        for r in rows
+    ]
+
+
+@router.get("/approvals")
+async def list_pending_approvals(
+    status: str | None = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=200),
+    _admin=Depends(get_current_admin),
+    session: AsyncSession = Depends(get_db),
+    runtime=Depends(get_runtime),
+):
+    await runtime.social_action_service.expire_stale_approvals(session)
+    stmt = select(PendingAdminApproval).order_by(PendingAdminApproval.id.desc()).limit(limit)
+    if status:
+        stmt = stmt.where(PendingAdminApproval.status == status)
+    rows = list((await session.execute(stmt)).scalars().all())
+    return [
+        {
+            "id": r.id,
+            "approval_code": r.approval_code,
+            "event_type": r.event_type,
+            "requester_qq": r.requester_qq,
+            "requester_name": r.requester_name,
+            "group_id": r.group_id,
+            "comment": r.comment,
+            "status": r.status,
+            "expires_at": r.expires_at.isoformat(),
+            "created_at": r.created_at.isoformat(),
+            "resolved_at": r.resolved_at.isoformat() if r.resolved_at else None,
+        }
+        for r in rows
+    ]
+
+
+@router.post("/approvals/{approval_id}/resolve")
+async def resolve_pending_approval_endpoint(
+    approval_id: int,
+    payload: ApprovalResolveRequest,
+    _admin=Depends(get_current_admin),
+    session: AsyncSession = Depends(get_db),
+    runtime=Depends(get_runtime),
+):
+    row = await session.get(PendingAdminApproval, approval_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="Pending approval not found")
+    if row.status != "pending":
+        raise HTTPException(status_code=409, detail=f"该待办当前状态为 {row.status}，无法重复审批")
+    persona = await runtime.pipeline.get_active_persona(session)
+    res = await runtime.social_action_service.resolve_pending_approval(
+        session,
+        approval=row,
+        decision=payload.action,
+        resolved_by=int(getattr(runtime.settings, "admin_qq", 0) or 0) or None,
+        request_id=f"webui_{approval_id}",
+        bot_name=persona.bot_name,
+    )
+    return {"ok": True, **res}

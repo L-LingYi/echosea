@@ -8,7 +8,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.deps import get_current_admin, get_db, get_runtime
 from app.core.profile_schema import normalize_profile, relationship_tier
 from app.models.db import AmbientSummary, ChatMessage, GroupExpression, MemoryEpisode, QQIdentity, SelfLifeState
-from app.models.schemas import EpisodeUpdateRequest, ExpressionReviewRequest, ForgetRequest, IdentityUpdate
+from app.models.schemas import (
+    EpisodePrivacyUpdateRequest,
+    EpisodeUpdateRequest,
+    ExpressionReviewRequest,
+    ForgetRequest,
+    IdentityUpdate,
+)
 
 router = APIRouter(prefix="/api/memory", tags=["memory"])
 
@@ -198,6 +204,8 @@ async def list_episodes(
             "qq_id": r.qq_id,
             "title": r.title,
             "content": r.content,
+            "privacy_tier": r.privacy_tier or ("L2" if r.scope == "private_dm" else "L0"),
+            "privacy_summary": r.privacy_summary or "",
             "importance": r.importance,
             "is_anniversary": r.is_anniversary,
             "recall_count": r.recall_count,
@@ -231,6 +239,10 @@ async def update_episode(
         ep.is_anniversary = bool(payload.is_anniversary)
     if payload.is_archived is not None:
         ep.is_archived = bool(payload.is_archived)
+    if payload.privacy_tier is not None:
+        ep.privacy_tier = payload.privacy_tier
+    if payload.privacy_summary is not None:
+        ep.privacy_summary = payload.privacy_summary.strip()[:300]
     await session.flush()
     return {
         "ok": True,
@@ -240,6 +252,35 @@ async def update_episode(
         "importance": ep.importance,
         "is_anniversary": ep.is_anniversary,
         "is_archived": ep.is_archived,
+        "privacy_tier": ep.privacy_tier,
+        "privacy_summary": ep.privacy_summary,
+    }
+
+
+@router.patch("/episodes/{episode_id}/privacy")
+async def update_episode_privacy(
+    episode_id: int,
+    payload: EpisodePrivacyUpdateRequest,
+    _admin=Depends(get_current_admin),
+    session: AsyncSession = Depends(get_db),
+):
+    """Update 4-tier contextual privacy tag (`L0` / `L1` / `L2` / `L3`) for an episode."""
+    ep = await session.get(MemoryEpisode, episode_id)
+    if ep is None:
+        raise HTTPException(status_code=404, detail="Memory episode not found")
+    ep.privacy_tier = payload.privacy_tier
+    if payload.privacy_summary is not None:
+        ep.privacy_summary = payload.privacy_summary.strip()[:300]
+    elif payload.privacy_tier == "L1" and not (ep.privacy_summary or "").strip():
+        ep.privacy_summary = f"关于「{(ep.title or '某个约定')[:24]}」的私下小秘密"
+    elif payload.privacy_tier == "L2":
+        ep.privacy_summary = ""
+    await session.flush()
+    return {
+        "ok": True,
+        "id": ep.id,
+        "privacy_tier": ep.privacy_tier,
+        "privacy_summary": ep.privacy_summary,
     }
 
 
@@ -510,6 +551,8 @@ async def consciousness_sea_graph(
                 "qq_id": ep.qq_id,
                 "title": ep.title,
                 "content": ep.content,
+                "privacy_tier": ep.privacy_tier or ("L2" if ep.scope == "private_dm" else "L0"),
+                "privacy_summary": ep.privacy_summary or "",
                 "importance": ep.importance,
                 "is_anniversary": ep.is_anniversary,
                 "is_archived": ep.is_archived,

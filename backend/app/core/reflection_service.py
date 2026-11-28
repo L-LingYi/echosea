@@ -103,6 +103,10 @@ RECENT_STATE_CUES = (
 
 BOUNDARY_RE = re.compile(r"(?:别提|不要提|别聊|少提|讨厌聊)([\u4e00-\u9fffA-Za-z0-9]{2,12})")
 ANNIVERSARY_CUES = ("周年", "纪念日", "生日", "第一次", "认识一")
+HIGH_PRIVACY_L2_CUES = (
+    "手机号", "电话", "住址", "家庭地址", "身份证", "工资", "薪水", "银行卡", "密码",
+    "分手", "离婚", "难过", "抑郁", "崩溃", "哭了", "焦虑", "别往外说", "别告诉", "保密", "千万别说",
+)
 
 # Threshold guardrail bounds
 THRESHOLD_MIN = 0.68
@@ -768,7 +772,17 @@ class ReflectionService:
             content: str,
             importance: float,
             is_anniversary: bool,
+            privacy_tier: str | None = None,
+            privacy_summary: str = "",
         ) -> None:
+            resolved_tier = privacy_tier
+            if scope == "private_dm":
+                combined_txt = f"{title} {content}"
+                if any(cue in combined_txt for cue in HIGH_PRIVACY_L2_CUES):
+                    resolved_tier = "L2"
+                    privacy_summary = ""
+                elif str(resolved_tier or "").upper() not in ("L0", "L1", "L2", "L3"):
+                    resolved_tier = "L2"
             emb = await self.model_hub.embed_text(session, f"{title} {content}")
             await self.memory_service.upsert_episode_with_resolution(
                 session,
@@ -782,6 +796,8 @@ class ReflectionService:
                 event_date=today_local,
                 embedding=emb,
                 model_hub=self.model_hub,
+                privacy_tier=resolved_tier,
+                privacy_summary=privacy_summary,
             )
 
         for m in msgs:
@@ -829,6 +845,8 @@ class ReflectionService:
                 content=content,
                 importance=float(ep.get("importance", 0.7)),
                 is_anniversary=bool(ep.get("is_anniversary", False)),
+                privacy_tier=str(ep.get("privacy_tier") or ("L0" if raw_scope == "public_group" else "L2")).upper(),
+                privacy_summary=str(ep.get("privacy_summary") or ""),
             )
             episodes_created += 1
         return episodes_created
@@ -1056,8 +1074,9 @@ class ReflectionService:
         else:
             prompt = (
                 "请从以下【私聊】记录提炼纯 JSON（不要输出 markdown 代码块或额外解释；仅提炼该用户的私聊画像线索与共同记忆事件）：\n"
+                "privacy_tier 分级标准：L0=普通游戏/动漫/吃饭等公开日常；L1=轻私密小约定/悄悄话（必须填极简脱敏存在性摘要 privacy_summary，不含具体细节）；L2=高度隐私/感情情绪倾诉/个人资料/不确定默认。\n"
                 '{"profile_clues":[{"qq_id":123,"category":"interests","value":"...","recent_state":"","ttl_days":10,"interaction_style":"","boundary":""}],'
-                '"episodes":[{"qq_id":123,"title":"...","content":"...","importance":0.7,"is_anniversary":false}]}\n\n'
+                '"episodes":[{"qq_id":123,"title":"...","content":"...","privacy_tier":"L2","privacy_summary":"","importance":0.7,"is_anniversary":false}]}\n\n'
                 + transcript
             )
         try:

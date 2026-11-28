@@ -17,12 +17,21 @@ interface EpisodeItem {
   qq_id: number | null;
   title: string;
   content: string;
+  privacy_tier?: 'L0' | 'L1' | 'L2' | 'L3';
+  privacy_summary?: string;
   importance: number;
   is_anniversary: boolean;
   recall_count: number;
   is_archived: boolean;
   created_at: string;
 }
+
+const PRIVACY_LABELS: Record<string, { label: string; variant: 'ok' | 'warn' | 'err' | 'info' }> = {
+  L0: { label: 'L0 公开日常', variant: 'ok' },
+  L1: { label: 'L1 卖关子', variant: 'warn' },
+  L2: { label: 'L2 绝对封口', variant: 'err' },
+  L3: { label: 'L3 授权转述', variant: 'info' },
+};
 
 interface ExpressionItem {
   id: number;
@@ -86,8 +95,23 @@ export function EpisodesPage() {
     onSuccess: () => {
       toast.success('情景记忆已更新');
       qc.invalidateQueries({ queryKey: ['memory-episodes'] });
+      qc.invalidateQueries({ queryKey: ['memory-graph'] });
     },
     onError: err => toast.error(err instanceof Error ? err.message : '操作失败'),
+  });
+
+  const patchPrivacyM = useMutation({
+    mutationFn: ({ id, tier }: { id: number; tier: 'L0' | 'L1' | 'L2' }) =>
+      apiFetch(`/api/memory/episodes/${id}/privacy`, {
+        method: 'PATCH',
+        body: JSON.stringify({ privacy_tier: tier }),
+      }),
+    onSuccess: () => {
+      toast.success('隐私边界层级已切换');
+      qc.invalidateQueries({ queryKey: ['memory-episodes'] });
+      qc.invalidateQueries({ queryKey: ['memory-graph'] });
+    },
+    onError: err => toast.error(err instanceof Error ? err.message : '切换失败'),
   });
 
   const delEpM = useMutation({
@@ -201,6 +225,11 @@ export function EpisodesPage() {
                         <Badge variant={ep.scope === 'private_dm' ? 'err' : 'info'}>
                           {ep.scope === 'private_dm' ? '私聊半隔离' : ep.scope === 'public_group' ? '群情景' : '自我'}
                         </Badge>
+                        {(() => {
+                          const tier = ep.privacy_tier || (ep.scope === 'private_dm' ? 'L2' : 'L0');
+                          const meta = PRIVACY_LABELS[tier] || PRIVACY_LABELS.L2;
+                          return <Badge variant={meta.variant}>{meta.label}</Badge>;
+                        })()}
                         {ep.is_anniversary && <Badge variant="warn"><Star className="h-3 w-3" />纪念日</Badge>}
                         {ep.is_archived && <Badge variant="neutral">已归档</Badge>}
                         <span className="font-semibold text-sm text-[var(--text-primary)]">{ep.title || `情景 #${ep.id}`}</span>
@@ -211,6 +240,20 @@ export function EpisodesPage() {
                     </div>
                     <p className="text-xs leading-relaxed text-[var(--text-secondary)]">{ep.content}</p>
                     <div className="flex flex-wrap gap-2">
+                      {(['L0', 'L1', 'L2'] as const).map(tier => {
+                        const active = (ep.privacy_tier || (ep.scope === 'private_dm' ? 'L2' : 'L0')) === tier;
+                        return (
+                          <Button
+                            key={tier}
+                            size="sm"
+                            variant={active ? 'primary' : 'outline'}
+                            loading={patchPrivacyM.isPending}
+                            onClick={() => patchPrivacyM.mutate({ id: ep.id, tier })}
+                          >
+                            {tier}
+                          </Button>
+                        );
+                      })}
                       <Button
                         size="sm"
                         variant="outline"

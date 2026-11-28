@@ -439,19 +439,43 @@ export default function ConsciousnessSeaCanvas({
                 </div>
               )}
               {(selected.layer === 'L3_public_episode' || selected.layer === 'L3_private_episode') && Boolean(selected.detail?.id) && (
-                <div className="flex flex-wrap gap-2 pt-1">
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    onClick={() =>
-                      patchEpisodeM.mutate({
-                        id: Number(selected.detail.id),
-                        patch: { is_archived: !selected.detail.is_archived },
-                      })
-                    }
-                  >
-                    {selected.detail.is_archived ? '取消归档' : '归档记忆'}
-                  </Button>
+                <div className="space-y-2 pt-1">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-[11px] text-[var(--text-muted)]">情境隐私层级:</span>
+                    {(['L0', 'L1', 'L2'] as const).map(tier => {
+                      const active = String(selected.detail?.privacy_tier || 'L2') === tier;
+                      return (
+                        <Button
+                          key={tier}
+                          size="sm"
+                          variant={active ? 'primary' : 'outline'}
+                          onClick={() => {
+                            patchEpisodeM.mutate({
+                              id: Number(selected.detail.id),
+                              patch: { privacy_tier: tier },
+                            });
+                            setSelected(prev => (prev ? { ...prev, detail: { ...prev.detail, privacy_tier: tier } } : prev));
+                          }}
+                        >
+                          {tier}
+                        </Button>
+                      );
+                    })}
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={() =>
+                        patchEpisodeM.mutate({
+                          id: Number(selected.detail.id),
+                          patch: { is_archived: !selected.detail.is_archived },
+                        })
+                      }
+                    >
+                      {selected.detail.is_archived ? '取消归档' : '归档记忆'}
+                    </Button>
+                  </div>
                 </div>
               )}
               <div className="border-t border-[var(--border-subtle)] pt-2.5 space-y-1">

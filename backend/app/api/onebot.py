@@ -42,6 +42,11 @@ async def snowluma_reverse_ws(
     await websocket.accept()
     runtime.adapter.attach_reverse_ws(websocket)
     logger.info("SnowLuma Reverse WebSocket connected")
+    probe_task = asyncio.create_task(runtime.adapter.probe_capabilities(), name="onebot_capability_probe")
+    tasks = getattr(runtime, "in_flight_tasks", None)
+    if isinstance(tasks, set):
+        tasks.add(probe_task)
+        probe_task.add_done_callback(tasks.discard)
     try:
         while True:
             raw_text = await websocket.receive_text()

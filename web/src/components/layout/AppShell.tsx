@@ -99,7 +99,7 @@ export function AppShell() {
               <div className="hidden xl:block leading-tight">
                 <div>EchoSea</div>
                 <div className="font-mono text-[10px] font-normal text-[var(--text-muted)]">
-                  v{healthQuery.data?.version || '2.1.0'}
+                  v{healthQuery.data?.version || '2.1.1'}
                 </div>
               </div>
             </Link>

@@ -109,6 +109,8 @@ class MemoryEpisode(Base):
     qq_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("qq_identities.qq_id", ondelete="CASCADE"), nullable=True, index=True)
     title: Mapped[str] = mapped_column(String(256), default="", nullable=False)
     content: Mapped[str] = mapped_column(Text, nullable=False)
+    privacy_tier: Mapped[str] = mapped_column(String(8), default="L2", index=True, nullable=False)  # L0 | L1 | L2 | L3
+    privacy_summary: Mapped[str] = mapped_column(Text, default="", nullable=False)
     importance: Mapped[float] = mapped_column(Float, default=0.5, nullable=False)
     is_anniversary: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     event_date: Mapped[date | None] = mapped_column(Date, nullable=True)
@@ -464,3 +466,50 @@ class ScheduledFollowup(Base):
     status: Mapped[str] = mapped_column(String(24), default="pending", nullable=False)  # pending | sent | expired | cancelled
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
     sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class ActionAuditLog(Base):
+    """Audit ledger for autonomous QQ social actions, account requests, and ACL blocks."""
+
+    __tablename__ = "action_audit_logs"
+    __table_args__ = (
+        Index("ix_action_audit_logs_type_created", "action_type", "created_at"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    request_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    action_type: Mapped[str] = mapped_column(String(48), nullable=False, index=True)
+    actor_qq: Mapped[int | None] = mapped_column(BigInteger, nullable=True, index=True)
+    target_qq: Mapped[int | None] = mapped_column(BigInteger, nullable=True, index=True)
+    group_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True, index=True)
+    decision_source: Mapped[str] = mapped_column(String(32), default="auto", nullable=False)  # auto | admin_approved | admin_rejected | blocked | hitl_pending
+    status: Mapped[str] = mapped_column(String(32), default="ok", nullable=False)
+    summary: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    receipt_json: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False, index=True)
+
+
+class PendingAdminApproval(Base):
+    """Persistent HITL approval queue for friend requests, group invites, and borderline actions."""
+
+    __tablename__ = "pending_admin_approvals"
+    __table_args__ = (
+        Index("ix_pending_admin_approvals_status_exp", "status", "expires_at"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    approval_code: Mapped[str] = mapped_column(String(16), unique=True, nullable=False, index=True)
+    event_type: Mapped[str] = mapped_column(String(32), nullable=False, index=True)  # friend_request | group_request | cross_group_action
+    flag: Mapped[str] = mapped_column(String(256), default="", nullable=False)
+    sub_type: Mapped[str] = mapped_column(String(32), default="", nullable=False)
+    requester_qq: Mapped[int] = mapped_column(BigInteger, nullable=False, index=True)
+    requester_name: Mapped[str] = mapped_column(String(128), default="", nullable=False)
+    group_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True, index=True)
+    comment: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    payload_json: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict, nullable=False)
+    status: Mapped[str] = mapped_column(String(24), default="pending", nullable=False, index=True)  # pending | approved | rejected | expired | failed
+    resolved_by: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    resolution_note: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

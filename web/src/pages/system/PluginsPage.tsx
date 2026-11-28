@@ -41,13 +41,13 @@ export function PluginsPage() {
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = 'echosea_diagnostics_v2.1.0.json';
+      a.download = 'echosea_diagnostics_v2.1.1.json';
       document.body.appendChild(a);
       a.click();
       a.remove();
       URL.revokeObjectURL(url);
     },
-    onSuccess: () => toast.success('已导出全脱敏系统诊断包 (echosea_diagnostics_v2.1.0.json)'),
+    onSuccess: () => toast.success('已导出全脱敏系统诊断包 (echosea_diagnostics_v2.1.1.json)'),
     onError: err => toast.error(err instanceof Error ? err.message : '导出失败'),
   });
 

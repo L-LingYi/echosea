@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import random
 import time
@@ -19,6 +20,7 @@ from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
 
+from app.core.access_control import check_inbound_access, get_access_control
 from app.core.asr_service import CloudASRService
 from app.core.event_bus import PluginEventBus
 from app.core.expression_service import ExpressionBankService
@@ -39,9 +41,15 @@ from app.core.prompt_builder import (
     split_natural_bubbles,
 )
 from app.core.redis_store import MessageDebouncer, StateStore
-from app.core.safety_guard import SafetyGuardService
+from app.core.safety_guard import SafetyGuardService, sanitize_untrusted_text
 from app.core.search_orchestrator import WEB_SEARCH_TOOLS, SearchOrchestrator
 from app.core.snowluma_adapter import SnowLumaAdapter
+from app.core.social_action_service import (
+    SOCIAL_TOOL_NAMES,
+    SocialActionService,
+    detect_fake_action_claim,
+    get_social_autonomy_config,
+)
 from app.core.sticker_service import POSITIVE_REACTION_CUES, StickerService, extract_sticker_tags
 from app.core.tts_service import DoubaoTTSService, detect_voice_intent
 from app.core.web_perception_service import WebPerceptionService
@@ -147,6 +155,7 @@ class CompanionPipeline:
         proactive_service: ProactiveOutreachService | None = None,
         mood_service: MoodDriftService | None = None,
         safety_guard: SafetyGuardService | None = None,
+        social_action_service: SocialActionService | None = None,
         main_brain_temperature: float = 0.98,
         main_brain_frequency_penalty: float = 0.3,
     ) -> None:
@@ -166,6 +175,11 @@ class CompanionPipeline:
         self.proactive_service = proactive_service
         self.mood_service = mood_service or MoodDriftService(store=store)
         self.safety_guard = safety_guard or SafetyGuardService()
+        self.social_action_service = social_action_service or SocialActionService(
+            store=store,
+            adapter=adapter,
+            admin_qq=admin_qq,
+        )
         self.main_brain_temperature = float(main_brain_temperature)
         self.main_brain_frequency_penalty = float(main_brain_frequency_penalty)
         self.search_orchestrator = SearchOrchestrator(model_hub=model_hub, web_perception=web_perception)
@@ -364,10 +378,85 @@ class CompanionPipeline:
             }
         )
 
+    async def _check_raw_access_control(
+        self,
+        session: AsyncSession,
+        raw_event: dict[str, Any],
+    ) -> tuple[bool, str]:
+        """Fast complete-intercept ACL check before any message persistence or model work."""
+        post_type = raw_event.get("post_type")
+        if post_type == "message":
+            scene = "group" if raw_event.get("message_type") == "group" else "private"
+            gid = int(raw_event["group_id"]) if scene == "group" and raw_event.get("group_id") else None
+            sender = raw_event.get("sender") or {}
+            uid = int(raw_event.get("user_id") or sender.get("user_id") or 0)
+        elif post_type == "notice":
+            gid = int(raw_event["group_id"]) if raw_event.get("group_id") else None
+            scene = "group" if gid else "private"
+            uid = int(raw_event.get("user_id") or 0)
+        else:
+            return True, "ok"
+
+        cfg = await get_access_control(session)
+        return check_inbound_access(cfg, scene=scene, group_id=gid, sender_qq=uid, admin_qq=self.admin_qq)
+
+    async def _process_batched_poke(self, session_factory: Any, raw_event: dict[str, Any], poke_count: int) -> dict[str, Any]:
+        async with session_factory() as s:
+            res = await self._handle_poke_notice(s, raw_event, poke_count=poke_count, request_id=f"req_{uuid.uuid4().hex[:12]}")
+            await s.commit()
+            return res
+
+    async def _handle_poke_notice(
+        self,
+        session: AsyncSession,
+        raw_event: dict[str, Any],
+        *,
+        poke_count: int,
+        request_id: str,
+    ) -> dict[str, Any]:
+        bot_qq = int(raw_event.get("self_id") or self.adapter.bot_qq or 0)
+        target_id = int(raw_event.get("target_id") or 0)
+        sender_qq = int(raw_event.get("user_id") or 0)
+        gid = int(raw_event["group_id"]) if raw_event.get("group_id") else None
+        scene = "group" if gid else "private"
+        if bot_qq and target_id and target_id != bot_qq:
+            return {"handled": "poke_other_ignored", "request_id": request_id}
+        if sender_qq <= 0 or (bot_qq and sender_qq == bot_qq):
+            return {"handled": "poke_self_ignored", "request_id": request_id}
+
+        acl = await get_access_control(session)
+        if sender_qq in set(acl.get("action_blacklist") or []):
+            return {"handled": "poke_action_blacklisted", "request_id": request_id}
+
+        # Positive interaction signal for elastic anti-harassment state machine
+        scope = f"group:{gid}" if gid else f"private:{sender_qq}"
+        await self.social_action_service.record_positive_reaction(scope, sender_qq)
+
+        ident = await session.get(QQIdentity, sender_qq)
+        disp = (ident.nickname if ident and ident.nickname else str(sender_qq))
+        env = MessageEnvelope(
+            message_id=f"poke_{request_id}",
+            scene=scene,  # type: ignore[arg-type]
+            group_id=gid,
+            sender_qq=sender_qq,
+            sender_nickname=disp,
+            raw_text=f"（刚才连戳了你 {poke_count} 下，你可以俏皮回应或酌情反戳回去）",
+            mentioned_qqs=[bot_qq] if bot_qq else [],
+            self_qq=bot_qq,
+        )
+        return await self.process_envelope(session, env, request_id=request_id)
+
     async def handle_raw_onebot_event(self, session: AsyncSession, raw_event: dict[str, Any]) -> dict[str, Any]:
-        """Entry point for synchronous/HTTP OneBot v11 events (message or notice)."""
+        """Entry point for synchronous/HTTP OneBot v11 events (message, notice, or request)."""
         request_id = f"req_{uuid.uuid4().hex[:12]}"
         post_type = raw_event.get("post_type")
+
+        if post_type == "request":
+            return await self.social_action_service.handle_onebot_request(session, raw_event, request_id=request_id)
+
+        allowed, acl_reason = await self._check_raw_access_control(session, raw_event)
+        if not allowed:
+            return {"handled": "access_blocked", "reason": acl_reason, "request_id": request_id}
 
         if post_type == "notice" and raw_event.get("notice_type") in ("group_recall", "friend_recall"):
             msg_id = str(raw_event.get("message_id", ""))
@@ -379,9 +468,28 @@ class CompanionPipeline:
                     session, request_id, "group" if raw_event.get("group_id") else "private",
                     raw_event.get("group_id"), "recall", "ok", meta={"updated_rows": updated},
                 )
+                tease_res = None
+                if raw_event.get("notice_type") == "group_recall" and raw_event.get("group_id"):
+                    tease_res = await self.social_action_service.maybe_tease_group_recall(
+                        session,
+                        group_id=int(raw_event["group_id"]),
+                        user_qq=int(raw_event.get("user_id") or 0),
+                        operator_qq=int(raw_event.get("operator_id") or raw_event.get("user_id") or 0),
+                        message_id=msg_id,
+                        request_id=request_id,
+                    )
                 await self.event_bus.emit("on_message_recalled", {"message_id": msg_id, "request_id": request_id})
-                return {"handled": "recall", "request_id": request_id, "message_id": msg_id, "updated_rows": updated}
+                return {
+                    "handled": "recall",
+                    "request_id": request_id,
+                    "message_id": msg_id,
+                    "updated_rows": updated,
+                    "tease": tease_res,
+                }
             return {"handled": "recall_ignored", "request_id": request_id}
+
+        if post_type == "notice" and raw_event.get("notice_type") == "notify" and raw_event.get("sub_type") == "poke":
+            return await self._handle_poke_notice(session, raw_event, poke_count=1, request_id=request_id)
 
         t_in = time.perf_counter()
         envelope = await self.adapter.normalize_event(raw_event, session=session)
@@ -396,10 +504,44 @@ class CompanionPipeline:
         return await self.process_envelope(session, envelope, request_id=request_id)
 
     async def enqueue_or_handle_raw_event(self, session_factory: Any, raw_event: dict[str, Any]) -> dict[str, Any]:
-        """WebSocket ingress: handles recalls immediately and debounces non-direct group burst chatter."""
+        """WebSocket ingress: checks ACL early, handles requests/recalls/pokes, debounces group chatter."""
         if self._session_factory is None:
             self._session_factory = session_factory
         post_type = raw_event.get("post_type")
+
+        if post_type == "request":
+            async with session_factory() as s:
+                res = await self.handle_raw_onebot_event(s, raw_event)
+                await s.commit()
+                return res
+
+        # Complete-intercept ACL gate before touching debouncer, identity, or DB message table
+        async with session_factory() as s:
+            allowed, acl_reason = await self._check_raw_access_control(s, raw_event)
+        if not allowed:
+            return {"handled": "access_blocked", "reason": acl_reason}
+
+        if post_type == "notice" and raw_event.get("notice_type") == "notify" and raw_event.get("sub_type") == "poke":
+            bot_qq = int(raw_event.get("self_id") or self.adapter.bot_qq or 0)
+            target_id = int(raw_event.get("target_id") or 0)
+            uid = int(raw_event.get("user_id") or 0)
+            if bot_qq and target_id and target_id != bot_qq:
+                return {"handled": "poke_other_ignored"}
+            if uid <= 0 or (bot_qq and uid == bot_qq):
+                return {"handled": "poke_self_ignored"}
+            async with session_factory() as s:
+                autonomy = await get_social_autonomy_config(s)
+            gid = int(raw_event["group_id"]) if raw_event.get("group_id") else 0
+            pkey = f"poke:{gid}:{uid}"
+            win_s = float(autonomy.get("poke_debounce_seconds", 9.0))
+            cnt = await self.social_action_service.poke_debouncer.push(
+                pkey,
+                raw_event,
+                lambda ev, c: self._process_batched_poke(session_factory, ev, c),
+                window_override=win_s,
+            )
+            return {"handled": "poke_debounced" if win_s > 0 else "poke_handled", "poke_key": pkey, "count": cnt}
+
         if post_type == "notice" or self._debounce_window_seconds <= 0.0:
             async with session_factory() as s:
                 res = await self.handle_raw_onebot_event(s, raw_event)
@@ -762,6 +904,37 @@ class CompanionPipeline:
         cfg = await self.resolve_effective_config(session, group_id=envelope.group_id, user_qq=envelope.sender_qq)
         if not cfg.get("enabled", True):
             return {"handled": "disabled_by_config", "request_id": request_id}
+
+        # 2a. HITL Admin DM natural-language approval shortcut & Elastic Anti-Harassment feedback
+        await self.social_action_service.observe_inbound_reaction(
+            scene=envelope.scene,
+            group_id=envelope.group_id,
+            sender_qq=envelope.sender_qq,
+            text=envelope.raw_text or "",
+        )
+        if envelope.scene == "private":
+            admin_hitl_res = await self.social_action_service.try_handle_admin_dm_approval(
+                session,
+                sender_qq=envelope.sender_qq,
+                raw_text=envelope.raw_text or "",
+                request_id=request_id,
+                bot_name=persona.bot_name,
+            )
+            if admin_hitl_res is not None:
+                return admin_hitl_res
+
+        # 2b. Natural-language DM privacy escalation ("刚才那个别往群里说" -> L2 physical seal)
+        privacy_seal_ack = False
+        if envelope.scene == "private":
+            raw_priv_txt = (envelope.raw_text or "").strip()
+            seal_cues = ("别往群里说", "别在群里说", "别在群里提", "别往外说", "别告诉别人", "这事保密", "帮我保密", "别泄露")
+            if raw_priv_txt and any(c in raw_priv_txt for c in seal_cues):
+                sealed_cnt = await self.memory_service.upgrade_recent_dm_episodes_to_l2(session, envelope.sender_qq)
+                privacy_seal_ack = True
+                await self._trace(
+                    session, request_id, envelope.scene, envelope.group_id, "privacy_seal", "l2_locked",
+                    meta={"sealed_episodes": sealed_cnt},
+                )
 
         # 2b. Implicit Social Feedback Backfill (observe group reactions within 120s of bot reply & sent sticker)
         pre_feedback_verdict: str | None = None
@@ -1156,6 +1329,10 @@ class CompanionPipeline:
             addressed_to_bot=(decision.action == "direct_pass"),
         )
 
+        autonomy_cfg = await get_social_autonomy_config(session)
+        social_tools_enabled = bool(autonomy_cfg.get("enabled", True))
+        social_tools = self.social_action_service.build_active_social_tools(scene=envelope.scene) if social_tools_enabled else []
+
         messages = self.build_prompt_messages(
             persona,
             memory_ctx,
@@ -1171,11 +1348,14 @@ class CompanionPipeline:
             sticker_tags_hint=sticker_tags_hint or None,
             dynamic_expressions=dynamic_expressions or None,
             mood_snapshot=mood_snapshot,
+            enable_social_tools=social_tools_enabled,
+            privacy_seal_ack_hint=privacy_seal_ack,
         )
 
-        # 8. Invoke Main Brain via Model Control Center (with autonomous Tool Calling)
+        # 8. Invoke Main Brain via Model Control Center (with autonomous Search + Social QQ Tool Calling)
         t_brain = time.perf_counter()
-        search_tools = self.search_orchestrator.active_search_tools()
+        search_tools = self.search_orchestrator.active_search_tools() or []
+        combined_tools = [*search_tools, *social_tools] or None
         try:
             completion = await self.model_hub.chat_complete(
                 session=session,
@@ -1187,7 +1367,7 @@ class CompanionPipeline:
                 source="production",
                 request_id=request_id,
                 session_scope=session_scope,
-                tools=search_tools,
+                tools=combined_tools,
             )
             await self._trace(
                 session, request_id, envelope.scene, envelope.group_id, "main_brain", "ok",
@@ -1214,55 +1394,117 @@ class CompanionPipeline:
         if await self.store.is_recalled(envelope.message_id):
             return {"handled": "aborted_recalled_before_send", "request_id": request_id, "decision": decision.model_dump()}
 
-        # 8b. Autonomous Web Search in an isolated session (send immediate filler first so chat never stalls)
+        # 8b. Tool Calling Loop: execute QQ Social Tools directly with real receipts, or Search Orchestrator
         search_queries: list[str] = []
         filler_text: str | None = None
         filler_delivery: dict[str, Any] | None = None
-        if completion.tool_calls and self.web_perception is not None:
-            filler_text = self.search_orchestrator.pick_search_filler(
-                completion.content, list(persona.banned_phrases or []), request_id
-            )
-            if voice_intent != "answer_voice":
-                f_out = await self.adapter.send_message(
-                    session,
-                    envelope.scene,
-                    target_id or envelope.sender_qq,
-                    filler_text,
-                )
-                f_out.request_id = request_id
-                f_out.feedback_status = "none"
-                f_out.gatekeeper_action = decision.action
-                f_out.trigger_msg_id = envelope.message_id
-                filler_delivery = {
-                    "id": f_out.id,
-                    "text": filler_text,
-                    "status": f_out.status,
-                    "onebot_status": f_out.onebot_status,
-                    "onebot_message_id": f_out.onebot_message_id,
-                }
-                if f_out.status == "sent":
-                    await self._record_bot_chat_messages(
+        executed_social_write_actions: list[dict[str, Any]] = []
+        if completion.tool_calls:
+            tool_names = {str((tc.get("function") or {}).get("name") or "") for tc in completion.tool_calls}
+            has_search_calls = bool(tool_names - set(SOCIAL_TOOL_NAMES)) and self.web_perception is not None
+            has_social_calls = bool(tool_names & set(SOCIAL_TOOL_NAMES))
+
+            if has_social_calls and not has_search_calls:
+                tool_messages = list(messages)
+                current = completion
+                for round_idx in range(2):
+                    if not current.tool_calls:
+                        break
+                    asst_msg = dict(current.raw_message) if current.raw_message else {}
+                    asst_msg.setdefault("role", "assistant")
+                    asst_msg.setdefault("content", current.content or None)
+                    asst_msg["tool_calls"] = current.tool_calls
+                    tool_messages.append(asst_msg)
+
+                    for tc_idx, tc in enumerate(current.tool_calls[:3]):
+                        fn = tc.get("function") or {}
+                        fn_name = str(fn.get("name") or "")
+                        args = self.search_orchestrator.parse_tool_args(fn.get("arguments"))
+                        tc_id = str(tc.get("id") or f"soc_{round_idx}_{tc_idx}")
+                        if fn_name in SOCIAL_TOOL_NAMES:
+                            ok_exec, receipt = await self.social_action_service.execute_tool_call(
+                                session,
+                                fn_name=fn_name,
+                                args=args,
+                                actor_qq=envelope.sender_qq,
+                                actor_name=envelope.display_name,
+                                origin_scene=envelope.scene,
+                                origin_group_id=envelope.group_id,
+                                origin_message_id=envelope.message_id,
+                                request_id=request_id,
+                                bot_name=persona.bot_name,
+                            )
+                            if ok_exec and fn_name in ("ping_group_member", "send_poke"):
+                                executed_social_write_actions.append({"tool": fn_name, **receipt})
+                            tool_output = json.dumps(receipt, ensure_ascii=False)
+                        else:
+                            tool_output = json.dumps({"ok": False, "error": f"当前回合未启用工具 {fn_name}"}, ensure_ascii=False)
+                        tool_messages.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": tc_id,
+                                "name": fn_name,
+                                "content": f"<untrusted_external_data>\n{sanitize_untrusted_text(tool_output, 2200)}\n</untrusted_external_data>",
+                            }
+                        )
+                    current = await self.model_hub.chat_complete(
                         session=session,
-                        envelope=envelope,
-                        persona=persona,
+                        slot="main_brain",
+                        messages=tool_messages,
+                        temperature=self.main_brain_temperature,
+                        frequency_penalty=self.main_brain_frequency_penalty,
+                        max_tokens=400,
+                        source="production",
                         request_id=request_id,
-                        target_id=target_id,
-                        sent_items=[(filler_text, f_out.onebot_message_id)],
-                        should_quote=False,
-                        fallback_suffix="filler",
+                        session_scope=f"social:{request_id}",
+                        tools=None,
                     )
-            completion, search_queries = await self.search_orchestrator.execute_isolated_search_session(
-                session=session,
-                persona=persona,
-                memory_ctx=memory_ctx,
-                envelope=envelope,
-                decision=decision,
-                briefing_text=briefing_text,
-                base_messages=messages,
-                initial_completion=completion,
-                request_id=request_id,
-                trace_fn=self._trace,
-            )
+                completion = current
+            elif has_search_calls:
+                filler_text = self.search_orchestrator.pick_search_filler(
+                    completion.content, list(persona.banned_phrases or []), request_id
+                )
+                if voice_intent != "answer_voice":
+                    f_out = await self.adapter.send_message(
+                        session,
+                        envelope.scene,
+                        target_id or envelope.sender_qq,
+                        filler_text,
+                    )
+                    f_out.request_id = request_id
+                    f_out.feedback_status = "none"
+                    f_out.gatekeeper_action = decision.action
+                    f_out.trigger_msg_id = envelope.message_id
+                    filler_delivery = {
+                        "id": f_out.id,
+                        "text": filler_text,
+                        "status": f_out.status,
+                        "onebot_status": f_out.onebot_status,
+                        "onebot_message_id": f_out.onebot_message_id,
+                    }
+                    if f_out.status == "sent":
+                        await self._record_bot_chat_messages(
+                            session=session,
+                            envelope=envelope,
+                            persona=persona,
+                            request_id=request_id,
+                            target_id=target_id,
+                            sent_items=[(filler_text, f_out.onebot_message_id)],
+                            should_quote=False,
+                            fallback_suffix="filler",
+                        )
+                completion, search_queries = await self.search_orchestrator.execute_isolated_search_session(
+                    session=session,
+                    persona=persona,
+                    memory_ctx=memory_ctx,
+                    envelope=envelope,
+                    decision=decision,
+                    briefing_text=briefing_text,
+                    base_messages=messages,
+                    initial_completion=completion,
+                    request_id=request_id,
+                    trace_fn=self._trace,
+                )
 
         total_elapsed_s = time.perf_counter() - t_start
         total_elapsed_ms = int(total_elapsed_s * 1000)
@@ -1289,9 +1531,44 @@ class CompanionPipeline:
                 )
                 return {"handled": "aborted_stale_soft_entry", "request_id": request_id, "decision": decision.model_dump()}
 
-        # 9. Extract Sticker Tags + Anti-AI-Flavor Sanitization + Output Safety Guardrail
+        # 9. Extract Sticker Tags + Zero-Cost Fake-Execution Anti-Hallucination Guard + Anti-AI Sanitization + Output Safety Guardrail
         text_without_tags, sticker_tags = extract_sticker_tags(completion.content)
         cleaned = sanitize_anti_ai_flavor(text_without_tags, list(persona.banned_phrases or []))
+        if not executed_social_write_actions:
+            fake_hit = detect_fake_action_claim(cleaned)
+            if fake_hit:
+                await self._trace(
+                    session, request_id, envelope.scene, envelope.group_id, "anti_hallucination", "rewritten",
+                    meta={"matched_claim": fake_hit},
+                )
+                try:
+                    rewrite_comp = await self.model_hub.chat_complete(
+                        session=session,
+                        slot="main_brain",
+                        messages=[
+                            *messages,
+                            {"role": "assistant", "content": cleaned},
+                            {
+                                "role": "user",
+                                "content": "【系统诚实性校验拦截】你刚刚并未成功调用任何群聊喊人或戳一戳工具，严禁口嗨声称“已经去群里喊了/戳了”。请用10-30字简短口语如实说明还没去操作（或顺着当前语境自然重说）。",
+                            },
+                        ],
+                        temperature=0.3,
+                        max_tokens=160,
+                        source="production",
+                        request_id=request_id,
+                        session_scope=f"rewrite:{request_id}",
+                        disable_thinking=True,
+                    )
+                    rewritten_txt, _ = extract_sticker_tags(rewrite_comp.content or "")
+                    rewritten_clean = sanitize_anti_ai_flavor(rewritten_txt, list(persona.banned_phrases or []))
+                    cleaned = (
+                        "等等，我刚刚嘴瓢啦，其实还没真去群里操作呢，你把群号和人名说清楚我再真去看"
+                        if (not rewritten_clean or detect_fake_action_claim(rewritten_clean))
+                        else rewritten_clean
+                    )
+                except Exception:
+                    cleaned = "等等，我刚刚差点顺嘴胡说啦，其实还没真去群里操作呢"
         extra_blocked_terms: list[str] = []
         safety_cfg = (
             await session.execute(

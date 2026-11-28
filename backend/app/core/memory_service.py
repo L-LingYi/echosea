@@ -373,7 +373,7 @@ class MemoryService:
             )
             ambient_summaries = [s.summary_text for s in (await session.execute(amb_stmt)).scalars().all()]
 
-        # L3 Episodic Memory (SQL-enforced semi-isolation + optional Hybrid FTS/Vector/RRF recall, excludes archived!)
+        # L3 Episodic Memory (SQL-enforced 4-tier contextual privacy: L0/L1/L2/L3 + Hybrid RRF recall)
         clean_query = (query_text or "").strip()
         ep_limit = (4 if scene == "group" else 6) if (clean_query or query_embedding) else (2 if scene == "group" else 4)
         iso_filter = (
@@ -443,6 +443,43 @@ class MemoryService:
             )
             episodes = list((await session.execute(ep_stmt)).scalars().all())
             candidate_count = len(episodes)
+
+        # L3 Contextual Privacy tiers (L0 background daily + L1 existence-only tease) strictly EXCLUDING L2 at SQL level
+        contextual_l0: list[dict[str, Any]] = []
+        contextual_l1: list[dict[str, Any]] = []
+        if scene == "group":
+            ctx_stmt = (
+                select(MemoryEpisode)
+                .where(
+                    MemoryEpisode.is_archived.is_(False),
+                    MemoryEpisode.invalidated_at.is_(None),
+                    MemoryEpisode.scope == "private_dm",
+                    MemoryEpisode.qq_id == sender_qq,
+                    MemoryEpisode.privacy_tier.in_(("L0", "L1")),
+                )
+                .order_by(MemoryEpisode.importance.desc(), MemoryEpisode.created_at.desc())
+                .limit(12)
+            )
+            ctx_rows = list((await session.execute(ctx_stmt)).scalars().all())
+            l0_rows = [ep for ep in ctx_rows if ep.privacy_tier == "L0"]
+            if l0_rows:
+                ranked_l0 = self._hybrid_rank_episodes(l0_rows, clean_query, query_embedding, None, limit=2)
+                for ep in ranked_l0:
+                    contextual_l0.append({"id": ep.id, "title": ep.title, "content": ep.content[:140]})
+
+            l1_rows = [ep for ep in ctx_rows if ep.privacy_tier == "L1"]
+            if l1_rows and clean_query:
+                secret_cues = ("秘密", "私聊", "小声", "偷偷", "答应", "约定", "吐槽", "说过", "啥事", "小秘密")
+                q_toks = self._tokenize_for_recall(clean_query)
+                asks_secret = any(cue in clean_query for cue in secret_cues)
+                for ep in l1_rows:
+                    summary_txt = (ep.privacy_summary or "").strip() or f"与「{ep.title[:20]}」有关的私下小事"
+                    ep_toks = self._tokenize_for_recall(f"{ep.title} {summary_txt}")
+                    if asks_secret or (q_toks and (q_toks & ep_toks)):
+                        # NEVER inject raw ep.content for L1! Only existence summary.
+                        contextual_l1.append({"id": ep.id, "title": ep.title, "summary": summary_txt[:120]})
+                        if len(contextual_l1) >= 2:
+                            break
 
         # L4 Acquaintance Card (Strict Semi-Isolation) & Approved Group Expressions
         identity = await session.get(QQIdentity, sender_qq)
@@ -521,6 +558,8 @@ class MemoryService:
                 }
                 for ep in episodes
             ],
+            "l3_contextual_l0": contextual_l0,
+            "l3_contextual_l1": contextual_l1,
             "l4_acquaintance": acquaintance_card,
             "l4_group_slang": approved_slang,
             "l5_self_state": self_state,
@@ -644,6 +683,35 @@ class MemoryService:
             return "UPDATE"
         return None
 
+    async def upgrade_recent_dm_episodes_to_l2(
+        self,
+        session: AsyncSession,
+        qq_id: int,
+        hours: int = 72,
+    ) -> int:
+        """Immediately seal recent private_dm episodes for qq_id to L2 (physical SQL isolation)."""
+        cutoff = datetime.now(timezone.utc) - timedelta(hours=max(1, hours))
+        rows = list(
+            (
+                await session.execute(
+                    select(MemoryEpisode).where(
+                        MemoryEpisode.scope == "private_dm",
+                        MemoryEpisode.qq_id == int(qq_id),
+                        MemoryEpisode.privacy_tier != "L2",
+                        MemoryEpisode.created_at >= cutoff,
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        for ep in rows:
+            ep.privacy_tier = "L2"
+            ep.privacy_summary = ""
+        if rows:
+            await session.flush()
+        return len(rows)
+
     async def upsert_episode_with_resolution(
         self,
         session: AsyncSession,
@@ -658,6 +726,8 @@ class MemoryService:
         event_date: Any = None,
         embedding: list[float] | None = None,
         model_hub: Any = None,
+        privacy_tier: str | None = None,
+        privacy_summary: str = "",
     ) -> tuple[str, MemoryEpisode | None]:
         """Resolve ADD / UPDATE / INVALIDATE before saving an episodic memory to prevent context rot."""
         now_utc = datetime.now(timezone.utc)
@@ -738,12 +808,18 @@ class MemoryService:
             await session.flush()
             return "INVALIDATE", None
 
+        resolved_tier = str(privacy_tier or ("L0" if scope in ("public_group", "self") else "L2")).upper()
+        if resolved_tier not in ("L0", "L1", "L2", "L3"):
+            resolved_tier = "L0" if scope in ("public_group", "self") else "L2"
+
         new_ep = MemoryEpisode(
             scope=scope,
             group_id=group_id,
             qq_id=qq_id,
             title=title[:200],
             content=content,
+            privacy_tier=resolved_tier,
+            privacy_summary=(privacy_summary or "")[:300],
             importance=importance,
             is_anniversary=is_anniversary,
             event_date=event_date,

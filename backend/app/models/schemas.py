@@ -155,6 +155,29 @@ class EpisodeUpdateRequest(BaseModel):
     importance: float | None = Field(default=None, ge=0.0, le=1.0)
     is_anniversary: bool | None = None
     is_archived: bool | None = None
+    privacy_tier: Literal["L0", "L1", "L2", "L3"] | None = None
+    privacy_summary: str | None = None
+
+
+class EpisodePrivacyUpdateRequest(BaseModel):
+    privacy_tier: Literal["L0", "L1", "L2", "L3"]
+    privacy_summary: str | None = None
+
+
+class AccessControlUpdateRequest(BaseModel):
+    group_mode: Literal["blacklist", "whitelist", "disabled"] = "blacklist"
+    group_whitelist: list[int] | list[str] | str = Field(default_factory=list)
+    group_blacklist: list[int] | list[str] | str = Field(default_factory=list)
+    private_mode: Literal["blacklist", "whitelist", "disabled"] = "blacklist"
+    private_whitelist: list[int] | list[str] | str = Field(default_factory=list)
+    private_blacklist: list[int] | list[str] | str = Field(default_factory=list)
+    exempt_admin_qq: bool = True
+    action_blacklist: list[int] | list[str] | str = Field(default_factory=list)
+    social_autonomy: dict[str, Any] | None = None
+
+
+class ApprovalResolveRequest(BaseModel):
+    action: Literal["approve", "reject"]
 
 
 # --- Alerts ---

@@ -171,6 +171,8 @@ def build_prompt_messages(
     sticker_tags_hint: list[str] | None = None,
     dynamic_expressions: list[dict[str, Any]] | None = None,
     mood_snapshot: dict[str, Any] | None = None,
+    enable_social_tools: bool = False,
+    privacy_seal_ack_hint: bool = False,
 ) -> list[dict[str, Any]]:
     """Prompt Cache optimized layout:
     1. Static prefix (positive persona + identity + search tool policy + untrusted boundary) FIRST
@@ -202,6 +204,11 @@ def build_prompt_messages(
         static_lines.append(
             f"[联网工具使用准则] {tool_intro}"
             f"仅在涉及{tool_scope}自主调用；日常闲聊直接回复。调用时可顺带一句极简过渡语（如「等我查一下哈」）。"
+        )
+    if enable_social_tools:
+        static_lines.append(
+            "[QQ真实动作闭环准则] 如需在群里@喊人（ping_group_member）、戳一戳（send_poke）、查看群近况（peek_group_recent）或贴表情回应（set_msg_emoji_like），"
+            "必须真实调用对应工具并严格根据工具返回的真实回执回答；未调用工具或返回失败/待审批时，绝不准假装自己已经去群里喊了或戳了。"
         )
 
     messages: list[dict[str, Any]] = [
@@ -281,6 +288,20 @@ def build_prompt_messages(
     if memory_ctx["l3_episodes"]:
         dynamic_parts.append(
             "[相关情景记忆]\n" + "\n".join(f"- {e['title']}: {e['content']}" for e in memory_ctx["l3_episodes"])
+        )
+    if memory_ctx.get("l3_contextual_l0"):
+        dynamic_parts.append(
+            "[熟人日常印象（自然知道即可，不必强调是在私聊说的）]\n"
+            + "\n".join(f"- {e['title']}: {e['content']}" for e in memory_ctx["l3_contextual_l0"])
+        )
+    if memory_ctx.get("l3_contextual_l1"):
+        dynamic_parts.append(
+            "[可卖关子、禁泄底] 仅知存在以下私下小约定/小秘密，只可用「这是我和ta的小秘密呀」等俏皮话打太极，严禁透露任何具体细节：\n"
+            + "\n".join(f"- {e['summary']}" for e in memory_ctx["l3_contextual_l1"])
+        )
+    if privacy_seal_ack_hint:
+        dynamic_parts.append(
+            "[隐私封口确认] 对方刚要求保密/别往群里说，系统已将其近期私聊记忆升级为 L2 物理封口隔离，请自然乖巧地答应保密。"
         )
     if memory_ctx["l1_working"]:
         history_items = list(memory_ctx["l1_working"][-14:])

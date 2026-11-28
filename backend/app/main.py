@@ -35,6 +35,7 @@ from app.core.reflection_service import ReflectionService
 from app.core.safety_guard import SafetyGuardService
 from app.core.scheduler import CoreScheduler
 from app.core.snowluma_adapter import SnowLumaAdapter
+from app.core.social_action_service import SocialActionService
 from app.core.sticker_service import StickerService
 from app.core.tts_service import DoubaoTTSService
 from app.core.update_service import UpdateService
@@ -117,7 +118,7 @@ def create_app(
         if db_mgr.engine.dialect.name == "postgresql":
             await db_mgr.apply_migration_files(
                 Path(__file__).resolve().parents[2] / "db",
-                ("migrations_v1_1.sql", "migrations_v1_2.sql", "migrations_v1_3.sql", "migrations_v1_4.sql", "migrations_v1_5.sql", "migrations_v2_0.sql"),
+                ("migrations_v1_1.sql", "migrations_v1_2.sql", "migrations_v1_3.sql", "migrations_v1_4.sql", "migrations_v1_5.sql", "migrations_v2_0.sql", "migrations_v2_1.sql"),
             )
         app.state.db_manager = db_mgr
 
@@ -181,6 +182,12 @@ def create_app(
         expression_service = ExpressionBankService()
         mood_service = MoodDriftService(store=store)
         safety_guard = SafetyGuardService()
+        social_action_service = SocialActionService(
+            store=store,
+            adapter=adapter,
+            admin_qq=settings.admin_qq,
+            timezone_name=settings.app_timezone,
+        )
         proactive_service = ProactiveOutreachService(
             adapter=adapter,
             model_hub=model_hub,
@@ -254,6 +261,7 @@ def create_app(
             proactive_service=proactive_service,
             mood_service=mood_service,
             safety_guard=safety_guard,
+            social_action_service=social_action_service,
             main_brain_temperature=settings.main_brain_temperature,
             main_brain_frequency_penalty=settings.main_brain_frequency_penalty,
         )
@@ -281,6 +289,7 @@ def create_app(
         app.state.proactive_service = proactive_service
         app.state.mood_service = mood_service
         app.state.safety_guard = safety_guard
+        app.state.social_action_service = social_action_service
         app.state.reflection_service = reflection_service
         app.state.web_perception = web_perception
         app.state.life_schedule = life_schedule
@@ -351,6 +360,7 @@ def create_app(
                 await asyncio.gather(*still_ws, return_exceptions=True)
 
         await adapter.drain_tasks(timeout=min(5.0, drain_timeout))
+        await pipeline.social_action_service.poke_debouncer.drain(timeout=2.0)
         await pipeline.debouncer.drain(timeout=3.0)
         await pipeline.drain_background_tasks(timeout=3.0)
         await event_bus.drain_background(timeout=min(5.0, drain_timeout))

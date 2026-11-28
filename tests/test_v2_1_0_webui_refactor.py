@@ -53,7 +53,7 @@ async def test_healthz_and_version_2_1_0(client_v21):
     assert resp.status_code == 200
     data = resp.json()
     assert data["status"] == "ok"
-    assert data["version"] == "2.1.0"
+    assert data["version"] == "2.1.1"
 
     # Verify SPA History fallback routes and wallpaper WebP static assets
     for spa_route in ("/", "/login", "/monitor/overview", "/memory/sea", "/config/models", "/system/updates"):

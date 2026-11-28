@@ -379,5 +379,7 @@ def test_webpage_fetch_toggle_keeps_web_search_enabled(monkeypatch):
             },
         ).json()
         assert res["handled"] == "direct_pass"
-        assert seen_tool_names and seen_tool_names[0] == ["web_search"]
+        assert seen_tool_names
+        assert "web_search" in seen_tool_names[0]
+        assert "fetch_webpage" not in seen_tool_names[0]
 

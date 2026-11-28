@@ -60,6 +60,19 @@ class SnowLumaAdapter:
         self._pending_echoes: dict[str, asyncio.Future[dict[str, Any]]] = {}
         self.sent_log: deque[dict[str, Any]] = deque(maxlen=200)
         self._dispatch_tasks: set[asyncio.Task[Any]] = set()
+        self.capabilities: dict[str, bool] = {
+            "send_group_msg": True,
+            "send_private_msg": True,
+            "group_poke": True,
+            "friend_poke": True,
+            "send_poke": True,
+            "set_msg_emoji_like": True,
+            "set_friend_add_request": True,
+            "set_group_add_request": True,
+            "get_group_member_list": True,
+        }
+        self.capabilities_probed: bool = False
+        self.capability_details: dict[str, Any] = {}
 
     @property
     def is_connected(self) -> bool:
@@ -73,6 +86,9 @@ class SnowLumaAdapter:
             "bot_qq": self.bot_qq,
             "connected_since": self._connected_since.isoformat() if self._connected_since else None,
             "last_heartbeat": self._last_heartbeat.isoformat() if self._last_heartbeat else None,
+            "capabilities_probed": self.capabilities_probed,
+            "capabilities": dict(self.capabilities),
+            "capability_details": dict(self.capability_details),
         }
 
     def attach_reverse_ws(self, ws: WebSocket) -> None:
@@ -125,7 +141,221 @@ class SnowLumaAdapter:
         finally:
             self._pending_echoes.pop(echo, None)
 
-    async def _call_action_data(self, action: str, params: dict[str, Any]) -> dict[str, Any] | None:
+    async def _call_action_raw(self, action: str, params: dict[str, Any], timeout: float = 4.0) -> dict[str, Any] | None:
+        """Invoke any OneBot v11 action over HTTP or active WS and return the full response envelope."""
+        if self.http_url and self.http_access_token:
+            headers = {"Authorization": f"Bearer {self.http_access_token or self.access_token}"}
+            try:
+                async with httpx.AsyncClient(timeout=timeout) as client:
+                    resp = await client.post(f"{self.http_url}/{action}", headers=headers, json=params)
+                    resp.raise_for_status()
+                    res = resp.json()
+                    if isinstance(res, dict):
+                        return res
+            except Exception as exc:
+                logger.debug("OneBot HTTP raw action %s failed: %s", action, exc)
+
+        ws_sender = None
+        if self._reverse_ws is not None:
+            ws_sender = self._reverse_ws.send_text
+        elif self._forward_ws is not None:
+            ws_sender = self._forward_ws.send
+        if ws_sender is not None:
+            echo = f"act_{uuid.uuid4().hex[:12]}"
+            frame = json.dumps({"action": action, "params": params, "echo": echo}, ensure_ascii=False)
+            loop = asyncio.get_running_loop()
+            fut: asyncio.Future[dict[str, Any]] = loop.create_future()
+            self._pending_echoes[echo] = fut
+            try:
+                await ws_sender(frame)
+                ack = await asyncio.wait_for(fut, timeout=timeout)
+                if isinstance(ack, dict):
+                    return ack
+            except Exception as exc:
+                logger.debug("OneBot WS raw action %s failed: %s", action, exc)
+            finally:
+                self._pending_echoes.pop(echo, None)
+
+        if self.http_url.startswith(("http://", "https://")) and not self.http_access_token:
+            headers = {"Authorization": f"Bearer {self.access_token}"} if self.access_token else {}
+            try:
+                async with httpx.AsyncClient(timeout=timeout) as client:
+                    resp = await client.post(f"{self.http_url}/{action}", headers=headers, json=params)
+                    resp.raise_for_status()
+                    res = resp.json()
+                    if isinstance(res, dict):
+                        return res
+            except Exception as exc:
+                logger.debug("OneBot HTTP fallback action %s failed: %s", action, exc)
+        return None
+
+    async def probe_capabilities(self) -> dict[str, bool]:
+        """CapabilityProbe: detect supported OneBot v11 & extension actions on startup/connect."""
+        ver = await self._call_action_raw("get_version_info", {}, timeout=3.0)
+        if isinstance(ver, dict) and ver.get("retcode") == 0 and isinstance(ver.get("data"), dict):
+            vdata = dict(ver["data"])
+            self.capability_details["version"] = vdata
+            app_name = str(vdata.get("app_name") or "").lower()
+            unsupported = vdata.get("unsupported_actions")
+            if isinstance(unsupported, list):
+                for act in unsupported:
+                    key = str(act or "").strip()
+                    if key:
+                        self.capabilities[key] = False
+            elif app_name and not any(k in app_name for k in ("napcat", "lagrange", "llonebot", "snowluma")):
+                # Unknown minimal OneBot implementation: verify extensions conservatively
+                self.capabilities.setdefault("set_msg_emoji_like", False)
+
+        # Optional capability endpoint some gateways expose
+        login_info = await self._call_action_raw("get_login_info", {}, timeout=3.0)
+        if isinstance(login_info, dict) and login_info.get("retcode") == 0 and isinstance(login_info.get("data"), dict):
+            uid = int(login_info["data"].get("user_id") or 0)
+            if uid > 0 and not self.bot_qq:
+                self.bot_qq = uid
+            self.capability_details["login_info"] = login_info["data"]
+
+        self.capabilities_probed = True
+        return dict(self.capabilities)
+
+    @staticmethod
+    def _is_unsupported_ret(res: dict[str, Any] | None) -> bool:
+        if not isinstance(res, dict):
+            return False
+        retcode = res.get("retcode")
+        msg = str(res.get("message") or res.get("wording") or res.get("msg") or "").lower()
+        return retcode in (1404, 404, -1) or any(tok in msg for tok in ("unsupported", "not found", "不支持", "未知action"))
+
+    async def send_group_ping(
+        self,
+        session: AsyncSession,
+        group_id: int,
+        target_qq: int,
+        text: str,
+        request_id: str | None = None,
+    ) -> OutboxDelivery:
+        """Send an @target_qq group message and return persisted OutboxDelivery receipt."""
+        echo = f"ping_{uuid.uuid4().hex[:12]}"
+        clean_text = (text or "").strip() or "喊你一下"
+        delivery = OutboxDelivery(
+            scene="group",
+            target_id=int(group_id),
+            payload_text=f"@{target_qq} {clean_text}",
+            status="pending",
+            request_id=request_id,
+            onebot_echo=echo,
+            feedback_status="none",
+        )
+        session.add(delivery)
+        await session.flush()
+
+        segments = [
+            {"type": "at", "data": {"qq": str(int(target_qq))}},
+            {"type": "text", "data": {"text": f" {clean_text}"}},
+        ]
+        try:
+            delivery.onebot_status, delivery.onebot_message_id = await self._send(
+                "send_group_msg", {"group_id": int(group_id), "message": segments}, echo
+            )
+            delivery.status = "sent"
+            delivery.sent_at = datetime.now(timezone.utc)
+        except Exception as exc:
+            delivery.onebot_status = "failed"
+            delivery.status = "failed"
+            delivery.error_message = str(exc)
+            logger.warning("SnowLuma send_group_ping failed: %s", exc)
+
+        self.sent_log.append(
+            {
+                "scene": "group",
+                "target_id": int(group_id),
+                "ping_qq": int(target_qq),
+                "text": clean_text,
+                "status": delivery.status,
+                "message_id": delivery.onebot_message_id,
+            }
+        )
+        await session.flush()
+        return delivery
+
+    async def send_poke(self, group_id: int | None, target_qq: int) -> dict[str, Any]:
+        """Execute group/private poke with OneBot v11 fallback & automatic unsupported capability disable."""
+        uid = int(target_qq)
+        attempts: list[tuple[str, dict[str, Any]]] = []
+        if group_id:
+            if self.capabilities.get("group_poke", True):
+                attempts.append(("group_poke", {"group_id": int(group_id), "user_id": uid}))
+            if self.capabilities.get("send_poke", True):
+                attempts.append(("send_poke", {"group_id": int(group_id), "user_id": uid}))
+        else:
+            if self.capabilities.get("friend_poke", True):
+                attempts.append(("friend_poke", {"user_id": uid}))
+            if self.capabilities.get("send_poke", True):
+                attempts.append(("send_poke", {"user_id": uid}))
+
+        if not attempts:
+            return {"ok": False, "unsupported": True, "error": "poke capability disabled"}
+
+        last_err = "no_response"
+        for action, params in attempts:
+            res = await self._call_action_raw(action, params, timeout=4.0)
+            if isinstance(res, dict) and res.get("retcode") == 0:
+                self.sent_log.append({"type": "poke", "action": action, "group_id": group_id, "target_qq": uid, "status": "sent"})
+                return {"ok": True, "action": action, "group_id": group_id, "target_qq": uid}
+            if self._is_unsupported_ret(res):
+                self.capabilities[action] = False
+                last_err = str((res or {}).get("message") or (res or {}).get("wording") or f"{action} unsupported")
+            elif isinstance(res, dict):
+                last_err = str(res.get("message") or res.get("wording") or f"retcode={res.get('retcode')}")
+        return {"ok": False, "unsupported": not any(self.capabilities.get(a, False) for a, _ in attempts), "error": last_err}
+
+    async def set_msg_emoji_like(self, message_id: str, emoji_id: str = "128077") -> dict[str, Any]:
+        """Attach an emoji reaction to a QQ message (`set_msg_emoji_like`)."""
+        if not self.capabilities.get("set_msg_emoji_like", True):
+            return {"ok": False, "unsupported": True, "error": "set_msg_emoji_like disabled"}
+        mid: Any = int(message_id) if str(message_id).lstrip("-").isdigit() else str(message_id)
+        res = await self._call_action_raw("set_msg_emoji_like", {"message_id": mid, "emoji_id": str(emoji_id)}, timeout=4.0)
+        if isinstance(res, dict) and res.get("retcode") == 0:
+            return {"ok": True, "message_id": str(message_id), "emoji_id": str(emoji_id)}
+        if self._is_unsupported_ret(res):
+            self.capabilities["set_msg_emoji_like"] = False
+            return {"ok": False, "unsupported": True, "error": "unsupported"}
+        return {"ok": False, "error": str((res or {}).get("message") or "set_msg_emoji_like_failed")}
+
+    async def set_friend_add_request(self, flag: str, approve: bool, remark: str = "") -> dict[str, Any]:
+        """Approve or reject an incoming OneBot v11 friend request."""
+        params: dict[str, Any] = {"flag": str(flag), "approve": bool(approve)}
+        if remark and approve:
+            params["remark"] = remark[:32]
+        res = await self._call_action_raw("set_friend_add_request", params, timeout=5.0)
+        if isinstance(res, dict) and res.get("retcode") == 0:
+            return {"ok": True, "flag": flag, "approve": approve}
+        return {"ok": False, "error": str((res or {}).get("message") or (res or {}).get("wording") or "friend_request_failed")}
+
+    async def set_group_add_request(self, flag: str, sub_type: str, approve: bool, reason: str = "") -> dict[str, Any]:
+        """Approve or reject an incoming OneBot v11 group invite/add request."""
+        params: dict[str, Any] = {"flag": str(flag), "sub_type": str(sub_type or "invite"), "approve": bool(approve)}
+        if reason and not approve:
+            params["reason"] = reason[:60]
+        res = await self._call_action_raw("set_group_add_request", params, timeout=5.0)
+        if isinstance(res, dict) and res.get("retcode") == 0:
+            return {"ok": True, "flag": flag, "sub_type": sub_type, "approve": approve}
+        return {"ok": False, "error": str((res or {}).get("message") or (res or {}).get("wording") or "group_request_failed")}
+
+    async def get_group_member_list_ids(self, group_id: int) -> set[int]:
+        """Best-effort fetch of live member QQ IDs for a group from OneBot."""
+        data = await self._call_action_data("get_group_member_list", {"group_id": int(group_id)})
+        if not isinstance(data, list):
+            return set()
+        out: set[int] = set()
+        for item in data:
+            if isinstance(item, dict) and item.get("user_id"):
+                try:
+                    out.add(int(item["user_id"]))
+                except (TypeError, ValueError):
+                    continue
+        return out
+
+    async def _call_action_data(self, action: str, params: dict[str, Any]) -> Any | None:
         """Invoke a OneBot read action (e.g. get_forward_msg, get_record) and return its `data` payload."""
         if self.http_url.startswith(("http://", "https://")):
             headers = {"Authorization": f"Bearer {self.http_access_token or self.access_token}"}
@@ -497,6 +727,9 @@ class SnowLumaAdapter:
                     self._last_heartbeat = self._connected_since
                     backoff = 2
                     logger.info("Connected to SnowLuma Forward WS at %s", self.ws_url)
+                    probe_task = asyncio.create_task(self.probe_capabilities(), name="snowluma_capability_probe")
+                    self._dispatch_tasks.add(probe_task)
+                    probe_task.add_done_callback(self._dispatch_tasks.discard)
                     async for raw in ws:
                         if stop_event.is_set():
                             break
