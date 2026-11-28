@@ -116,6 +116,8 @@ class MemoryEpisode(Base):
     recall_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     last_recalled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     is_archived: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    invalidated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, index=True)
+    superseded_by_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
 
 
@@ -286,6 +288,8 @@ class StickerAsset(Base):
     context_hint: Mapped[str] = mapped_column(Text, default="", nullable=False)
     appearance_count: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
     positive_reactions: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    negative_reactions: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    selection_weight: Mapped[float] = mapped_column(Float, default=1.0, nullable=False)
     origin: Mapped[str] = mapped_column(String(16), default="auto", nullable=False)  # auto | manual
     status: Mapped[str] = mapped_column(String(16), default="pending", nullable=False)  # pending | approved | rejected
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
@@ -426,3 +430,37 @@ class EvolutionSuggestion(Base):
     expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
     reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class ExpressionExample(Base):
+    """Dynamic Situation -> Style expression bank for contextual few-shot retrieval."""
+
+    __tablename__ = "expression_bank"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    situation: Mapped[str] = mapped_column(String(256), nullable=False)
+    style_reply: Mapped[str] = mapped_column(Text, nullable=False)
+    tone_tag: Mapped[str] = mapped_column(String(32), default="casual", nullable=False)  # casual | micro_tease | light_snark | helpful
+    scene: Mapped[str] = mapped_column(String(16), default="all", nullable=False)  # all | group | private
+    source: Mapped[str] = mapped_column(String(24), default="seed", nullable=False)  # seed | approved | manual
+    embedding_json: Mapped[list[float] | None] = mapped_column(JSON, nullable=True)
+    is_enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    usage_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
+class ScheduledFollowup(Base):
+    """Restrained proactive check-in queue for casual promises & upcoming events."""
+
+    __tablename__ = "scheduled_followups"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    scene: Mapped[str] = mapped_column(String(16), default="group", nullable=False)  # group | private
+    group_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True, index=True)
+    qq_id: Mapped[int] = mapped_column(BigInteger, index=True, nullable=False)
+    topic: Mapped[str] = mapped_column(String(160), nullable=False)
+    context_summary: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    due_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True, nullable=False)
+    status: Mapped[str] = mapped_column(String(24), default="pending", nullable=False)  # pending | sent | expired | cancelled
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

@@ -49,9 +49,9 @@ class ChatCompletionResult:
 
 
 class ModelHubService:
-    """Central registry and execution router for all 6 external capability slots."""
+    """Central registry and execution router for all 7 external capability slots."""
 
-    VALID_SLOTS = ("main_brain", "gatekeeper", "reflection", "embedding", "tts", "web_search")
+    VALID_SLOTS = ("main_brain", "gatekeeper", "reflection", "embedding", "tts", "web_search", "asr")
 
     def __init__(
         self,
@@ -220,6 +220,7 @@ class ModelHubService:
         tools: list[dict[str, Any]] | None = None,
         tool_choice: str | dict[str, Any] | None = None,
         session_scope: str | None = None,
+        frequency_penalty: float | None = None,
     ) -> dict[str, Any]:
         """Call injected test/custom http_caller while preserving 5-arg backwards compatibility."""
         try:
@@ -233,6 +234,8 @@ class ModelHubService:
                 extra["tool_choice"] = tool_choice
             if accepts_kwargs or "session_scope" in params:
                 extra["session_scope"] = session_scope
+            if (accepts_kwargs or "frequency_penalty" in params) and frequency_penalty is not None:
+                extra["frequency_penalty"] = frequency_penalty
             return await caller(provider, api_key, messages, temperature, max_tokens, **extra)
         except (ValueError, TypeError):
             return await caller(provider, api_key, messages, temperature, max_tokens)
@@ -250,6 +253,7 @@ class ModelHubService:
         tools: list[dict[str, Any]] | None = None,
         tool_choice: str | dict[str, Any] | None = None,
         disable_thinking: bool = False,
+        frequency_penalty: float | None = None,
     ) -> ChatCompletionResult:
         """Invoke primary provider for slot; seamlessly failover & skip cooling primaries until recovery."""
         stmt = (
@@ -268,17 +272,18 @@ class ModelHubService:
             t0 = time.perf_counter()
             try:
                 if self._http_caller is not None:
-                    raw = await self._invoke_http_caller(
-                        self._http_caller,
-                        provider,
-                        api_key,
-                        messages,
-                        temperature,
-                        max_tokens,
-                        tools=tools,
-                        tool_choice=tool_choice,
-                        session_scope=session_scope,
-                    )
+                        raw = await self._invoke_http_caller(
+                            self._http_caller,
+                            provider,
+                            api_key,
+                            messages,
+                            temperature,
+                            max_tokens,
+                            tools=tools,
+                            tool_choice=tool_choice,
+                            session_scope=session_scope,
+                            frequency_penalty=frequency_penalty,
+                        )
                 else:
                     try:
                         raw = await self._call_openai_compatible(
@@ -291,11 +296,12 @@ class ModelHubService:
                             tools=tools,
                             tool_choice=tool_choice,
                             disable_thinking=disable_thinking,
+                            frequency_penalty=frequency_penalty,
                         )
                     except httpx.HTTPStatusError as exc:
-                        if tools and exc.response is not None and exc.response.status_code in (400, 422):
+                        if (tools or frequency_penalty is not None) and exc.response is not None and exc.response.status_code in (400, 422):
                             logger.warning(
-                                "Provider '%s' rejected tools payload (HTTP %s); retrying without tools",
+                                "Provider '%s' rejected optional payload (HTTP %s); retrying cleanly",
                                 provider.name,
                                 exc.response.status_code,
                             )
@@ -667,6 +673,13 @@ class ModelHubService:
                 if not isinstance(emb, list) or not emb:
                     raise RuntimeError("Embedding probe returned empty vector")
                 reply = f"embedding_dim={len(emb)}"
+            elif provider.slot == "asr":
+                url = f"{provider.base_url.rstrip('/')}/models"
+                headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+                resp = await self._http_client.get(url, headers=headers, timeout=min(10.0, float(provider.timeout_seconds)))
+                if resp.status_code >= 500:
+                    resp.raise_for_status()
+                reply = f"asr_ready({provider.model_name}, http={resp.status_code})"
             elif self._http_caller is not None:
                 res = await self._http_caller(provider, api_key, [{"role": "user", "content": "ping"}], 0.0, 16)
                 reply = res.get("choices", [{}])[0].get("message", {}).get("content", "ok")
@@ -748,6 +761,7 @@ class ModelHubService:
         disable_thinking: bool = False,
         tools: list[dict[str, Any]] | None = None,
         tool_choice: str | dict[str, Any] | None = None,
+        frequency_penalty: float | None = None,
     ) -> dict[str, Any]:
         url = f"{provider.base_url.rstrip('/')}/chat/completions"
         extra = provider.extra_config or {}
@@ -762,6 +776,8 @@ class ModelHubService:
             "temperature": temperature,
             "max_tokens": max_tokens,
         }
+        if frequency_penalty is not None:
+            payload["frequency_penalty"] = float(frequency_penalty)
         if tools:
             payload["tools"] = tools
             payload["tool_choice"] = tool_choice or "auto"

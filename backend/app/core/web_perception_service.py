@@ -270,27 +270,47 @@ class WebPerceptionService:
         if not sources:
             return None
 
-        collected: list[dict[str, Any]] = []
+        per_source_buckets: list[list[dict[str, Any]]] = []
         for src in sources:
             try:
                 raw = await self._fetch_feed(src.feed_url)
                 titles = self._parse_feed_titles(raw)[:5]
-                for t in titles:
-                    collected.append({"source": src.name, "category": src.category, "title": t})
+                bucket = [{"source": src.name, "category": src.category, "title": t} for t in titles]
+                if bucket:
+                    per_source_buckets.append(bucket)
             except Exception as exc:
                 logger.warning("Hot topic feed '%s' failed: %s", src.name, exc)
+
+        # Round-robin interleave across enabled sources so every source gets fair coverage (cap 15)
+        collected: list[dict[str, Any]] = []
+        seen_titles: set[str] = set()
+        max_depth = max((len(b) for b in per_source_buckets), default=0)
+        for idx in range(max_depth):
+            for bucket in per_source_buckets:
+                if idx >= len(bucket):
+                    continue
+                item = bucket[idx]
+                norm_title = item["title"].strip().lower()
+                if norm_title in seen_titles:
+                    continue
+                seen_titles.add(norm_title)
+                collected.append(item)
+                if len(collected) >= 15:
+                    break
+            if len(collected) >= 15:
+                break
 
         if not collected:
             return None
 
-        digest_lines = [f"· [{item['category']}/{item['source']}] {item['title']}" for item in collected[:12]]
+        digest_lines = [f"· [{item['category']}/{item['source']}] {item['title']}" for item in collected]
         digest_text = "今日刷网简报（仅供聊天背景常识，绝不主动群发播报）：\n" + "\n".join(digest_lines)
 
         briefing = DailyBriefing(
             briefing_date=local_now(self.timezone_name).date(),
             category="daily",
             digest_text=digest_text,
-            source_items=collected[:12],
+            source_items=collected,
         )
         session.add(briefing)
         await session.flush()

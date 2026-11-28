@@ -1,5 +1,24 @@
 # 更新日志（Changelog）
 
+## v2.0.0 (2026-11-28)
+- **线上止血与基建对齐（原 v1.9.8 规划全量合并）**：
+  - **每日简报 Round-Robin 交错抽样**：`WebPerceptionService.refresh_daily_briefing()` 由逐源截断改为按启用源轮询交错抽样（上限 15 条），保证 IT之家、Solidot、少数派、V2EX、机核网均衡入榜。
+  - **视觉缓存原子 Upsert**：`ImageVisionCache` 并发写入改用 PostgreSQL 原生 `INSERT ... ON CONFLICT (phash) DO UPDATE` 与 SQLite `begin_nested()` 异常回查，根除 `image_vision_cache_phash_key` 唯一键冲突。
+  - **自发表情包写回 L1**：发图成功后同步记录带视觉标签与 `request_id` 的轻量 `ChatMessage`，消除“偷完图转身忘”的失忆问题。
+  - **身份过滤与重名别名保护**：`BOT_QQ` 仅保留静态外键存根，不刷新群名片与成员列表；门卫在显式 `@` 或引用回复他人时禁止同名词别名（如“呆呆”）误抢话头；SearXNG 禁用持续报错的 `baidu` / `sogou`；`pgvector` 向量列迁移至 1024 维并全量回填。
+- **去段子味与「微茶撩拨」表达重构**：
+  - 消除人设中的负向词债（粉象效应），改为“40% 自然接话 / 30% 微茶示弱轻撩 / 20% 轻俏皮吐槽 / 10% 正经解答”正向锚点与 8 组多轮示范；主脑开启云端 `temperature=0.98` + `frequency_penalty=0.3`（不兼容接口自动降级重试）。
+  - `prompt_builder.py` 新增应用层“伪 DRY”连续句式防复读检测：若最近 2 条回复连续出现“你这/咋”或反问句尾，当轮注入一次性换腔提醒。
+  - 新增 `ExpressionBankService` 动态 `Situation → Style` 表达池（支持 `bge-m3` 向量与二元组混合检索）。
+- **全感官陪伴与活关系（v2.0 核心能力）**：
+  - **QQ 富媒体入站解码与云端 ASR**：`SnowLumaAdapter` 支持解码 `[CQ:json]` 小程序/链接卡与 `[CQ:forward]` 合并转发展开（限深展开），新增零本地内存占用的云端 `asr` 槽位（`CloudASRService`）解码群友 `record` 语音条。
+  - **4D 画像语义晋升与熟度分层**：夜间反思支持 LLM 语义合并 `candidate_clues` 晋升至 `stable_traits` 与互动频次驱动的熟度成长（`stranger → acquaintance → close_pal`），并按熟度与私/群聊切换陪伴分寸提示。
+  - **极克制主动触达与表情包 120s 闭环**：新增 `ProactiveOutreachService`（随口约定事件回访 + 冷群 >6h 且简报命中群兴趣时每日最多 1 次冒泡）；发图后 120 秒内根据笑声/跟图或冷场自动调整 `selection_weight`。
+- **长期记忆矛盾消解、多方话轮与安全护栏（原 v2.1 加固全量合并）**：
+  - **记忆矛盾消解（`ADD / UPDATE / INVALIDATE`）**：写入 `memory_episodes` 前识别状态反转/冲突旧事实并标记 `invalidated_at` / `superseded_by_id`，召回层严格过滤已失效记忆。
+  - **多方“相邻对”避让 & 双维情绪微漂移**：门卫增加 `pending_pair(A→B)` 90s 话轮避让；新增 Redis 双维情绪状态机 `MoodDriftService`（`valence / arousal`，1.5h 半衰期回归作息基线）。
+  - **防注入隔离、防封号护栏与排障工具**：不可信群聊消息与网页正文隔离在 `<untrusted_user_input>` / `<untrusted_external_data>`；`SafetyGuardService` 拦截系统提示词泄漏与诱骗复读高危词；新增 `TTS_DAILY_CHAR_LIMIT` 日语音字符熔断；WebUI 新增一键导出脱敏诊断包与真实群聊切片 A/B 回放评测。
+
 ## v1.9.7 (2026-11-28)
 - **内置热点预设源替换与本地备份持久化**：
   - `HOT_SOURCE_PRESETS` 将已失效返回 HTML 的 `36氪快讯` 替换为实测可用的公开科技 RSS 源 `IT之家`（`https://www.ithome.com/rss/`）与 `Solidot 奇客`（`https://www.solidot.org/index.rss`）。

@@ -16,18 +16,23 @@ from sqlalchemy import select
 from app.api import alerts, auth, dashboard, memory, onebot, perception, persona, providers, stickers, system_update
 from app.config import Settings, get_settings
 from app.core.alert_service import AlertService
+from app.core.asr_service import CloudASRService
 from app.core.backup_service import BackupService
 from app.core.brain_service import CompanionPipeline
 from app.core.database import DatabaseManager
 from app.core.event_bus import PluginEventBus
+from app.core.expression_service import ExpressionBankService
 from app.core.gatekeeper import GatekeeperService
 from app.core.identity_service import IdentityService
 from app.core.life_schedule_service import LifeScheduleService
 from app.core.memory_service import MemoryService
 from app.core.model_hub import ModelHubService
+from app.core.mood_service import MoodDriftService
 from app.core.multimodal_service import MultimodalService
+from app.core.proactive_service import ProactiveOutreachService
 from app.core.redis_store import StateStore
 from app.core.reflection_service import ReflectionService
+from app.core.safety_guard import SafetyGuardService
 from app.core.scheduler import CoreScheduler
 from app.core.snowluma_adapter import SnowLumaAdapter
 from app.core.sticker_service import StickerService
@@ -112,7 +117,7 @@ def create_app(
         if db_mgr.engine.dialect.name == "postgresql":
             await db_mgr.apply_migration_files(
                 Path(__file__).resolve().parents[2] / "db",
-                ("migrations_v1_1.sql", "migrations_v1_2.sql", "migrations_v1_3.sql", "migrations_v1_4.sql", "migrations_v1_5.sql"),
+                ("migrations_v1_1.sql", "migrations_v1_2.sql", "migrations_v1_3.sql", "migrations_v1_4.sql", "migrations_v1_5.sql", "migrations_v2_0.sql"),
             )
         app.state.db_manager = db_mgr
 
@@ -166,7 +171,24 @@ def create_app(
         )
         multimodal_service = MultimodalService(image_fetcher=image_fetcher)
         sticker_service = StickerService()
-        tts_service = DoubaoTTSService(master_key=settings.master_encryption_key, synthesizer=tts_synthesizer)
+        tts_service = DoubaoTTSService(
+            master_key=settings.master_encryption_key,
+            synthesizer=tts_synthesizer,
+            daily_char_limit=settings.tts_daily_char_limit,
+            timezone_name=settings.app_timezone,
+        )
+        asr_service = CloudASRService(model_hub=model_hub)
+        expression_service = ExpressionBankService()
+        mood_service = MoodDriftService(store=store)
+        safety_guard = SafetyGuardService()
+        proactive_service = ProactiveOutreachService(
+            adapter=adapter,
+            model_hub=model_hub,
+            store=store,
+            identity_service=identity_service,
+            timezone_name=settings.app_timezone,
+            enabled=settings.proactive_outreach_enabled,
+        )
         reflection_service = ReflectionService(model_hub=model_hub, timezone_name=settings.app_timezone)
         web_perception = WebPerceptionService(
             master_key=settings.master_encryption_key,
@@ -227,6 +249,13 @@ def create_app(
             sticker_min_reply_gap=settings.sticker_min_reply_gap,
             enable_background_image_caption=settings.enable_background_image_caption,
             session_factory=db_mgr.session_factory,
+            asr_service=asr_service,
+            expression_service=expression_service,
+            proactive_service=proactive_service,
+            mood_service=mood_service,
+            safety_guard=safety_guard,
+            main_brain_temperature=settings.main_brain_temperature,
+            main_brain_frequency_penalty=settings.main_brain_frequency_penalty,
         )
 
         async def _send_admin_qq(admin_qq: int, text: str) -> bool:
@@ -247,6 +276,11 @@ def create_app(
         app.state.multimodal_service = multimodal_service
         app.state.sticker_service = sticker_service
         app.state.tts_service = tts_service
+        app.state.asr_service = asr_service
+        app.state.expression_service = expression_service
+        app.state.proactive_service = proactive_service
+        app.state.mood_service = mood_service
+        app.state.safety_guard = safety_guard
         app.state.reflection_service = reflection_service
         app.state.web_perception = web_perception
         app.state.life_schedule = life_schedule
@@ -279,6 +313,7 @@ def create_app(
             backup_service=backup_service,
             alert_service=alert_service,
             update_service=update_service,
+            proactive_service=proactive_service,
             timezone_name=settings.app_timezone,
         )
         app.state.core_scheduler = core_scheduler

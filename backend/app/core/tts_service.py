@@ -9,12 +9,14 @@ import json
 import logging
 import re
 import uuid
+from datetime import datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable
 
 import httpx
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.config import resolve_timezone
 from app.models.db import ModelProvider, TTSDelivery
 from app.security import decrypt_secret
 
@@ -64,10 +66,28 @@ class DoubaoTTSService:
         master_key: str,
         max_duration_seconds: float = 45.0,
         synthesizer: Callable[[str, dict[str, Any], float], Awaitable[tuple[bytes, float]]] | None = None,
+        daily_char_limit: int = 5000,
+        timezone_name: str = "Asia/Shanghai",
     ) -> None:
         self.master_key = master_key
         self.max_duration_seconds = max_duration_seconds
         self._synthesizer = synthesizer
+        self.daily_char_limit = int(daily_char_limit)
+        self.timezone_name = timezone_name
+
+    async def get_today_synthesized_chars(self, session: AsyncSession) -> int:
+        tz = resolve_timezone(self.timezone_name)
+        now_local = datetime.now(timezone.utc).astimezone(tz)
+        start_utc = now_local.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
+        total = (
+            await session.execute(
+                select(func.coalesce(func.sum(func.length(TTSDelivery.cleaned_text)), 0)).where(
+                    TTSDelivery.created_at >= start_utc,
+                    TTSDelivery.synthesis_status == "synthesized",
+                )
+            )
+        ).scalar_one()
+        return int(total or 0)
 
     async def synthesize_and_record(
         self,
@@ -108,6 +128,23 @@ class DoubaoTTSService:
             )
             await session.flush()
             return {"ok": False, "delivery_id": delivery.id, "fallback_text": text, "reason": delivery.fallback_reason}
+
+        if self.daily_char_limit > 0:
+            today_chars = await self.get_today_synthesized_chars(session)
+            if today_chars + len(cleaned) > self.daily_char_limit:
+                delivery.synthesis_status = "blocked_limit"
+                delivery.onebot_status = "skipped"
+                delivery.status = "fallback_text"
+                delivery.fallback_reason = "tts_daily_char_limit_exceeded"
+                await session.flush()
+                return {
+                    "ok": False,
+                    "delivery_id": delivery.id,
+                    "fallback_text": text,
+                    "reason": delivery.fallback_reason,
+                    "today_chars": today_chars,
+                    "limit": self.daily_char_limit,
+                }
 
         stmt = (
             select(ModelProvider)

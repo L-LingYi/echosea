@@ -2,15 +2,17 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_admin, get_db, get_runtime
 from app.core.gatekeeper import GatekeeperService
+from app.core.prompt_builder import build_prompt_messages, detect_recent_bot_cliche_streak
 from app.core.redis_store import StateStore
-from app.models.db import EvolutionSuggestion, PersonaVersion, SystemConfig
+from app.models.db import ChatMessage, EvolutionSuggestion, ExpressionExample, PersonaVersion, SystemConfig
 from app.models.schemas import ConfigUpsert, MessageEnvelope, PersonaCreate, SandboxReplayRequest, SuggestionReviewRequest
 
 router = APIRouter(prefix="/api/persona", tags=["persona_and_config"])
@@ -318,3 +320,240 @@ async def review_evolution_suggestion(
 
     await session.flush()
     return {"ok": True, "id": sug.id, "status": sug.status, "suggestion_type": sug.suggestion_type}
+
+
+@router.get("/expressions")
+async def list_expression_bank(
+    _admin=Depends(get_current_admin),
+    session: AsyncSession = Depends(get_db),
+    runtime=Depends(get_runtime),
+):
+    await runtime.expression_service.ensure_seeded(session)
+    rows = list((await session.execute(select(ExpressionExample).order_by(ExpressionExample.id.desc()).limit(100))).scalars().all())
+    return [
+        {
+            "id": r.id,
+            "situation": r.situation,
+            "style_reply": r.style_reply,
+            "tone_tag": r.tone_tag,
+            "scene": r.scene,
+            "source": r.source,
+            "is_enabled": r.is_enabled,
+        }
+        for r in rows
+    ]
+
+
+@router.post("/expressions")
+async def add_expression_example(
+    body: dict[str, Any],
+    _admin=Depends(get_current_admin),
+    session: AsyncSession = Depends(get_db),
+):
+    situation = str(body.get("situation") or "").strip()[:240]
+    style_reply = str(body.get("style_reply") or "").strip()[:500]
+    if not situation or not style_reply:
+        raise HTTPException(status_code=400, detail="situation 和 style_reply 均不能为空")
+    row = ExpressionExample(
+        situation=situation,
+        style_reply=style_reply,
+        tone_tag=str(body.get("tone_tag") or "micro_tease")[:32],
+        scene=str(body.get("scene") or "all")[:16],
+        source="manual",
+        is_enabled=True,
+    )
+    session.add(row)
+    await session.flush()
+    return {"ok": True, "id": row.id}
+
+
+@router.get("/sandbox/groups")
+async def list_sandbox_groups(
+    _admin=Depends(get_current_admin),
+    session: AsyncSession = Depends(get_db),
+):
+    rows = (
+        await session.execute(
+            select(ChatMessage.group_id, func.count(ChatMessage.id))
+            .where(ChatMessage.scene == "group", ChatMessage.group_id.is_not(None), ChatMessage.is_recalled.is_(False))
+            .group_by(ChatMessage.group_id)
+            .order_by(func.count(ChatMessage.id).desc())
+            .limit(20)
+        )
+    ).all()
+    return [{"group_id": int(r[0]), "message_count": int(r[1])} for r in rows if r[0]]
+
+
+@router.post("/sandbox/ab-replay")
+async def sandbox_ab_replay(
+    payload: dict[str, Any],
+    _admin=Depends(get_current_admin),
+    session: AsyncSession = Depends(get_db),
+    runtime=Depends(get_runtime),
+):
+    """Replay real group-chat slices (or custom messages) under Variant A vs B side-by-side."""
+    active = await runtime.pipeline.get_active_persona(session)
+    limit = max(3, min(40, int(payload.get("limit", 15))))
+    group_id = payload.get("group_id")
+    run_llm = bool(payload.get("run_llm", False))
+
+    persona_a = await session.get(PersonaVersion, int(payload["persona_a_id"])) if payload.get("persona_a_id") else active
+    persona_b = await session.get(PersonaVersion, int(payload["persona_b_id"])) if payload.get("persona_b_id") else active
+    persona_a = persona_a or active
+    persona_b = persona_b or active
+
+    if payload.get("prompt_a"):
+        persona_a = PersonaVersion(
+            version_tag=f"{persona_a.version_tag}_A",
+            bot_name=persona_a.bot_name,
+            aliases=persona_a.aliases,
+            system_prompt=str(payload["prompt_a"]),
+            few_shot_examples=persona_a.few_shot_examples,
+            banned_phrases=persona_a.banned_phrases,
+        )
+    if payload.get("prompt_b"):
+        persona_b = PersonaVersion(
+            version_tag=f"{persona_b.version_tag}_B",
+            bot_name=persona_b.bot_name,
+            aliases=persona_b.aliases,
+            system_prompt=str(payload["prompt_b"]),
+            few_shot_examples=persona_b.few_shot_examples,
+            banned_phrases=persona_b.banned_phrases,
+        )
+
+    thr_a = float(payload.get("threshold_a") if payload.get("threshold_a") is not None else runtime.gatekeeper.soft_entry_threshold)
+    thr_b = float(payload.get("threshold_b") if payload.get("threshold_b") is not None else max(0.5, thr_a - 0.08))
+
+    raw_msgs = payload.get("messages")
+    slice_msgs: list[dict[str, Any]] = []
+    if isinstance(raw_msgs, list) and raw_msgs:
+        for idx, m in enumerate(raw_msgs[:limit]):
+            slice_msgs.append(
+                {
+                    "sender_qq": int(m.get("sender_qq", 10000 + idx)),
+                    "sender_name": str(m.get("sender_name") or f"群友{idx}"),
+                    "text": str(m.get("text") or ""),
+                    "mentioned_qqs": [int(x) for x in (m.get("mentioned_qqs") or [])],
+                    "replied_to_bot": bool(m.get("replied_to_bot", False)),
+                }
+            )
+        target_gid = int(group_id or 999999)
+    else:
+        if not group_id:
+            top_g = (
+                await session.execute(
+                    select(ChatMessage.group_id)
+                    .where(ChatMessage.scene == "group", ChatMessage.group_id.is_not(None), ChatMessage.is_recalled.is_(False))
+                    .order_by(ChatMessage.id.desc())
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            group_id = top_g
+        if not group_id:
+            return {"group_id": None, "count": 0, "summary": {"diff_count": 0}, "items": []}
+        target_gid = int(group_id)
+        db_rows = list(
+            reversed(
+                (
+                    await session.execute(
+                        select(ChatMessage)
+                        .where(
+                            ChatMessage.scene == "group",
+                            ChatMessage.group_id == target_gid,
+                            ChatMessage.is_recalled.is_(False),
+                            ChatMessage.gatekeeper_decision != "bot_reply",
+                        )
+                        .order_by(ChatMessage.id.desc())
+                        .limit(limit)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+        )
+        bot_qq = int(runtime.settings.bot_qq or 888888)
+        for m in db_rows:
+            slice_msgs.append(
+                {
+                    "sender_qq": int(m.sender_qq),
+                    "sender_name": m.sender_display_name or str(m.sender_qq),
+                    "text": m.raw_text or "",
+                    "mentioned_qqs": [int(x) for x in (m.mentioned_qqs or [])],
+                    "replied_to_bot": bool(m.expanded_reply_text and str(bot_qq) in str(m.expanded_reply_text)),
+                }
+            )
+
+    gk_a = GatekeeperService(store=StateStore(force_memory=True), soft_entry_threshold=thr_a)
+    gk_b = GatekeeperService(store=StateStore(force_memory=True), soft_entry_threshold=thr_b)
+    bot_qq_val = int(runtime.settings.bot_qq or 888888)
+
+    items: list[dict[str, Any]] = []
+    llm_count = 0
+    history_buf: list[dict[str, Any]] = []
+    for idx, msg in enumerate(slice_msgs):
+        env = MessageEnvelope(
+            message_id=f"ab_{idx}",
+            scene="group",
+            group_id=target_gid,
+            sender_qq=int(msg["sender_qq"]),
+            sender_nickname=msg["sender_name"],
+            raw_text=msg["text"],
+            mentioned_qqs=msg["mentioned_qqs"],
+            self_qq=bot_qq_val,
+        )
+        dec_a = await gk_a.evaluate(env, bot_name=persona_a.bot_name, aliases=list(persona_a.aliases or []), replied_to_bot=msg["replied_to_bot"])
+        dec_b = await gk_b.evaluate(env, bot_name=persona_b.bot_name, aliases=list(persona_b.aliases or []), replied_to_bot=msg["replied_to_bot"])
+
+        reply_a = None
+        reply_b = None
+        if run_llm and llm_count < 5 and (dec_a.action != "silent" or dec_b.action != "silent"):
+            llm_count += 1
+            base_ctx = {
+                "l1_working": history_buf[-8:],
+                "l1_group_to_dm_bridge": [],
+                "l2_ambient_summaries": [],
+                "l3_episodes": [],
+                "l4_acquaintance": {},
+                "l4_group_slang": [],
+                "l5_self_state": {"energy_level": 80, "mood": "relaxed", "current_activity": "刷群"},
+            }
+            for tag_key, per, dec in (("a", persona_a, dec_a), ("b", persona_b, dec_b)):
+                if dec.action == "silent":
+                    continue
+                try:
+                    msgs_p = build_prompt_messages(per, base_ctx, env, dec)
+                    comp = await runtime.model_hub.chat_complete(
+                        session, slot="main_brain", messages=msgs_p, temperature=0.98, frequency_penalty=0.3, max_tokens=180, source="sandbox"
+                    )
+                    if tag_key == "a":
+                        reply_a = comp.content
+                    else:
+                        reply_b = comp.content
+                except Exception as exc:
+                    if tag_key == "a":
+                        reply_a = f"[调用失败: {type(exc).__name__}]"
+                    else:
+                        reply_b = f"[调用失败: {type(exc).__name__}]"
+
+        history_buf.append({"sender_qq": env.sender_qq, "sender": env.display_name, "text": env.raw_text, "is_bot": False})
+        items.append(
+            {
+                "sender": env.display_name,
+                "text": env.raw_text,
+                "variant_a": {"action": dec_a.action, "score": dec_a.score, "reason": dec_a.reason, "reply": reply_a},
+                "variant_b": {"action": dec_b.action, "score": dec_b.score, "reason": dec_b.reason, "reply": reply_b},
+                "changed": dec_a.action != dec_b.action,
+            }
+        )
+
+    pass_a = sum(1 for it in items if it["variant_a"]["action"] != "silent")
+    pass_b = sum(1 for it in items if it["variant_b"]["action"] != "silent")
+    diff_count = sum(1 for it in items if it["changed"])
+    return {
+        "group_id": target_gid,
+        "count": len(items),
+        "variant_a": {"persona": persona_a.version_tag, "threshold": thr_a, "reply_count": pass_a},
+        "variant_b": {"persona": persona_b.version_tag, "threshold": thr_b, "reply_count": pass_b},
+        "summary": {"diff_count": diff_count, "cliche_streak_detected": bool(detect_recent_bot_cliche_streak(history_buf))},
+        "items": items,
+    }

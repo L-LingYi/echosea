@@ -261,14 +261,52 @@ class MultimodalService:
 
         b64 = base64.b64encode(payload_bytes).decode("ascii")
         if cached is None:
-            cached = ImageVisionCache(
-                phash=phash,
-                source_url=source_url,
-                is_gif_grid=effective_gif and frames_sampled > 1,
-                description="",
-            )
-            session.add(cached)
-            await session.flush()
+            now_utc = datetime.now(timezone.utc)
+            bind = session.get_bind() if hasattr(session, "get_bind") else None
+            dialect_name = getattr(getattr(bind, "dialect", None), "name", "")
+            is_grid_flag = effective_gif and frames_sampled > 1
+            if dialect_name == "postgresql":
+                from sqlalchemy.dialects.postgresql import insert as pg_insert
+
+                up_stmt = pg_insert(ImageVisionCache).values(
+                    phash=phash,
+                    source_url=source_url,
+                    is_gif_grid=is_grid_flag,
+                    description="",
+                    hit_count=1,
+                    created_at=now_utc,
+                    last_used_at=now_utc,
+                )
+                set_clause: dict[str, Any] = {
+                    "hit_count": ImageVisionCache.hit_count + 1,
+                    "last_used_at": now_utc,
+                }
+                if source_url:
+                    set_clause["source_url"] = source_url
+                await session.execute(up_stmt.on_conflict_do_update(index_elements=["phash"], set_=set_clause))
+                await session.flush()
+                cached = (await session.execute(stmt)).scalar_one_or_none()
+            else:
+                from sqlalchemy.exc import IntegrityError
+
+                try:
+                    async with session.begin_nested():
+                        cached = ImageVisionCache(
+                            phash=phash,
+                            source_url=source_url,
+                            is_gif_grid=is_grid_flag,
+                            description="",
+                        )
+                        session.add(cached)
+                        await session.flush()
+                except IntegrityError:
+                    cached = (await session.execute(stmt)).scalar_one_or_none()
+                    if cached is not None:
+                        cached.hit_count += 1
+                        cached.last_used_at = now_utc
+                        if source_url:
+                            cached.source_url = source_url
+                        await session.flush()
         elif source_url and cached.source_url != source_url:
             cached.source_url = source_url
             await session.flush()

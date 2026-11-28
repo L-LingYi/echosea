@@ -3,8 +3,8 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-<title>EchoSea（回声海）v1.9.7 · 云端意识总控台</title>
-<link rel="stylesheet" href="/static/css/app.css?v=1.9.7" />
+<title>EchoSea（回声海）v2.0.0 · 云端意识总控台</title>
+<link rel="stylesheet" href="/static/css/app.css?v=2.0.0" />
 </head>
 <body>
 
@@ -17,7 +17,7 @@
         <path d="M6.5 7.2a8 8 0 0 1 11 0" opacity=".7" />
       </svg>
     </div>
-    <h1>EchoSea · 回声海 v1.9.7</h1>
+    <h1>EchoSea · 回声海 v2.0.0</h1>
     <p>SnowLuma 网关 · 记忆意识海 · 云端陪伴总控台</p>
     <form id="loginForm">
       <label>管理员账号</label><input id="loginUser" value="admin" autocomplete="username" required />
@@ -46,7 +46,7 @@
           <path d="M6.5 7.2a8 8 0 0 1 11 0" opacity=".7" />
         </svg>
       </div>
-      <div>EchoSea · 回声海<small>v1.9.7 · SnowLuma &amp; Jev</small></div>
+      <div>EchoSea · 回声海<small>v2.0.0 · SnowLuma &amp; Jev</small></div>
     </div>
     <div class="nav-group">核心观测</div>
     <button class="nav-btn active" data-tab="dashboard">
@@ -313,6 +313,19 @@
         <div style="font-size:12px;color:var(--mute);margin-bottom:10px;">核心红线：系统绝不自动覆盖 System Prompt，核心性格建议与高赞回复需由管理员人工审批。</div>
         <div id="suggestionList">加载中...</div>
       </div>
+      <div class="card">
+        <h3>⚖️ 真实群聊切片 A/B 回放评测</h3>
+        <div class="grid-3">
+          <div><label>真实群聊切片源</label><select id="abGroupSelect"><option value="">最近活跃群聊（自动）</option></select></div>
+          <div><label>策略 A 阈值</label><input id="abThrA" type="number" step="0.02" value="0.78" /></div>
+          <div><label>策略 B 阈值</label><input id="abThrB" type="number" step="0.02" value="0.70" /></div>
+        </div>
+        <div style="margin-top:10px;display:flex;gap:12px;align-items:center;flex-wrap:wrap;">
+          <label style="margin:0;display:flex;gap:6px;align-items:center;cursor:pointer;"><input id="abRunLlm" type="checkbox" style="width:16px;height:16px;" /> 同时生成主脑回复对照（最多 5 条）</label>
+          <button class="btn sm" data-action="run-ab-replay">▶ 运行真实切片 A/B 对比</button>
+        </div>
+        <div id="abResult" style="margin-top:12px;"></div>
+      </div>
     </section>
 
     <!-- 7. Perception & Schedule -->
@@ -348,6 +361,7 @@
       <div class="page-head">
         <div><h2>运维、插件与系统在线更新</h2><div class="page-sub">宿主机签名更新守护进程（失败自动回滚）、离线反思、异地备份与快照恢复</div></div>
         <div class="row-actions">
+          <button class="btn sm secondary" data-action="export-diagnostics">📦 导出脱敏诊断包</button>
           <button class="btn sm secondary" data-action="run-reflection">🌙 触发离线反思</button>
           <button class="btn sm secondary" data-action="trigger-backup">💾 触发异地备份</button>
         </div>
@@ -529,6 +543,7 @@
           <option value="embedding">embedding（向量检索）</option>
           <option value="tts">tts（豆包 TTS 语音）</option>
           <option value="web_search">web_search（按需联网搜索）</option>
+          <option value="asr">asr（云端轻量语音识别）</option>
         </select>
         <label>接口协议</label>
         <select id="pProto">
@@ -616,6 +631,6 @@
 </div>
 
 <div id="toast" class="toast hidden"></div>
-<script type="module" src="/static/js/app.js?v=1.9.7"></script>
+<script type="module" src="/static/js/app.js?v=2.0.0"></script>
 </body>
 </html>

@@ -29,6 +29,7 @@ class CoreScheduler:
         backup_service: Any,
         alert_service: Any | None = None,
         update_service: Any | None = None,
+        proactive_service: Any | None = None,
         timezone_name: str = "Asia/Shanghai",
         schedule_interval_seconds: int = 900,
     ) -> None:
@@ -38,6 +39,7 @@ class CoreScheduler:
         self.backup_service = backup_service
         self.alert_service = alert_service
         self.update_service = update_service
+        self.proactive_service = proactive_service
         self.timezone_name = timezone_name
         self.schedule_interval_seconds = schedule_interval_seconds
 
@@ -122,6 +124,26 @@ class CoreScheduler:
                     executed.append(f"auto_update:{upd_res['action']}")
             except Exception as exc:
                 logger.warning("CoreScheduler auto_update failed [%s]: %s", type(exc).__name__, exc)
+
+        # 6. Restrained Proactive Outreach (casual promise follow-up + cold-group interest bubble, every 30 min)
+        if self.proactive_service is not None:
+            last_pro_raw = state.get("last_proactive_check_at")
+            pro_due = True
+            if last_pro_raw:
+                try:
+                    last_pro = datetime.fromisoformat(str(last_pro_raw))
+                    pro_due = (utc_now - last_pro) >= timedelta(minutes=30)
+                except ValueError:
+                    pro_due = True
+            if pro_due:
+                try:
+                    sent_f = await self.proactive_service.run_due_followups(session, now_utc=utc_now)
+                    sent_c = await self.proactive_service.run_cold_group_bubbles(session, now_utc=utc_now)
+                    state["last_proactive_check_at"] = utc_now.isoformat()
+                    if sent_f or sent_c:
+                        executed.append(f"proactive:{sent_f + sent_c}")
+                except Exception as exc:
+                    logger.warning("CoreScheduler proactive outreach failed [%s]: %s", type(exc).__name__, exc)
 
         if state != (cfg_row.config_json or {}):
             cfg_row.config_json = state

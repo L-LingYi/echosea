@@ -313,7 +313,11 @@ async def dashboard_overview(
     tts_success_rate = round((tts_synthesized / tts_total) * 100, 2) if tts_total else 100.0
     tts_accept_rate = round((tts_onebot_accepted / tts_total) * 100, 2) if tts_total else None
 
-    identities_count = int((await session.execute(select(func.count(QQIdentity.qq_id)))).scalar_one() or 0)
+    bot_qq = int(getattr(getattr(runtime, "adapter", None), "bot_qq", 0) or getattr(getattr(runtime, "settings", None), "bot_qq", 0) or 0)
+    id_stmt = select(func.count(QQIdentity.qq_id))
+    if bot_qq > 0:
+        id_stmt = id_stmt.where(QQIdentity.qq_id != bot_qq)
+    identities_count = int((await session.execute(id_stmt)).scalar_one() or 0)
     outbox_sent = int(
         (await session.execute(select(func.count(OutboxDelivery.id)).where(OutboxDelivery.status == "sent"))).scalar_one()
         or 0
@@ -345,6 +349,9 @@ async def dashboard_overview(
         today_spend = await get_today_spend(session)
     budget_limit = runtime.model_hub.daily_budget_usd
     usage_series = await _build_usage_series(session, now_utc, max(days, 30), tz_offset_minutes)
+
+    mood_svc = getattr(runtime, "mood_service", None)
+    mood_drift = await mood_svc.get_snapshot() if mood_svc is not None else {"valence": 0.0, "arousal": 0.0, "label": "relaxed"}
 
     return {
         "window_days": days,
@@ -399,6 +406,7 @@ async def dashboard_overview(
             "gateway": runtime.adapter.status_snapshot(),
             "state_store": runtime.store.backend_name,
             "plugins": runtime.plugin_manager.list_loaded(),
+            "mood_drift": mood_drift,
         },
         "recent_alerts": [
             {

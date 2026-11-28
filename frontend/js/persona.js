@@ -12,11 +12,52 @@ export async function saveRuntimeConfig() {
     body: JSON.stringify({
       scope_type: document.getElementById('cfgScopeType').value,
       scope_id: document.getElementById('cfgScopeId').value.trim() || 'default',
-      config: { soft_entry_threshold: parseFloat(document.getElementById('cfgSoftThr').value || '0.78') },
+      config_json: { soft_entry_threshold: parseFloat(document.getElementById('cfgSoftThr').value || '0.78') },
     }),
   });
   toast('运行参数已热生效');
   loadPersona();
+}
+
+export async function runAbReplay() {
+  const gidVal = document.getElementById('abGroupSelect')?.value;
+  const thrA = parseFloat(document.getElementById('abThrA')?.value || '0.78');
+  const thrB = parseFloat(document.getElementById('abThrB')?.value || '0.70');
+  const runLlm = Boolean(document.getElementById('abRunLlm')?.checked);
+  const res = await api('/api/persona/sandbox/ab-replay', {
+    method: 'POST',
+    body: JSON.stringify({
+      group_id: gidVal ? parseInt(gidVal, 10) : null,
+      limit: 12,
+      threshold_a: thrA,
+      threshold_b: thrB,
+      run_llm: runLlm,
+    }),
+  });
+  if (!res.items || !res.items.length) {
+    replaceChildren('abResult', el('div', { className: 'empty-state' }, '暂无可回放的真实群聊记录'));
+    return;
+  }
+  const summaryNode = el(
+    'div',
+    { style: 'font-size:12.5px;color:var(--mute);margin-bottom:8px;' },
+    `样本 ${res.count} 条（群 ${res.group_id}）· A 放行 ${res.variant_a.reply_count} 条 / B 放行 ${res.variant_b.reply_count} 条 · 差异 ${res.summary.diff_count} 条`,
+  );
+  replaceChildren(
+    'abResult',
+    summaryNode,
+    ...res.items.map(it => el(
+      'div',
+      { style: `padding:8px 10px;border:1px solid ${it.changed ? 'var(--accent)' : 'var(--border)'};border-radius:8px;margin-bottom:6px;background:var(--surface-2);font-size:12.5px;` },
+      el('div', { style: 'font-weight:600;margin-bottom:4px;' }, `${it.sender}: ${it.text}`),
+      el(
+        'div',
+        { style: 'display:grid;grid-template-columns:1fr 1fr;gap:8px;' },
+        el('div', {}, badge(`A:${labelOf(STATUS_LABELS, it.variant_a.action)} (${it.variant_a.score})`, it.variant_a.action === 'silent' ? 'warn' : 'ok'), it.variant_a.reply ? el('div', { style: 'margin-top:4px;' }, it.variant_a.reply) : null),
+        el('div', {}, badge(`B:${labelOf(STATUS_LABELS, it.variant_b.action)} (${it.variant_b.score})`, it.variant_b.action === 'silent' ? 'warn' : 'ok'), it.variant_b.reply ? el('div', { style: 'margin-top:4px;' }, it.variant_b.reply) : null),
+      ),
+    )),
+  );
 }
 
 export async function runSandbox() {
@@ -62,11 +103,19 @@ export async function reviewSuggestion(id, action) {
 }
 
 export async function loadPersona() {
-  const [list, cfgs, suggestions] = await Promise.all([
+  const [list, cfgs, suggestions, abGroups] = await Promise.all([
     api('/api/persona/versions'),
     api('/api/persona/configs'),
     api('/api/persona/suggestions').catch(() => []),
+    api('/api/persona/sandbox/groups').catch(() => []),
   ]);
+  const abSel = document.getElementById('abGroupSelect');
+  if (abSel) {
+    abSel.replaceChildren(
+      el('option', { value: '' }, '最近活跃群聊（自动）'),
+      ...abGroups.map(g => el('option', { value: String(g.group_id) }, `群 ${g.group_id} (${g.message_count} 条)`)),
+    );
+  }
   replaceChildren(
     'personaList',
     list.map(p => el(

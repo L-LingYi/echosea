@@ -85,11 +85,13 @@ CREATE TABLE IF NOT EXISTS memory_episodes (
     importance          DOUBLE PRECISION NOT NULL DEFAULT 0.5,
     is_anniversary      BOOLEAN NOT NULL DEFAULT FALSE,
     event_date          DATE,
-    embedding           vector(1536),
+    embedding           vector(1024),
     embedding_json      JSONB,
     recall_count        INTEGER NOT NULL DEFAULT 0,
     last_recalled_at    TIMESTAMPTZ,
     is_archived         BOOLEAN NOT NULL DEFAULT FALSE,
+    invalidated_at      TIMESTAMPTZ,
+    superseded_by_id    BIGINT,
     tsv                 tsvector GENERATED ALWAYS AS (to_tsvector('simple', coalesce(title, '') || ' ' || coalesce(content, ''))) STORED,
     created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
@@ -124,7 +126,7 @@ CREATE TABLE IF NOT EXISTS self_life_states (
 -- 8. Model Control Center (6 Standard Slots, Primary + Fallback, Encrypted API Keys)
 CREATE TABLE IF NOT EXISTS model_providers (
     id                  BIGSERIAL PRIMARY KEY,
-    slot                VARCHAR(32) NOT NULL CHECK (slot IN ('main_brain', 'gatekeeper', 'reflection', 'embedding', 'tts', 'web_search')),
+    slot                VARCHAR(32) NOT NULL CHECK (slot IN ('main_brain', 'gatekeeper', 'reflection', 'embedding', 'tts', 'web_search', 'asr')),
     role                VARCHAR(16) NOT NULL DEFAULT 'primary' CHECK (role IN ('primary', 'fallback')),
     name                VARCHAR(128) NOT NULL,
     protocol            VARCHAR(32) NOT NULL DEFAULT 'openai_compatible',
@@ -242,3 +244,34 @@ CREATE TABLE IF NOT EXISTS evolution_suggestions (
 
 CREATE INDEX IF NOT EXISTS idx_evolution_suggestions_type_status
     ON evolution_suggestions (suggestion_type, status, created_at DESC);
+
+-- 13. Dynamic Situation -> Style Expression Bank (v2.0)
+CREATE TABLE IF NOT EXISTS expression_bank (
+    id                  BIGSERIAL PRIMARY KEY,
+    situation           VARCHAR(256) NOT NULL,
+    style_reply         TEXT NOT NULL,
+    tone_tag            VARCHAR(32) NOT NULL DEFAULT 'casual',
+    scene               VARCHAR(16) NOT NULL DEFAULT 'all',
+    source              VARCHAR(24) NOT NULL DEFAULT 'seed',
+    embedding_json      JSONB,
+    is_enabled          BOOLEAN NOT NULL DEFAULT TRUE,
+    usage_count         INTEGER NOT NULL DEFAULT 0,
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- 14. Restrained Proactive Follow-ups (v2.0)
+CREATE TABLE IF NOT EXISTS scheduled_followups (
+    id                  BIGSERIAL PRIMARY KEY,
+    scene               VARCHAR(16) NOT NULL DEFAULT 'group',
+    group_id            BIGINT,
+    qq_id               BIGINT NOT NULL,
+    topic               VARCHAR(160) NOT NULL,
+    context_summary     TEXT NOT NULL DEFAULT '',
+    due_at              TIMESTAMPTZ NOT NULL,
+    status              VARCHAR(24) NOT NULL DEFAULT 'pending',
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    sent_at             TIMESTAMPTZ
+);
+
+CREATE INDEX IF NOT EXISTS idx_scheduled_followups_due_status
+    ON scheduled_followups (status, due_at);

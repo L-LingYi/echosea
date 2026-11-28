@@ -408,6 +408,24 @@ export async function runReflection() {
   toast(`反思完成：处理 ${r.processed_messages} 条，更新画像 ${r.profiles_updated}${stkPart}`);
 }
 
+export async function exportDiagnosticsBundle() {
+  toast('正在生成脱敏诊断包...');
+  const res = await fetch('/api/ops/diagnostics/bundle?download=1', { credentials: 'same-origin' });
+  if (!res.ok) {
+    throw new Error('诊断包导出失败');
+  }
+  const blob = await res.blob();
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `echosea_diagnostics_v2.0.0.json`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+  toast('已导出脱敏诊断包');
+}
+
 export async function openAliyunOAuth() {
   const r = await api('/api/ops/backup-config/oauth-url', { method: 'POST', body: '{}' });
   if (!r.ok) {

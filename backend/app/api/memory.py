@@ -42,7 +42,7 @@ async def list_identities(
     runtime=Depends(get_runtime),
 ):
     bot_qqs = await _resolve_bot_qqs(session, runtime)
-    items = await runtime.identity_service.list_identities(session, limit=limit + len(bot_qqs))
+    items = await runtime.identity_service.list_identities(session, limit=limit, exclude_qqs=bot_qqs)
     result = []
     for i in items:
         if i.qq_id in bot_qqs:
@@ -130,6 +130,7 @@ async def list_ambient_summaries(
 @router.get("/episodes")
 async def list_episodes(
     scope: str | None = None,
+    include_invalidated: bool = Query(default=False),
     limit: int = Query(default=50, ge=1, le=200),
     _admin=Depends(get_current_admin),
     session: AsyncSession = Depends(get_db),
@@ -137,6 +138,8 @@ async def list_episodes(
     stmt = select(MemoryEpisode).order_by(MemoryEpisode.created_at.desc()).limit(limit)
     if scope:
         stmt = stmt.where(MemoryEpisode.scope == scope)
+    if not include_invalidated:
+        stmt = stmt.where(MemoryEpisode.invalidated_at.is_(None))
     rows = list((await session.execute(stmt)).scalars().all())
     return [
         {
@@ -151,6 +154,8 @@ async def list_episodes(
             "recall_count": r.recall_count,
             "last_recalled_at": r.last_recalled_at.isoformat() if r.last_recalled_at else None,
             "is_archived": r.is_archived,
+            "invalidated_at": r.invalidated_at.isoformat() if r.invalidated_at else None,
+            "superseded_by_id": r.superseded_by_id,
             "created_at": r.created_at.isoformat(),
         }
         for r in rows
@@ -246,16 +251,26 @@ async def review_expression(
 async def get_self_state(
     _admin=Depends(get_current_admin),
     session: AsyncSession = Depends(get_db),
+    runtime=Depends(get_runtime),
 ):
     stmt = select(SelfLifeState).order_by(SelfLifeState.recorded_at.desc()).limit(1)
     row = (await session.execute(stmt)).scalar_one_or_none()
+    base_mood = row.mood if row else "relaxed"
+    base_energy = row.energy_level if row else 80
+    mood_svc = getattr(runtime, "mood_service", None)
+    drift = (
+        await mood_svc.get_snapshot(baseline_mood=base_mood, baseline_energy=base_energy)
+        if mood_svc is not None
+        else {"valence": 0.0, "arousal": 0.0, "label": base_mood, "last_reason": ""}
+    )
     if row is None:
-        return {"energy_level": 80, "mood": "relaxed", "current_activity": "摸鱼看群", "diary_entry": ""}
+        return {"energy_level": 80, "mood": "relaxed", "current_activity": "摸鱼看群", "diary_entry": "", "mood_drift": drift}
     return {
         "energy_level": row.energy_level,
         "mood": row.mood,
         "current_activity": row.current_activity,
         "diary_entry": row.diary_entry,
+        "mood_drift": drift,
         "recorded_at": row.recorded_at.isoformat(),
     }
 
@@ -427,7 +442,7 @@ async def consciousness_sea_graph(
     # 4. L3 Episodic Memories & Anniversaries (shows public_group vs private_dm semi-isolation!)
     ep_stmt = select(MemoryEpisode)
     if not include_archived:
-        ep_stmt = ep_stmt.where(MemoryEpisode.is_archived.is_(False))
+        ep_stmt = ep_stmt.where(MemoryEpisode.is_archived.is_(False), MemoryEpisode.invalidated_at.is_(None))
     ep_stmt = ep_stmt.order_by(MemoryEpisode.is_anniversary.desc(), MemoryEpisode.importance.desc(), MemoryEpisode.created_at.desc()).limit(limit_episodes)
     episodes = list((await session.execute(ep_stmt)).scalars().all())
     for ep in episodes:

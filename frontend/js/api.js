@@ -7,6 +7,7 @@ export const SLOT_LABELS = {
   embedding: '向量检索',
   tts: '语音合成',
   web_search: '联网搜索',
+  asr: '语音识别 (ASR)',
 };
 export const ROLE_LABELS = { primary: '主路由', fallback: '备用路由' };
 export const PROTO_LABELS = { openai_compatible: 'OpenAI 兼容', typesafe_systemone: 'Jev 原生协议' };
@@ -20,6 +21,7 @@ export const STAGE_LABELS = {
   onebot: 'OneBot 投递',
   reflection: '离线反思',
   recall: '撤回拦截',
+  safety_guard: '安全护栏',
 };
 export const STATUS_LABELS = {
   ok: '成功',

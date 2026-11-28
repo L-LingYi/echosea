@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.model_hub import ModelHubService
 from app.core.prompt_builder import build_prompt_messages, sanitize_anti_ai_flavor
+from app.core.safety_guard import sanitize_untrusted_text
 from app.core.sticker_service import extract_sticker_tags
 from app.core.web_perception_service import WebPerceptionService
 from app.models.db import PersonaVersion
@@ -154,12 +155,13 @@ class SearchOrchestrator:
                     tool_output = f"未知工具: {fn_name}"
 
                 collected_snippets.append(tool_output)
+                safe_tool_out = f"<untrusted_external_data>\n{sanitize_untrusted_text(tool_output, 2400)}\n</untrusted_external_data>"
                 search_messages.append(
                     {
                         "role": "tool",
                         "tool_call_id": tc_id,
                         "name": fn_name,
-                        "content": tool_output,
+                        "content": safe_tool_out,
                     }
                 )
 
@@ -169,7 +171,8 @@ class SearchOrchestrator:
                     session=session,
                     slot="main_brain",
                     messages=search_messages,
-                    temperature=0.75,
+                    temperature=0.98,
+                    frequency_penalty=0.3,
                     max_tokens=600 if decision.action == "direct_pass" else 180,
                     source="production",
                     request_id=request_id,
@@ -195,7 +198,8 @@ class SearchOrchestrator:
                     session=session,
                     slot="main_brain",
                     messages=fallback_msgs,
-                    temperature=0.75,
+                    temperature=0.98,
+                    frequency_penalty=0.3,
                     max_tokens=600 if decision.action == "direct_pass" else 180,
                     source="production",
                     request_id=request_id,

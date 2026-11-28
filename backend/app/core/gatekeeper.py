@@ -135,21 +135,28 @@ class GatekeeperService:
             or any(c in text for c in ("?", "？", "吗", "啥", "哪个", "谁", "怎么"))
         )
 
-        # --- Layer 1: Hard Rules (@, Reply, Peer Tracking) ---
+        # --- Layer 1: Hard Rules (@, Reply, Peer Tracking, Colliding Alias Exclusion) ---
         bot_mentioned = envelope.self_qq > 0 and envelope.self_qq in envelope.mentioned_qqs
         other_mentioned = [q for q in envelope.mentioned_qqs if q != envelope.self_qq]
-        matched_alias = self._match_alias(text, all_names)
+        replying_to_other = bool(envelope.reply_to_msg_id and not replied_to_bot)
+        raw_matched_alias = self._match_alias(text, all_names)
+        # Never let a colliding short alias (e.g. group member nicknamed "呆呆" != bot_name) wake bot up
+        # when explicitly @ing or replying to another member; calling full bot_name still allows asking bot about @other.
+        alias_blocked_by_other = bool(
+            ((other_mentioned and not bot_mentioned) or replying_to_other)
+            and raw_matched_alias
+            and raw_matched_alias != bot_name.strip()
+        )
+        matched_alias = None if alias_blocked_by_other else raw_matched_alias
         is_direct_alias = bool(matched_alias and self._is_direct_call(text, matched_alias))
 
-        # Record peer-to-peer interaction when user explicitly @s another group member (unless addressing bot)
-        # Exception: if the sender is actively chatting with the bot (inside attention window) and a Gatekeeper LLM
-        # is available, let the LLM disambiguate referring to/introducing @other vs. addressing @other directly.
+        # Record peer-to-peer interaction & Adjacency Pair A->B when user explicitly @s or replies to another group member
         if other_mentioned and not bot_mentioned and not replied_to_bot and not is_direct_alias:
             in_active_bot_chat = False
             if (
                 llm_scorer is not None
                 and not any(cue in text for cue in GOODBYE_CUES)
-                and not (envelope.reply_to_msg_id and not replied_to_bot)
+                and not replying_to_other
             ):
                 att_age = await self.store.get_user_attention_age_seconds(group_id, envelope.sender_qq)
                 in_active_bot_chat = att_age is not None and att_age <= self.attention_decay_seconds
@@ -157,6 +164,7 @@ class GatekeeperService:
                 await self.store.clear_user_attention(group_id, envelope.sender_qq)
                 for peer_qq in other_mentioned:
                     await self.store.record_peer_interaction(group_id, envelope.sender_qq, peer_qq)
+                    await self.store.set_pending_pair(group_id, envelope.sender_qq, peer_qq, ttl_seconds=90)
                 await self.store.record_group_human_message(group_id, envelope.sender_qq, has_hook=True)
                 return GatekeeperDecision(
                     action="silent",
@@ -165,6 +173,9 @@ class GatekeeperService:
                     reason="Hard rule: message explicitly @mentions another member, not bot",
                     should_record_ambient=True,
                 )
+
+        if replying_to_other and envelope.quoted_sender_qq and envelope.quoted_sender_qq != envelope.sender_qq:
+            await self.store.set_pending_pair(group_id, envelope.sender_qq, envelope.quoted_sender_qq, ttl_seconds=90)
 
         # Explicit @bot or accurate reply-to-bot -> High-priority direct pass
         if bot_mentioned or replied_to_bot:
@@ -225,7 +236,19 @@ class GatekeeperService:
                 default_threshold=soft_entry_threshold,
             )
 
-        # --- Layer 3: Active Peer-to-Peer Thread Guard & Air Guardrail ---
+        # --- Layer 3: Active Peer-to-Peer Thread Guard, Adjacency Pair Yield & Air Guardrail ---
+        was_expected_respondent = await self.store.resolve_pending_pairs_for(group_id, envelope.sender_qq)
+        active_pairs = await self.store.get_active_pending_pairs(group_id)
+        if was_expected_respondent or any(int(p.get("from_qq", 0)) != envelope.sender_qq for p in active_pairs):
+            await self.store.record_group_human_message(group_id, envelope.sender_qq, has_hook=True)
+            return GatekeeperDecision(
+                action="silent",
+                target="other_user",
+                score=0.08,
+                reason="Adjacency pair pending (A→B): yielding floor",
+                should_record_ambient=True,
+            )
+
         active_peer = await self.store.get_active_peer(group_id, envelope.sender_qq)
         if active_peer and active_peer != envelope.self_qq:
             await self.store.record_group_human_message(group_id, envelope.sender_qq, has_hook=True)

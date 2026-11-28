@@ -249,6 +249,63 @@ class StateStore:
         )
         return replies_since
 
+    # --- 120s sticker social feedback loop ---
+    async def set_pending_sticker_feedback(self, group_id: int, sticker_id: int, ttl_seconds: int = 120) -> None:
+        await self.set_json(
+            f"sticker_pending:{group_id}",
+            {"sticker_id": int(sticker_id), "ts": time.time()},
+            ttl_seconds=ttl_seconds,
+        )
+
+    async def get_pending_sticker_feedback(self, group_id: int) -> dict[str, Any] | None:
+        data = await self.get_json(f"sticker_pending:{group_id}")
+        return data if isinstance(data, dict) else None
+
+    async def clear_pending_sticker_feedback(self, group_id: int) -> None:
+        await self.delete(f"sticker_pending:{group_id}")
+
+    # --- Multi-party Adjacency Pair pending_pair(A->B) tracking ---
+    async def set_pending_pair(self, group_id: int, from_qq: int, to_qq: int, ttl_seconds: int = 90) -> None:
+        key = f"adj_pairs:{group_id}"
+        now = time.time()
+        items = await self.get_json(key) or []
+        if not isinstance(items, list):
+            items = []
+        kept = [
+            it for it in items
+            if isinstance(it, dict)
+            and (now - float(it.get("ts", 0.0))) <= float(it.get("ttl", ttl_seconds))
+            and not (int(it.get("from_qq", 0)) == int(from_qq) and int(it.get("to_qq", 0)) == int(to_qq))
+        ]
+        kept.append({"from_qq": int(from_qq), "to_qq": int(to_qq), "ts": now, "ttl": int(ttl_seconds)})
+        await self.set_json(key, kept[-10:], ttl_seconds=max(90, ttl_seconds))
+
+    async def get_active_pending_pairs(self, group_id: int) -> list[dict[str, Any]]:
+        key = f"adj_pairs:{group_id}"
+        items = await self.get_json(key) or []
+        if not isinstance(items, list):
+            return []
+        now = time.time()
+        return [
+            it for it in items
+            if isinstance(it, dict) and (now - float(it.get("ts", 0.0))) <= float(it.get("ttl", 90))
+        ]
+
+    async def resolve_pending_pairs_for(self, group_id: int, speaker_qq: int) -> bool:
+        key = f"adj_pairs:{group_id}"
+        active = await self.get_active_pending_pairs(group_id)
+        if not active:
+            return False
+        matched = any(int(it.get("to_qq", 0)) == int(speaker_qq) for it in active)
+        if not matched:
+            return False
+        remaining = [it for it in active if int(it.get("to_qq", 0)) != int(speaker_qq)]
+        if remaining:
+            await self.set_json(key, remaining, ttl_seconds=90)
+        else:
+            await self.delete(key)
+        return True
+
 
 class MessageDebouncer:
     """2.0-2.5s debounce window per (scene, group_id, sender_qq) with max_wait cap to merge burst messages."""

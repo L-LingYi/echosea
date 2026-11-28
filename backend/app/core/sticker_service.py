@@ -187,9 +187,30 @@ class StickerService:
         if asset is None:
             return None
         asset.positive_reactions += 1
+        asset.selection_weight = round(min(3.0, float(getattr(asset, "selection_weight", 1.0) or 1.0) + 0.15), 3)
         if asset.status == "pending" and asset.positive_reactions >= 2:
             asset.status = "approved"
             self.invalidate_tag_cache()
+        await session.flush()
+        return asset
+
+    async def record_sticker_feedback(
+        self,
+        session: AsyncSession,
+        sticker_id: int,
+        positive: bool,
+    ) -> StickerAsset | None:
+        """Update sticker selection weight based on 120s social reaction after bot sends a sticker."""
+        asset = await session.get(StickerAsset, sticker_id)
+        if asset is None:
+            return None
+        cur_weight = float(getattr(asset, "selection_weight", 1.0) or 1.0)
+        if positive:
+            asset.positive_reactions = int(asset.positive_reactions or 0) + 1
+            asset.selection_weight = round(min(3.0, cur_weight + 0.15), 3)
+        else:
+            asset.negative_reactions = int(getattr(asset, "negative_reactions", 0) or 0) + 1
+            asset.selection_weight = round(max(0.2, cur_weight - 0.12), 3)
         await session.flush()
         return asset
 
@@ -248,7 +269,7 @@ class StickerService:
                         StickerAsset.context_hint.ilike(like_pat),
                     ),
                 )
-                .order_by(StickerAsset.positive_reactions.desc(), StickerAsset.appearance_count.desc())
+                .order_by(StickerAsset.selection_weight.desc(), StickerAsset.positive_reactions.desc(), StickerAsset.appearance_count.desc())
                 .limit(20)
             )
             matched = list((await session.execute(stmt)).scalars().all())
@@ -264,7 +285,7 @@ class StickerService:
                         StickerAsset.context_hint.ilike(like_pat),
                     ),
                 )
-                .order_by(StickerAsset.positive_reactions.desc(), StickerAsset.appearance_count.desc())
+                .order_by(StickerAsset.selection_weight.desc(), StickerAsset.positive_reactions.desc(), StickerAsset.appearance_count.desc())
                 .limit(20)
             )
             candidates = list((await session.execute(stmt)).scalars().all())

@@ -18,9 +18,9 @@ engines:
   - name: bing
     disabled: false
   - name: baidu
-    disabled: false
+    disabled: true
   - name: sogou
-    disabled: false
+    disabled: true
   - name: duckduckgo
     disabled: false
   - name: wikipedia

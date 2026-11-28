@@ -62,7 +62,7 @@ class PasswordChangeRequest(BaseModel):
 
 # --- Model Control Center ---
 class ModelProviderUpsert(BaseModel):
-    slot: Literal["main_brain", "gatekeeper", "reflection", "embedding", "tts", "web_search"]
+    slot: Literal["main_brain", "gatekeeper", "reflection", "embedding", "tts", "web_search", "asr"]
     role: Literal["primary", "fallback"] = "primary"
     name: str
     protocol: str = "openai_compatible"

@@ -146,6 +146,10 @@ export async function loadDashboard() {
   replaceChildren('kpiRow', card1, card2, card3, card4);
 
   const gw = d.health.gateway;
+  const md = d.health.mood_drift || {};
+  const moodBadge = md.label
+    ? badge(`情绪：${md.label} (V:${Number(md.valence || 0).toFixed(2)} / A:${Number(md.arousal || 0).toFixed(2)})`, Number(md.valence || 0) < -0.15 ? 'warn' : 'info')
+    : null;
   replaceChildren(
     'healthBox',
     el(
@@ -154,6 +158,7 @@ export async function loadDashboard() {
       badge(`● ${gw.gateway}（${labelOf(GATEWAY_MODE_LABELS, gw.mode)} · ${gw.connected ? '已连接' : '未连接'}）`, gw.connected ? 'ok' : 'warn'),
       badge(`状态库：${labelOf(STORE_LABELS, d.health.state_store)}`, 'info'),
       badge(`插件：${d.health.plugins.length} 个`, 'purple'),
+      moodBadge,
     ),
     el(
       'div',

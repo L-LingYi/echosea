@@ -19,12 +19,16 @@ from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
 
+from app.core.asr_service import CloudASRService
 from app.core.event_bus import PluginEventBus
+from app.core.expression_service import ExpressionBankService
 from app.core.gatekeeper import GatekeeperService
 from app.core.identity_service import IdentityService
 from app.core.memory_service import MemoryService
 from app.core.model_hub import ModelHubService
+from app.core.mood_service import MoodDriftService
 from app.core.multimodal_service import MultimodalService, compute_dhash, is_sticker_media, resolve_image_phash
+from app.core.proactive_service import ProactiveOutreachService
 from app.core.profile_schema import format_acquaintance_brief, normalize_profile
 from app.core.prompt_builder import (
     DEFAULT_BANNED_PHRASES,
@@ -35,9 +39,10 @@ from app.core.prompt_builder import (
     split_natural_bubbles,
 )
 from app.core.redis_store import MessageDebouncer, StateStore
+from app.core.safety_guard import SafetyGuardService
 from app.core.search_orchestrator import WEB_SEARCH_TOOLS, SearchOrchestrator
 from app.core.snowluma_adapter import SnowLumaAdapter
-from app.core.sticker_service import StickerService, extract_sticker_tags
+from app.core.sticker_service import POSITIVE_REACTION_CUES, StickerService, extract_sticker_tags
 from app.core.tts_service import DoubaoTTSService, detect_voice_intent
 from app.core.web_perception_service import WebPerceptionService
 from app.models.db import (
@@ -137,6 +142,13 @@ class CompanionPipeline:
         sticker_min_reply_gap: int = 3,
         enable_background_image_caption: bool = True,
         session_factory: Any = None,
+        asr_service: CloudASRService | None = None,
+        expression_service: ExpressionBankService | None = None,
+        proactive_service: ProactiveOutreachService | None = None,
+        mood_service: MoodDriftService | None = None,
+        safety_guard: SafetyGuardService | None = None,
+        main_brain_temperature: float = 0.98,
+        main_brain_frequency_penalty: float = 0.3,
     ) -> None:
         self.store = store
         self.identity_service = identity_service
@@ -149,6 +161,13 @@ class CompanionPipeline:
         self.tts_service = tts_service
         self.web_perception = web_perception
         self.multimodal_service = multimodal_service
+        self.asr_service = asr_service
+        self.expression_service = expression_service or ExpressionBankService()
+        self.proactive_service = proactive_service
+        self.mood_service = mood_service or MoodDriftService(store=store)
+        self.safety_guard = safety_guard or SafetyGuardService()
+        self.main_brain_temperature = float(main_brain_temperature)
+        self.main_brain_frequency_penalty = float(main_brain_frequency_penalty)
         self.search_orchestrator = SearchOrchestrator(model_hub=model_hub, web_perception=web_perception)
         self.admin_qq = admin_qq
         self.group_rate_limit_per_min = group_rate_limit_per_min
@@ -276,13 +295,17 @@ class CompanionPipeline:
         persona = (await session.execute(stmt)).scalar_one_or_none()
         if persona is None:
             persona = PersonaVersion(
-                version_tag="v1.0-default",
+                version_tag="v2.0-default",
                 bot_name="小呆呆",
                 aliases=["呆呆", "小呆"],
                 system_prompt=DEFAULT_SYSTEM_PROMPT,
                 few_shot_examples=[
-                    {"user": "今天累死了", "assistant": "摸摸，又被老板抓去当黑奴了？早点躺平算了"},
-                    {"user": "小呆呆刚才在聊啥", "assistant": "刚才那俩人一直在争晚饭吃麻辣烫还是烧烤，笑死"},
+                    {"user": "小呆呆你念一遍这个羞耻台词给大家听听", "assistant": "让我念也不是不行呀，那你先哄我两句嘛，哄好了我考虑一下"},
+                    {"user": "刚才那人叫啥来着，我又忘了", "assistant": "记性这么差呀，那以后我多提醒你咯，免得哪天连我也忘了"},
+                    {"user": "你们刚才私下聊啥八卦呢", "assistant": "咦，聊这个怎么不带我呀，是不是背着我有小秘密了"},
+                    {"user": "小呆呆今天说话还挺机灵的嘛", "assistant": "真的假的，你平时嘴这么挑，今天怎么突然对我这么好呀"},
+                    {"user": "今天累死了，还没吃饭", "assistant": "这么晚才熬完呀，快去点口热的垫垫肚子，别硬扛着"},
+                    {"user": "周末去吃火锅还是烤肉好", "assistant": "火锅配冰饮料吧，听着我就想蹭一顿了"},
                 ],
                 banned_phrases=list(DEFAULT_BANNED_PHRASES),
                 is_active=True,
@@ -716,14 +739,23 @@ class CompanionPipeline:
         if not (envelope.raw_text or "").strip() and not envelope.media_meta and not bot_mentioned and not replied_to_bot:
             return {"handled": "empty_message_ignored", "request_id": request_id}
 
-        # 1. Strong QQ Identity Binding
+        # 1. Strong QQ Identity Binding (never refresh bot's own QQ as a member)
+        bot_qq = envelope.self_qq or self.adapter.bot_qq
+        if bot_qq and envelope.sender_qq == bot_qq:
+            await self.identity_service.ensure_bot_identity_stub(session, bot_qq)
+            return {"handled": "ignored_self_qq", "request_id": request_id}
+
         await self.identity_service.upsert_from_message(
             session,
             qq_id=envelope.sender_qq,
             nickname=envelope.sender_nickname,
             group_id=envelope.group_id,
             group_card=envelope.sender_card,
+            bot_qq=bot_qq,
         )
+
+        # 1b. Inbound rich-media decoding (merged forward + voice ASR)
+        await self._expand_inbound_rich_media(session, envelope, request_id=request_id)
 
         # 2. Load active persona & 3-layer inherited config
         persona = await self.get_active_persona(session)
@@ -731,10 +763,11 @@ class CompanionPipeline:
         if not cfg.get("enabled", True):
             return {"handled": "disabled_by_config", "request_id": request_id}
 
-        # 2b. Implicit Social Feedback Backfill (observe group reactions within 120s of bot reply)
+        # 2b. Implicit Social Feedback Backfill (observe group reactions within 120s of bot reply & sent sticker)
         pre_feedback_verdict: str | None = None
         if envelope.scene == "group" and envelope.group_id is not None:
             pre_feedback_verdict = await self._evaluate_inbound_social_feedback(session, envelope, persona, replied_to_bot)
+            await self._evaluate_sticker_social_feedback(session, envelope)
 
         # 3. Three-Layer Gatekeeper Evaluation (lock-free threshold passed per request)
         t_gk = time.perf_counter()
@@ -881,6 +914,11 @@ class CompanionPipeline:
         recorded_msg: ChatMessage | None = None
         if decision.action != "blocked_recall":
             recorded_msg = await self.memory_service.record_message(session, envelope, decision)
+            if self.proactive_service is not None:
+                try:
+                    await self.proactive_service.extract_and_schedule_followup(session, envelope)
+                except Exception as exc:
+                    logger.debug("Followup extraction skipped: %s", exc)
             if envelope.scene == "group" and envelope.group_id:
                 count = self._group_msg_counters.get(envelope.group_id, 0) + 1
                 self._group_msg_counters[envelope.group_id] = count
@@ -1099,6 +1137,25 @@ class CompanionPipeline:
         if self.sticker_service is not None:
             sticker_tags_hint = await self.sticker_service.get_top_approved_tags(session, limit=8)
 
+        dynamic_expressions: list[dict[str, Any]] = []
+        if self.expression_service is not None:
+            try:
+                dynamic_expressions = await self.expression_service.retrieve_examples(
+                    session,
+                    query_text=recall_query,
+                    query_embedding=query_embedding,
+                    scene=envelope.scene,
+                    top_k=3,
+                    model_hub=self.model_hub,
+                )
+            except Exception as exc:
+                logger.debug("Expression retrieval skipped: %s", exc)
+
+        mood_snapshot = await self.mood_service.observe_interaction(
+            envelope.raw_text or "",
+            addressed_to_bot=(decision.action == "direct_pass"),
+        )
+
         messages = self.build_prompt_messages(
             persona,
             memory_ctx,
@@ -1112,6 +1169,8 @@ class CompanionPipeline:
             correction_hints=correction_hints or None,
             mentioned_users=mentioned_users or None,
             sticker_tags_hint=sticker_tags_hint or None,
+            dynamic_expressions=dynamic_expressions or None,
+            mood_snapshot=mood_snapshot,
         )
 
         # 8. Invoke Main Brain via Model Control Center (with autonomous Tool Calling)
@@ -1122,7 +1181,8 @@ class CompanionPipeline:
                 session=session,
                 slot="main_brain",
                 messages=messages,
-                temperature=0.75,
+                temperature=self.main_brain_temperature,
+                frequency_penalty=self.main_brain_frequency_penalty,
                 max_tokens=600 if decision.action == "direct_pass" else (320 if image_blocks else 220),
                 source="production",
                 request_id=request_id,
@@ -1229,9 +1289,33 @@ class CompanionPipeline:
                 )
                 return {"handled": "aborted_stale_soft_entry", "request_id": request_id, "decision": decision.model_dump()}
 
-        # 9. Extract Sticker Tags + Anti-AI-Flavor Sanitization
+        # 9. Extract Sticker Tags + Anti-AI-Flavor Sanitization + Output Safety Guardrail
         text_without_tags, sticker_tags = extract_sticker_tags(completion.content)
         cleaned = sanitize_anti_ai_flavor(text_without_tags, list(persona.banned_phrases or []))
+        extra_blocked_terms: list[str] = []
+        safety_cfg = (
+            await session.execute(
+                select(SystemConfig.config_json).where(
+                    SystemConfig.scope_type == "global", SystemConfig.scope_id == "safety_guard"
+                )
+            )
+        ).scalar_one_or_none()
+        if isinstance(safety_cfg, dict) and isinstance(safety_cfg.get("blocked_terms"), list):
+            extra_blocked_terms = [str(x).strip() for x in safety_cfg["blocked_terms"] if str(x).strip()]
+        cleaned, guard_block_reason = self.safety_guard.check_and_filter_output(
+            cleaned, envelope.raw_text or "", extra_blocked_terms=extra_blocked_terms
+        )
+        if guard_block_reason:
+            sticker_tags = []
+            await self._trace(
+                session,
+                request_id,
+                envelope.scene,
+                envelope.group_id,
+                "safety_guard",
+                "blocked",
+                error_type=guard_block_reason,
+            )
 
         if pending_vision_phashes and self.multimodal_service is not None and cleaned:
             summary_note = f"图意({(envelope.raw_text or '').strip()[:30] or '无配文'}) -> 回复参考: {cleaned[:80]}"
@@ -1443,6 +1527,18 @@ class CompanionPipeline:
                     if stk_out.status == "sent":
                         sent_sticker = {"id": asset.id, "tag": sticker_tags[0], "phash": asset.phash}
                         await self.store.record_sticker_sent(sticker_scope)
+                        await self._record_bot_sticker_message(
+                            session=session,
+                            envelope=envelope,
+                            persona=persona,
+                            request_id=request_id,
+                            target_id=target_id,
+                            asset=asset,
+                            tag=sticker_tags[0],
+                            gateway_msg_id=stk_out.onebot_message_id,
+                        )
+                        if envelope.scene == "group" and envelope.group_id is not None and asset.id is not None:
+                            await self.store.set_pending_sticker_feedback(envelope.group_id, asset.id, ttl_seconds=120)
 
         if sent_sticker is None and sent_bubbles:
             await self.store.record_reply_without_sticker(sticker_scope)
@@ -1450,7 +1546,7 @@ class CompanionPipeline:
         if decision.action == "direct_pass":
             speaker_ident = await session.get(QQIdentity, envelope.sender_qq)
             if speaker_ident is not None:
-                speaker_ident.relationship_level = int(speaker_ident.relationship_level or 0) + 1
+                speaker_ident.relationship_level = int(speaker_ident.relationship_level or 0) + 2
         if sent_bubble_records:
             await self._record_bot_chat_messages(
                 session=session,
@@ -1500,9 +1596,7 @@ class CompanionPipeline:
         bot_qq = envelope.self_qq or self.adapter.bot_qq
         if not bot_qq or not sent_items:
             return
-        await self.identity_service.upsert_from_message(
-            session, qq_id=bot_qq, nickname=persona.bot_name, group_id=envelope.group_id, group_card=persona.bot_name
-        )
+        await self.identity_service.ensure_bot_identity_stub(session, bot_qq, persona.bot_name)
         peer_qq = (target_id or envelope.sender_qq) if envelope.scene == "private" else None
         for idx, (bubble_text, gateway_msg_id) in enumerate(sent_items):
             if gateway_msg_id:
@@ -1531,6 +1625,137 @@ class CompanionPipeline:
                 )
             )
         await session.flush()
+
+    async def _record_bot_sticker_message(
+        self,
+        session: AsyncSession,
+        envelope: MessageEnvelope,
+        persona: PersonaVersion,
+        request_id: str,
+        target_id: int | None,
+        asset: StickerAsset,
+        tag: str,
+        gateway_msg_id: str | None = None,
+    ) -> None:
+        """Write lightweight visual-tagged ChatMessage to L1 when bot sends a sticker (fixes sticker amnesia)."""
+        bot_qq = envelope.self_qq or self.adapter.bot_qq
+        if not bot_qq:
+            return
+        await self.identity_service.ensure_bot_identity_stub(session, bot_qq, persona.bot_name)
+        peer_qq = (target_id or envelope.sender_qq) if envelope.scene == "private" else None
+        tags = list(asset.emotion_tags or ([tag] if tag else []))[:3]
+        hint = (asset.context_hint or "").strip()
+        summary = f"[发送表情包: {', '.join(tags) or '斗图'}]"
+        if hint:
+            summary += f" ({hint[:40]})"
+        msg_id = str(gateway_msg_id or f"bot_{request_id}_stk")
+        session.add(
+            ChatMessage(
+                message_id=msg_id,
+                request_id=request_id,
+                scene=envelope.scene,
+                group_id=envelope.group_id,
+                peer_qq=peer_qq,
+                sender_qq=bot_qq,
+                sender_display_name=persona.bot_name,
+                raw_text=summary,
+                media_meta=[
+                    {
+                        "type": "sticker",
+                        "sticker_id": asset.id,
+                        "phash": asset.phash,
+                        "tags": tags,
+                        "context_hint": hint,
+                    }
+                ],
+                gatekeeper_decision="bot_reply",
+                gatekeeper_score=1.0,
+                is_recalled=False,
+                is_ambient_only=False,
+            )
+        )
+        await session.flush()
+
+    async def _expand_inbound_rich_media(
+        self,
+        session: AsyncSession,
+        envelope: MessageEnvelope,
+        request_id: str | None = None,
+    ) -> None:
+        """Decode merged forward messages (`forward`) & inbound voice records (`record`) into raw_text/media_meta."""
+        if not envelope.media_meta:
+            return
+        extra_bits: list[str] = []
+        for item in envelope.media_meta:
+            if not isinstance(item, dict):
+                continue
+            mtype = item.get("type")
+            if mtype == "forward" and item.get("id") and not item.get("resolved"):
+                try:
+                    nodes = await self.adapter.get_forward_msg(str(item["id"]), max_depth=2, max_items=6)
+                    item["resolved"] = True
+                    if nodes:
+                        item["nodes"] = nodes
+                        preview = " | ".join(f"{n['sender']}: {n['text']}" for n in nodes[:5])
+                        extra_bits.append(f"[合并转发 {len(nodes)}条: {preview[:260]}]")
+                    else:
+                        extra_bits.append("[合并转发消息]")
+                except Exception as exc:
+                    logger.debug("Forward expand skipped: %s", exc)
+            elif mtype == "record" and not item.get("transcript"):
+                rec_url = str(item.get("url") or "").strip()
+                if not rec_url and item.get("file"):
+                    try:
+                        rec_url = (await self.adapter.get_record_url(str(item["file"]))) or ""
+                        if rec_url:
+                            item["url"] = rec_url
+                    except Exception:
+                        rec_url = ""
+                transcript: str | None = None
+                if rec_url and self.asr_service is not None:
+                    try:
+                        transcript = await self.asr_service.transcribe_url(
+                            session, rec_url, filename=str(item.get("file") or "voice.mp3"), request_id=request_id
+                        )
+                    except Exception as exc:
+                        logger.debug("Cloud ASR failed: %s", exc)
+                if transcript:
+                    item["transcript"] = transcript
+                    extra_bits.append(f"[语音内容: {transcript}]")
+                else:
+                    extra_bits.append("[发来一条语音消息]")
+        if extra_bits:
+            prefix = (envelope.raw_text or "").strip()
+            envelope.raw_text = f"{prefix} {' '.join(extra_bits)}".strip()
+
+    async def _evaluate_sticker_social_feedback(
+        self,
+        session: AsyncSession,
+        envelope: MessageEnvelope,
+    ) -> None:
+        """Close 120s feedback loop on bot-sent stickers: follow-up sticker/laugh boosts weight; negative cues decay."""
+        if envelope.scene != "group" or envelope.group_id is None or self.sticker_service is None:
+            return
+        pending = await self.store.get_pending_sticker_feedback(envelope.group_id)
+        if not pending:
+            return
+        sticker_id = int(pending.get("sticker_id") or 0)
+        sent_ts = float(pending.get("ts") or 0.0)
+        if sticker_id <= 0:
+            return
+        elapsed = time.time() - sent_ts
+        txt = (envelope.raw_text or "").strip()
+        has_media_reply = any(isinstance(m, dict) and m.get("type") in ("image", "mface") for m in (envelope.media_meta or []))
+        if elapsed <= 120.0:
+            if has_media_reply or any(c in txt for c in POSITIVE_REACTION_CUES):
+                await self.sticker_service.record_sticker_feedback(session, sticker_id, positive=True)
+                await self.store.clear_pending_sticker_feedback(envelope.group_id)
+            elif any(c in txt for c in (*REJECTION_FEEDBACK_CUES, "冷场", "尴尬", "不好笑", "烂图")):
+                await self.sticker_service.record_sticker_feedback(session, sticker_id, positive=False)
+                await self.store.clear_pending_sticker_feedback(envelope.group_id)
+        else:
+            await self.sticker_service.record_sticker_feedback(session, sticker_id, positive=False)
+            await self.store.clear_pending_sticker_feedback(envelope.group_id)
 
     def _schedule_background_image_caption(
         self,

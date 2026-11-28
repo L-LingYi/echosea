@@ -379,12 +379,14 @@ class MemoryService:
         iso_filter = (
             and_(
                 MemoryEpisode.is_archived.is_(False),
+                MemoryEpisode.invalidated_at.is_(None),
                 MemoryEpisode.scope == "public_group",
                 or_(MemoryEpisode.group_id == group_id, MemoryEpisode.qq_id == sender_qq),
             )
             if scene == "group"
             else and_(
                 MemoryEpisode.is_archived.is_(False),
+                MemoryEpisode.invalidated_at.is_(None),
                 or_(
                     and_(MemoryEpisode.scope == "private_dm", MemoryEpisode.qq_id == sender_qq),
                     and_(MemoryEpisode.scope == "public_group", MemoryEpisode.qq_id == sender_qq),
@@ -416,7 +418,7 @@ class MemoryService:
                         pg_fts_ranks[int(eid)] = float(rnk or 0.0)
                 except Exception:
                     pg_fts_ranks = {}
-            if dialect_name == "postgresql" and query_embedding and len(query_embedding) == 1536 and candidates:
+            if dialect_name == "postgresql" and query_embedding and len(query_embedding) == 1024 and candidates:
                 try:
                     vec_literal = "[" + ",".join(f"{float(v):.6f}" for v in query_embedding) + "]"
                     vec_sql = select(
@@ -591,3 +593,170 @@ class MemoryService:
             "ambient_summaries_deleted": amb_deleted,
             "profiles_wiped": profile_wiped,
         }
+
+    async def sync_episode_pgvector(
+        self,
+        session: AsyncSession,
+        episode_id: int | None,
+        embedding: list[float] | None,
+    ) -> None:
+        """Write 1024-dim bge-m3 embedding into PostgreSQL native pgvector column when available."""
+        if not episode_id or not embedding or len(embedding) != 1024:
+            return
+        bind = session.get_bind() if hasattr(session, "get_bind") else None
+        dialect_name = getattr(getattr(bind, "dialect", None), "name", "")
+        if dialect_name != "postgresql":
+            return
+        vec_literal = "[" + ",".join(f"{float(v):.6f}" for v in embedding) + "]"
+        await session.execute(
+            text("UPDATE memory_episodes SET embedding = CAST(:qv AS vector) WHERE id = :id").bindparams(
+                qv=vec_literal, id=int(episode_id)
+            )
+        )
+
+    @staticmethod
+    def _detect_state_contradiction(old_text: str, new_text: str) -> str | None:
+        """Detect clear state flips on overlapping entities (e.g. 入坑 -> 退坑, 在职 -> 离职)."""
+        positive_cues = ("入坑", "在玩", "开始玩", "喜欢", "买了", "在职", "入职", "住在", "用着")
+        negative_cues = ("退坑", "不玩", "弃坑", "卸载", "讨厌", "卖了", "出掉了", "离职", "辞职", "搬走", "换掉", "分手")
+
+        def _strip_cues(s: str) -> str:
+            res = re.sub(r"[^\w\u4e00-\u9fff]+", "", (s or "").lower())
+            for c in (*positive_cues, *negative_cues, "了", "啦", "呀", "啊", "的"):
+                res = res.replace(c, "")
+            return res
+
+        new_neg = any(c in new_text for c in negative_cues)
+        old_pos = any(c in old_text for c in positive_cues)
+        new_pos = any(c in new_text for c in positive_cues)
+        old_neg = any(c in old_text for c in negative_cues)
+        if not ((new_neg and (old_pos or not old_neg)) or (new_pos and old_neg)):
+            return None
+
+        core_old = _strip_cues(old_text)
+        core_new = _strip_cues(new_text)
+        if not core_old or not core_new:
+            return None
+        g_old = {core_old[i : i + 2] for i in range(max(1, len(core_old) - 1))}
+        g_new = {core_new[i : i + 2] for i in range(max(1, len(core_new) - 1))}
+        overlap = len(g_old & g_new)
+        if overlap >= 1 and (overlap / max(1, min(len(g_old), len(g_new)))) >= 0.4:
+            return "UPDATE"
+        return None
+
+    async def upsert_episode_with_resolution(
+        self,
+        session: AsyncSession,
+        *,
+        scope: str,
+        group_id: int | None,
+        qq_id: int | None,
+        title: str,
+        content: str,
+        importance: float = 0.6,
+        is_anniversary: bool = False,
+        event_date: Any = None,
+        embedding: list[float] | None = None,
+        model_hub: Any = None,
+    ) -> tuple[str, MemoryEpisode | None]:
+        """Resolve ADD / UPDATE / INVALIDATE before saving an episodic memory to prevent context rot."""
+        now_utc = datetime.now(timezone.utc)
+        conds = [
+            MemoryEpisode.scope == scope,
+            MemoryEpisode.is_archived.is_(False),
+            MemoryEpisode.invalidated_at.is_(None),
+        ]
+        if qq_id is not None:
+            conds.append(MemoryEpisode.qq_id == qq_id)
+        if group_id is not None:
+            conds.append(MemoryEpisode.group_id == group_id)
+        existing = list(
+            (
+                await session.execute(
+                    select(MemoryEpisode).where(and_(*conds)).order_by(MemoryEpisode.created_at.desc()).limit(20)
+                )
+            )
+            .scalars()
+            .all()
+        )
+
+        best_match: MemoryEpisode | None = None
+        action = "ADD"
+        combined_new = f"{title} {content}"
+
+        for ep in existing:
+            combined_old = f"{ep.title} {ep.content}"
+            if self._detect_state_contradiction(combined_old, combined_new):
+                best_match = ep
+                action = "UPDATE"
+                break
+
+        if best_match is None and existing and (embedding or combined_new):
+            q_tokens = self._tokenize_for_recall(combined_new)
+            top_cand: tuple[float, MemoryEpisode] | None = None
+            for ep in existing:
+                old_txt = f"{ep.title} {ep.content}"
+                t_old = self._tokenize_for_recall(old_txt)
+                lex = (len(q_tokens & t_old) / max(1, len(q_tokens | t_old))) if (q_tokens and t_old) else 0.0
+                vec = self._cosine_similarity(embedding, ep.embedding_json) if (embedding and ep.embedding_json) else 0.0
+                sim = max(lex, vec)
+                if top_cand is None or sim > top_cand[0]:
+                    top_cand = (sim, ep)
+            if top_cand and top_cand[0] >= 0.55 and model_hub is not None:
+                cand_ep = top_cand[1]
+                try:
+                    import json as _json
+
+                    res = await model_hub.chat_complete(
+                        session,
+                        slot="reflection",
+                        messages=[
+                            {
+                                "role": "user",
+                                "content": (
+                                    "判断新记忆与旧记忆的关系：ADD（无关/补充并存）、UPDATE（同一件事状态更新，用新记忆替代旧记忆）"
+                                    '或 INVALIDATE（旧记忆已彻底作废不再正确）。仅输出 JSON：{"action":"ADD|UPDATE|INVALIDATE"}\n'
+                                    f"旧记忆：{cand_ep.title} - {cand_ep.content}\n新记忆：{title} - {content}"
+                                ),
+                            }
+                        ],
+                        temperature=0.1,
+                        max_tokens=60,
+                        source="reflection",
+                        disable_thinking=True,
+                    )
+                    parsed = _json.loads((res.content or "{}").strip().strip("`").removeprefix("json").strip())
+                    cand_act = str(parsed.get("action") or "ADD").upper()
+                    if cand_act in ("UPDATE", "INVALIDATE"):
+                        best_match = cand_ep
+                        action = cand_act
+                except Exception:
+                    pass
+
+        if action == "INVALIDATE" and best_match is not None:
+            best_match.invalidated_at = now_utc
+            await session.flush()
+            return "INVALIDATE", None
+
+        new_ep = MemoryEpisode(
+            scope=scope,
+            group_id=group_id,
+            qq_id=qq_id,
+            title=title[:200],
+            content=content,
+            importance=importance,
+            is_anniversary=is_anniversary,
+            event_date=event_date,
+            embedding_json=embedding,
+        )
+        session.add(new_ep)
+        await session.flush()
+        await self.sync_episode_pgvector(session, new_ep.id, embedding)
+
+        if action == "UPDATE" and best_match is not None:
+            best_match.invalidated_at = now_utc
+            best_match.superseded_by_id = new_ep.id
+            await session.flush()
+            return "UPDATE", new_ep
+
+        return "ADD", new_ep

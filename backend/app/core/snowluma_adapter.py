@@ -125,6 +125,148 @@ class SnowLumaAdapter:
         finally:
             self._pending_echoes.pop(echo, None)
 
+    async def _call_action_data(self, action: str, params: dict[str, Any]) -> dict[str, Any] | None:
+        """Invoke a OneBot read action (e.g. get_forward_msg, get_record) and return its `data` payload."""
+        if self.http_url.startswith(("http://", "https://")):
+            headers = {"Authorization": f"Bearer {self.http_access_token or self.access_token}"}
+            try:
+                async with httpx.AsyncClient(timeout=5.0) as client:
+                    resp = await client.post(f"{self.http_url}/{action}", headers=headers, json=params)
+                    resp.raise_for_status()
+                    res = resp.json()
+                    if isinstance(res, dict) and res.get("retcode") == 0:
+                        return res.get("data")
+            except Exception as exc:
+                logger.debug("OneBot HTTP action %s failed: %s", action, exc)
+
+        ws_sender = None
+        if self._reverse_ws is not None:
+            ws_sender = self._reverse_ws.send_text
+        elif self._forward_ws is not None:
+            ws_sender = self._forward_ws.send
+        if ws_sender is None:
+            return None
+
+        echo = f"act_{uuid.uuid4().hex[:12]}"
+        frame = json.dumps({"action": action, "params": params, "echo": echo}, ensure_ascii=False)
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[dict[str, Any]] = loop.create_future()
+        self._pending_echoes[echo] = fut
+        try:
+            await ws_sender(frame)
+            ack = await asyncio.wait_for(fut, timeout=4.0)
+            if isinstance(ack, dict) and ack.get("retcode") == 0:
+                return ack.get("data")
+        except Exception as exc:
+            logger.debug("OneBot WS action %s failed: %s", action, exc)
+        finally:
+            self._pending_echoes.pop(echo, None)
+        return None
+
+    async def get_forward_msg(
+        self,
+        forward_id: str,
+        max_depth: int = 2,
+        max_items: int = 8,
+        _depth: int = 0,
+    ) -> list[dict[str, str]]:
+        """Recursively resolve OneBot merged forward nodes up to bounded depth and item count."""
+        if not forward_id or _depth >= max_depth:
+            return []
+        data = await self._call_action_data("get_forward_msg", {"id": str(forward_id), "message_id": str(forward_id)})
+        if not isinstance(data, dict):
+            return []
+        nodes = data.get("messages") or data.get("message") or []
+        if not isinstance(nodes, list):
+            return []
+        results: list[dict[str, str]] = []
+        for node in nodes:
+            if len(results) >= max_items:
+                break
+            if not isinstance(node, dict):
+                continue
+            nd = node.get("data") if "data" in node and node.get("type") == "node" else node
+            if not isinstance(nd, dict):
+                continue
+            sender_info = nd.get("sender") if isinstance(nd.get("sender"), dict) else {}
+            sender_name = str(sender_info.get("nickname") or nd.get("name") or nd.get("nickname") or nd.get("user_id") or "群友")
+            content = nd.get("content") if nd.get("content") is not None else nd.get("message")
+            txt_bits: list[str] = []
+            if isinstance(content, str):
+                clean = CQ_ANY_RE.sub(lambda m: "[图片]" if "CQ:image" in m.group(0) else "", content).strip()
+                if clean:
+                    txt_bits.append(clean)
+            elif isinstance(content, list):
+                for seg in content:
+                    if not isinstance(seg, dict):
+                        continue
+                    stype = seg.get("type")
+                    sdata = seg.get("data") or {}
+                    if stype == "text":
+                        txt_bits.append(str(sdata.get("text") or ""))
+                    elif stype == "image":
+                        txt_bits.append("[图片]")
+                    elif stype == "json":
+                        card = self._parse_json_card(sdata.get("data"))
+                        if card and card.get("summary"):
+                            txt_bits.append(card["summary"])
+                    elif stype == "forward" and sdata.get("id") and _depth + 1 < max_depth:
+                        sub = await self.get_forward_msg(str(sdata["id"]), max_depth=max_depth, max_items=max(2, max_items - len(results)), _depth=_depth + 1)
+                        for s_item in sub:
+                            if len(results) < max_items:
+                                results.append(s_item)
+            joined = "".join(txt_bits).strip()
+            if joined:
+                results.append({"sender": sender_name[:30], "text": joined[:140]})
+        return results[:max_items]
+
+    async def get_record_url(self, file_ref: str) -> str | None:
+        if not file_ref:
+            return None
+        data = await self._call_action_data("get_record", {"file": str(file_ref), "out_format": "mp3"})
+        if isinstance(data, dict):
+            url = str(data.get("url") or "").strip()
+            return url or None
+        return None
+
+    @staticmethod
+    def _parse_json_card(raw_json_str: Any) -> dict[str, Any] | None:
+        """Decode QQ [CQ:json] / mini-program / link card payload into a concise summary dict."""
+        if not raw_json_str:
+            return None
+        obj: Any = raw_json_str
+        if isinstance(raw_json_str, str):
+            try:
+                obj = json.loads(raw_json_str)
+                if isinstance(obj, str):
+                    obj = json.loads(obj)
+            except Exception:
+                return None
+        if not isinstance(obj, dict):
+            return None
+        prompt_txt = str(obj.get("prompt") or "").strip()
+        title = ""
+        desc = ""
+        url = ""
+        meta = obj.get("meta")
+        if isinstance(meta, dict):
+            for val in meta.values():
+                if isinstance(val, dict):
+                    title = title or str(val.get("title") or "").strip()
+                    desc = desc or str(val.get("desc") or "").strip()
+                    url = url or str(val.get("jumpUrl") or val.get("qqdocurl") or val.get("url") or "").strip()
+        label = title or prompt_txt
+        if not label and not desc:
+            return None
+        summary_body = f"{label} - {desc}".strip(" -") if (desc and desc != label) else label
+        return {
+            "type": "json_card",
+            "title": label[:120],
+            "desc": desc[:160],
+            "url": url[:300],
+            "summary": f"[分享卡片: {summary_body[:140]}]",
+        }
+
     async def _send(self, action: str, params: dict[str, Any], echo: str) -> tuple[str, str | None]:
         frame = json.dumps({"action": action, "params": params, "echo": echo}, ensure_ascii=False)
         if self.http_url and self.http_access_token:
@@ -188,6 +330,23 @@ class SnowLumaAdapter:
                         reply_to_msg_id = str(seg_data["id"])
                 elif seg_type in ("image", "mface", "face"):
                     media_meta.append({"type": seg_type, **seg_data})
+                elif seg_type == "json":
+                    card = self._parse_json_card(seg_data.get("data"))
+                    if card is not None:
+                        media_meta.append(card)
+                        text_parts.append(f" {card['summary']} ")
+                elif seg_type == "forward":
+                    fwd_id = str(seg_data.get("id") or seg_data.get("resid") or "").strip()
+                    if fwd_id:
+                        media_meta.append({"type": "forward", "id": fwd_id})
+                elif seg_type == "record":
+                    media_meta.append(
+                        {
+                            "type": "record",
+                            "file": str(seg_data.get("file") or ""),
+                            "url": str(seg_data.get("url") or ""),
+                        }
+                    )
         else:
             raw_str = str(raw_event.get("raw_message") or message_field or "")
             for m in CQ_AT_RE.finditer(raw_str):
@@ -200,6 +359,25 @@ class SnowLumaAdapter:
                 reply_to_msg_id = rm.group(1)
             for im in CQ_IMAGE_RE.finditer(raw_str):
                 media_meta.append({"type": "image", "url": im.group(1)})
+            for fm in re.finditer(r"\[CQ:forward,[^\]]*id=([^,\]]+)[^\]]*\]", raw_str):
+                media_meta.append({"type": "forward", "id": fm.group(1).strip()})
+            for recm in re.finditer(r"\[CQ:record,([^\]]+)\]", raw_str):
+                rec_attrs = recm.group(1)
+                f_m = re.search(r"file=([^,\]]+)", rec_attrs)
+                u_m = re.search(r"url=([^,\]]+)", rec_attrs)
+                media_meta.append(
+                    {
+                        "type": "record",
+                        "file": f_m.group(1).strip() if f_m else "",
+                        "url": u_m.group(1).strip() if u_m else "",
+                    }
+                )
+            for jm in re.finditer(r"\[CQ:json,[^\]]*data=([^\]]+)\]", raw_str):
+                raw_json = jm.group(1).replace("&#44;", ",").replace("&#91;", "[").replace("&#93;", "]").replace("&amp;", "&")
+                card = self._parse_json_card(raw_json)
+                if card is not None:
+                    media_meta.append(card)
+                    text_parts.append(f" {card['summary']} ")
             clean = CQ_ANY_RE.sub("", raw_str)
             text_parts.append(clean)
 

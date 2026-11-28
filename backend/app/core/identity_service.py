@@ -11,6 +11,31 @@ from app.models.db import QQIdentity
 class IdentityService:
     """Manages canonical user profiles keyed strictly by QQ number."""
 
+    async def ensure_bot_identity_stub(
+        self,
+        session: AsyncSession,
+        bot_qq: int,
+        bot_name: str = "小呆呆",
+    ) -> QQIdentity | None:
+        """Ensure FK stub row exists for bot's own QQ without refreshing member stats or group cards."""
+        if not bot_qq or bot_qq <= 0:
+            return None
+        existing = await session.get(QQIdentity, bot_qq)
+        if existing is not None:
+            return existing
+        now = datetime.now(timezone.utc)
+        stub = QQIdentity(
+            qq_id=bot_qq,
+            nickname=(bot_name or "小呆呆").strip(),
+            group_cards={},
+            known_names=[],
+            first_seen_at=now,
+            last_seen_at=now,
+        )
+        session.add(stub)
+        await session.flush()
+        return stub
+
     async def upsert_from_message(
         self,
         session: AsyncSession,
@@ -18,7 +43,12 @@ class IdentityService:
         nickname: str = "",
         group_id: int | None = None,
         group_card: str = "",
+        bot_qq: int = 0,
     ) -> QQIdentity:
+        if bot_qq and int(qq_id) == int(bot_qq):
+            stub = await self.ensure_bot_identity_stub(session, qq_id, nickname or group_card or "小呆呆")
+            assert stub is not None
+            return stub
         identity = await session.get(QQIdentity, qq_id)
         now = datetime.now(timezone.utc)
 
@@ -70,7 +100,14 @@ class IdentityService:
                 return card
         return identity.nickname or str(qq_id)
 
-    async def list_identities(self, session: AsyncSession, limit: int = 100) -> list[QQIdentity]:
+    async def list_identities(
+        self,
+        session: AsyncSession,
+        limit: int = 100,
+        exclude_qqs: set[int] | None = None,
+    ) -> list[QQIdentity]:
         stmt = select(QQIdentity).order_by(QQIdentity.last_seen_at.desc()).limit(limit)
+        if exclude_qqs:
+            stmt = stmt.where(QQIdentity.qq_id.notin_(sorted(int(q) for q in exclude_qqs if q)))
         res = await session.execute(stmt)
         return list(res.scalars().all())

@@ -21,6 +21,7 @@ from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm.attributes import flag_modified
 
 from app.config import local_now
 from app.core.memory_service import MemoryService
@@ -532,8 +533,143 @@ class ReflectionService:
                     updated_count += 1
 
         # Count unique identities meaningfully updated
+        # v2.0: interaction-frequency progression & LLM semantic clue promotion
+        msg_counts_by_qq: Counter[int] = Counter()
+        for m in msgs:
+            if m.gatekeeper_decision != "bot_reply" and m.sender_qq and m.sender_qq not in bot_qqs:
+                msg_counts_by_qq[int(m.sender_qq)] += 1
+        for qq, cnt in msg_counts_by_qq.items():
+            ident = await _get_ident(qq)
+            if ident is None:
+                continue
+            freq_bonus = min(3, cnt // 3)
+            if freq_bonus > 0:
+                ident.relationship_level = int(ident.relationship_level or 0) + freq_bonus
+                dirty_idents.add(qq)
+
+        # Promote semantically equivalent candidate_clues -> stable_traits
+        for qq in list(ident_cache.keys()):
+            if qq in bot_qqs:
+                continue
+            ident = ident_cache[qq]
+            for track in ("public", "private"):
+                raw = ident.public_profile if track == "public" else ident.private_profile
+                prof = normalize_profile(raw, relationship_level=ident.relationship_level, now_utc=now_utc)
+                cands = list(prof.get("candidate_clues") or [])
+                if len(cands) >= 2:
+                    promoted = await self._promote_semantic_candidate_clues(session, prof, strict_public=(track == "public"))
+                    if promoted:
+                        tier_key, _ = relationship_tier(ident.relationship_level)
+                        prof["relationship"]["familiarity_tier"] = tier_key
+                        if track == "public":
+                            ident.public_profile = prof
+                            flag_modified(ident, "public_profile")
+                        else:
+                            ident.private_profile = prof
+                            flag_modified(ident, "private_profile")
+                        dirty_idents.add(qq)
+
         await session.flush()
         return len(dirty_idents) if dirty_idents else updated_count
+
+    async def _promote_semantic_candidate_clues(
+        self,
+        session: AsyncSession,
+        profile: dict[str, Any],
+        strict_public: bool = True,
+    ) -> int:
+        """Cluster & promote semantically equivalent candidate_clues into stable_traits (LLM + deterministic fallback)."""
+        candidates = list(profile.get("candidate_clues") or [])
+        if len(candidates) < 2:
+            return 0
+
+        merged_groups: list[dict[str, Any]] = []
+        try:
+            items_payload = [
+                {"category": c.get("category", "interests"), "value": c.get("value", "")}
+                for c in candidates
+                if c.get("value")
+            ]
+            if len(items_payload) >= 2:
+                prompt = (
+                    "请把下列候选画像线索中语义相同或高度相近的项合并晋升为简洁稳定的特征标签（例如「打原神」与「玩原神」合并为「原神」）。"
+                    '仅输出纯 JSON：{"promoted":[{"category":"interests|expertise|schedule_habits","value":"标准标签","sources":["原词1","原词2"]}]}\n\n'
+                    + json.dumps(items_payload, ensure_ascii=False)
+                )
+                res = await self.model_hub.chat_complete(
+                    session,
+                    slot="reflection",
+                    messages=[{"role": "user", "content": prompt}],
+                    temperature=0.1,
+                    max_tokens=400,
+                    source="reflection",
+                    disable_thinking=True,
+                )
+                parsed = self._parse_llm_json(res.content)
+                for p in parsed.get("promoted") or []:
+                    if isinstance(p, dict) and p.get("value") and isinstance(p.get("sources"), list) and len(p["sources"]) >= 2:
+                        merged_groups.append(p)
+        except Exception:
+            merged_groups = []
+
+        # Deterministic semantic overlap fallback when reflection LLM unavailable or returned nothing
+        if not merged_groups:
+            def _core(txt: str) -> str:
+                s = re.sub(r"^(打|玩|学|做|看|写|聊|喜欢)", "", txt.strip())
+                return s.lower() or txt.strip().lower()
+
+            by_cat: dict[tuple[str, str], list[str]] = {}
+            for c in candidates:
+                cat = str(c.get("category") or "interests")
+                val = str(c.get("value") or "").strip()
+                if not val:
+                    continue
+                core = _core(val)
+                matched_key = None
+                for (k_cat, k_core) in by_cat:
+                    if k_cat == cat and (core in k_core or k_core in core or len(set(core) & set(k_core)) >= max(2, min(len(core), len(k_core)))):
+                        matched_key = (k_cat, k_core)
+                        break
+                if matched_key is None:
+                    by_cat[(cat, core)] = [val]
+                else:
+                    by_cat[matched_key].append(val)
+
+            for (cat, core), vals in by_cat.items():
+                if len(vals) >= 2:
+                    canonical = min(vals, key=len)
+                    if canonical.startswith(("打", "玩")) and len(core) >= 2:
+                        canonical = core if any(ch.isalpha() for ch in core) else min((_core(v) for v in vals), key=len)
+                    merged_groups.append({"category": cat, "value": canonical, "sources": vals})
+
+        if not merged_groups:
+            return 0
+
+        promoted_count = 0
+        traits = profile.setdefault("stable_traits", {"interests": [], "expertise": [], "schedule_habits": []})
+        consumed_sources: set[str] = set()
+        for grp in merged_groups:
+            cat = str(grp.get("category") or "interests")
+            if cat not in ("interests", "expertise", "schedule_habits"):
+                cat = "interests"
+            clean_val = sanitize_clue_text(str(grp.get("value") or ""), max_len=24, strict_public=strict_public)
+            if not clean_val:
+                continue
+            cat_list = list(traits.get(cat) or [])
+            if clean_val not in cat_list:
+                cat_list.append(clean_val)
+            traits[cat] = list(dict.fromkeys(cat_list))[:16]
+            if cat == "interests":
+                profile["interests"] = list(traits["interests"])
+            for s in grp.get("sources") or []:
+                consumed_sources.add(str(s).strip())
+            promoted_count += 1
+
+        if promoted_count > 0:
+            profile["candidate_clues"] = [
+                c for c in candidates if str(c.get("value") or "").strip() not in consumed_sources
+            ]
+        return promoted_count
 
     async def _discover_group_slang(
         self,
@@ -634,18 +770,18 @@ class ReflectionService:
             is_anniversary: bool,
         ) -> None:
             emb = await self.model_hub.embed_text(session, f"{title} {content}")
-            session.add(
-                MemoryEpisode(
-                    scope=scope,
-                    group_id=ep_group_id,
-                    qq_id=ep_qq_id,
-                    title=title[:200],
-                    content=content,
-                    importance=importance,
-                    is_anniversary=is_anniversary,
-                    event_date=today_local,
-                    embedding_json=emb,
-                )
+            await self.memory_service.upsert_episode_with_resolution(
+                session,
+                scope=scope,
+                group_id=ep_group_id,
+                qq_id=ep_qq_id,
+                title=title[:200],
+                content=content,
+                importance=importance,
+                is_anniversary=is_anniversary,
+                event_date=today_local,
+                embedding=emb,
+                model_hub=self.model_hub,
             )
 
         for m in msgs:

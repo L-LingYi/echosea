@@ -26,12 +26,13 @@ import {
 import { loadTraces } from './traces.js';
 import { closeProviderModal, initProvidersForm, loadProviders, openProviderModal } from './providers.js';
 import { importStickers, loadStickers, uploadStickerFile } from './stickers.js';
-import { initPersonaForm, loadPersona, runSandbox, saveRuntimeConfig } from './persona.js';
+import { initPersonaForm, loadPersona, runAbReplay, runSandbox, saveRuntimeConfig } from './persona.js';
 import { initHotSourceForm, loadPerception, refreshBriefing, syncSchedule } from './perception.js';
 import {
   checkSystemUpdate,
   closeUpdateConfirmModal,
   exchangeAliyunCode,
+  exportDiagnosticsBundle,
   initOpsForms,
   loadOps,
   openAliyunOAuth,
@@ -127,10 +128,12 @@ const ACTION_MAP = {
   'import-stickers': () => importStickers(),
   'toggle-new-persona': () => document.getElementById('newPersonaForm').classList.toggle('hidden'),
   'run-sandbox': () => runSandbox(),
+  'run-ab-replay': () => runAbReplay(),
   'save-runtime-config': () => saveRuntimeConfig(),
   'refresh-briefing': () => refreshBriefing(),
   'sync-schedule': () => syncSchedule(),
   'run-reflection': () => runReflection(),
+  'export-diagnostics': () => exportDiagnosticsBundle(),
   'trigger-backup': () => triggerBackup(),
   'check-update': () => checkSystemUpdate(),
   'trigger-update': () => triggerSystemUpdate(),
