@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import Response
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -33,14 +33,28 @@ def _detect_image_mime(data: bytes) -> str:
 
 @router.get("")
 async def list_stickers(
+    response: Response,
     status: str | None = None,
+    q: str | None = None,
+    offset: int = Query(default=0, ge=0),
+    limit: int = Query(default=200, ge=1, le=500),
     _admin=Depends(get_current_admin),
     session: AsyncSession = Depends(get_db),
 ):
-    stmt = select(StickerAsset).order_by(StickerAsset.positive_reactions.desc(), StickerAsset.id.desc()).limit(200)
+    stmt = select(StickerAsset).order_by(StickerAsset.positive_reactions.desc(), StickerAsset.id.desc())
     if status:
         stmt = stmt.where(StickerAsset.status == status)
     rows = list((await session.execute(stmt)).scalars().all())
+    q_lower = (q or "").strip().lower()
+    if q_lower:
+        rows = [
+            r
+            for r in rows
+            if q_lower in (r.context_hint or "").lower()
+            or any(q_lower in str(t).lower() for t in (r.emotion_tags or []))
+        ]
+    response.headers["X-Total-Count"] = str(len(rows))
+    paged = rows[offset : offset + limit]
     return [
         {
             "id": r.id,
@@ -54,7 +68,7 @@ async def list_stickers(
             "origin": r.origin,
             "status": r.status,
         }
-        for r in rows
+        for r in paged
     ]
 
 
@@ -156,7 +170,14 @@ async def review_sticker(
         asset.context_hint = str(body["context_hint"])
     if getattr(runtime, "sticker_service", None) is not None:
         runtime.sticker_service.invalidate_tag_cache()
-    return {"ok": True, "id": asset.id, "status": asset.status}
+    await session.flush()
+    return {
+        "ok": True,
+        "id": asset.id,
+        "status": asset.status,
+        "emotion_tags": asset.emotion_tags,
+        "context_hint": asset.context_hint,
+    }
 
 
 @router.delete("/{sticker_id}")

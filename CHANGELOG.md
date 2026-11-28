@@ -1,5 +1,17 @@
 # 更新日志（Changelog）
 
+## v2.1.0 (2026-11-29)
+- **WebUI 彻底重构（四域运维控制台）**：
+  - 将原有 9 个平级散页收拢为 **「运行观测 / 记忆与表达 / 能力配置 / 系统运维」** 四大一级域与 15 个二级路由，桌面端支持 `Cmd/Ctrl+K` 全局命令跳转与 480px 详情滑出抽屉，平板自动收敛 64px 图标栏，移动端重排底部高频 5 格导航与底部上滑 Sheet。
+  - 落地 **浅色 / 深色 / 跟随系统** 三态外观（首帧同步防闪白）、**5 套主题配色 × 5 套二次元预设 WebP 壁纸库**（按需加载）与 **自定义壁纸（前端 Canvas 压缩至 WebP 存 IndexedDB，零服务器开销）**，配合四层合成管线（9 宫格焦点、氛围染色、毛玻璃透明度/模糊度滑块、高密度排障区 ≥ 92% 不透明护栏）。
+  - 全站切换至 **React 19 + TypeScript + Vite + Tailwind CSS v4 + Radix Primitives + TanStack Query + Zod + Sonner** 纯静态编译直出至 FastAPI（香港 2 GB 宿主机零额外常驻内存），实现局部独立加载/重试、消灭原生 `confirm()`、所有写操作绑定 `isPending` 防连点、表单内联纠错与线上人设/沙盒实验室彻底隔离。
+- **6 项向后兼容后端接口增强与 SPA 路由回退**：
+  - `GET /api/dashboard/traces` 支持 `group_id`、`stage`、`status`、`since`、`offset`、`limit` 过滤分页与 `X-Total-Count` 响应头。
+  - `GET /api/memory/identities` 与 `GET /api/memory/episodes` 支持 `q` 关键字检索、`group_id`、`include_archived` 与分页；`GET /api/stickers` 支持 `q`、`status` 与分页，并在 `PATCH` 返回完整标签/语境字段。
+  - 新增 `DELETE /api/persona/configs/{id}` 恢复继承全局默认，新增 `PATCH /api/persona/versions/{id}` 编辑未激活人设草稿（拒绝直接改动生效中版本）。
+  - 新增 `POST /api/alerts/channels/{id}/test` 单通道连通性测试（返回耗时与错误明细），通道列表返回脱敏 `config_summary`。
+  - FastAPI 为 `/monitor/*`、`/memory/*`、`/config/*`、`/system/*` 与 `/login` 提供 SPA History 回退及静态资源长效缓存头。
+
 ## v2.0.0 (2026-11-28)
 - **线上止血与基建对齐（原 v1.9.8 规划全量合并）**：
   - **每日简报 Round-Robin 交错抽样**：`WebPerceptionService.refresh_daily_briefing()` 由逐源截断改为按启用源轮询交错抽样（上限 15 条），保证 IT之家、Solidot、少数派、V2EX、机核网均衡入榜。

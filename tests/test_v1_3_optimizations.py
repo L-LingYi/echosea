@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
@@ -98,14 +99,15 @@ def test_v1_3_e2e_no_unnecessary_quote_empty_guard_and_polished_ui():
     app = create_app(settings_override=settings, force_memory_store=True, http_caller=mock_llm)
 
     with TestClient(app) as client:
-        # 1. Verify polished WebUI markers
+        # 1. Verify refactored WebUI SPA assets
         html = client.get("/").text
-        stickers_js = client.get("/static/js/stickers.js").text
-        dashboard_js = client.get("/static/js/dashboard.js").text
-        assert "providerModal" in html
-        assert "stickerGrid" in html
-        assert "autoTagSticker(" in stickers_js
-        assert "progress-fill" in dashboard_js
+        assert "/static/assets/" in html
+        bundle_paths = [p.name for p in Path("frontend/assets").glob("index-*.js")]
+        assert bundle_paths
+        bundle_js = client.get(f"/static/assets/{bundle_paths[0]}").text
+        assert "新增模型槽位" in bundle_js
+        assert "表情包图库与审核" in bundle_js
+        assert "AI 打标" in bundle_js
 
         token = client.post("/api/auth/login", json={"username": "admin", "password": "V13TestPass!"}).json()["access_token"]
         headers = {"Authorization": f"Bearer {token}"}

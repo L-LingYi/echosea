@@ -7,8 +7,9 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 import inspect
+import re
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Response
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -421,18 +422,66 @@ async def dashboard_overview(
     }
 
 
+def _parse_since_param(since: str | None) -> datetime | None:
+    if not since:
+        return None
+    raw = since.strip()
+    if not raw:
+        return None
+    m = re.fullmatch(r"(\d+)([mhd])", raw.lower())
+    if m:
+        amount = int(m.group(1))
+        unit = m.group(2)
+        now = datetime.now(timezone.utc)
+        if unit == "m":
+            return now - timedelta(minutes=amount)
+        if unit == "h":
+            return now - timedelta(hours=amount)
+        if unit == "d":
+            return now - timedelta(days=amount)
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
 @router.get("/traces")
 async def list_pipeline_traces(
+    response: Response,
     limit: int = Query(default=60, ge=10, le=300),
+    offset: int = Query(default=0, ge=0),
     request_id: str | None = None,
+    group_id: int | None = None,
+    stage: str | None = None,
+    status: str | None = None,
+    since: str | None = None,
     _admin=Depends(get_current_admin),
     session: AsyncSession = Depends(get_db),
 ):
     """Privacy-safe per-stage execution traces grouped by unified request_id (zero raw chat text)."""
-    stmt = select(PipelineTrace).order_by(PipelineTrace.created_at.desc()).limit(limit)
-    if request_id:
-        stmt = stmt.where(PipelineTrace.request_id == request_id)
-    rows = list((await session.execute(stmt)).scalars().all())
+    filters = []
+    if request_id and request_id.strip():
+        filters.append(PipelineTrace.request_id.contains(request_id.strip()))
+    if group_id is not None:
+        filters.append(PipelineTrace.group_id == group_id)
+    if stage and stage.strip():
+        filters.append(PipelineTrace.stage == stage.strip())
+    if status and status.strip():
+        filters.append(PipelineTrace.status == status.strip())
+    since_dt = _parse_since_param(since)
+    if since_dt is not None:
+        filters.append(PipelineTrace.created_at >= since_dt)
+
+    count_stmt = select(func.count(PipelineTrace.id))
+    stmt = select(PipelineTrace).order_by(PipelineTrace.created_at.desc(), PipelineTrace.id.desc())
+    if filters:
+        count_stmt = count_stmt.where(*filters)
+        stmt = stmt.where(*filters)
+
+    total = int((await session.execute(count_stmt)).scalar_one() or 0)
+    response.headers["X-Total-Count"] = str(total)
+    rows = list((await session.execute(stmt.offset(offset).limit(limit))).scalars().all())
     return [
         {
             "id": r.id,

@@ -17,4 +17,7 @@ logs/
 *.sqlite*
 .DS_Store
 .vscode/
+web/node_modules/
+web/.vite/
+
 

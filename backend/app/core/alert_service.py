@@ -103,12 +103,46 @@ class AlertService:
             return True
 
         if channel_type == "qq_admin":
-            admin_qq = int(cfg.get("admin_qq", 0))
+            admin_qq = int(cfg.get("admin_qq") or cfg.get("target_qq") or 0)
             if admin_qq > 0 and self.qq_sender is not None:
                 return await self.qq_sender(admin_qq, f"[系统告警/{severity.upper()}] {title}\n{detail}")
             return False
 
         return False
+
+    async def test_single_channel(
+        self,
+        channel: AlertChannel,
+    ) -> dict[str, Any]:
+        """Test connectivity & dispatch of a single AlertChannel, returning latency and error info."""
+        t0 = time.perf_counter()
+        try:
+            cfg_raw = decrypt_secret(channel.config_enc, self.master_key)
+            cfg = json.loads(cfg_raw) if cfg_raw else {}
+            ok = await self._dispatch_channel(
+                channel.channel_type,
+                cfg,
+                severity="info",
+                title=f"单通道测试 ({channel.name})",
+                detail="这是一条来自 EchoSea 能力配置中心的单通道连通性测试告警。",
+            )
+            ms = int((time.perf_counter() - t0) * 1000)
+            return {
+                "ok": bool(ok),
+                "channel_id": channel.id,
+                "channel_type": channel.channel_type,
+                "latency_ms": ms,
+                "error": None if ok else "通道未发送成功（请检查目标地址、端口或网关连接状态）",
+            }
+        except Exception as exc:
+            ms = int((time.perf_counter() - t0) * 1000)
+            return {
+                "ok": False,
+                "channel_id": channel.id,
+                "channel_type": channel.channel_type,
+                "latency_ms": ms,
+                "error": str(exc),
+            }
 
     @staticmethod
     def _send_smtp_sync(cfg: dict[str, Any], severity: str, title: str, detail: str) -> None:
@@ -119,7 +153,7 @@ class AlertService:
         msg.set_content(detail)
 
         port = int(cfg.get("port", 465))
-        use_ssl = bool(cfg.get("use_ssl", port == 465))
+        use_ssl = bool(cfg.get("use_ssl", cfg.get("use_tls", port == 465)))
         if use_ssl:
             with smtplib.SMTP_SSL(cfg["host"], port, timeout=10) as server:
                 if cfg.get("username") and cfg.get("password"):

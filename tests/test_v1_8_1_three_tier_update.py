@@ -108,11 +108,14 @@ def test_tier2_inspect_and_totp_or_password_confirm_token(tmp_path):
     app = create_app(settings_override=settings, force_memory_store=True, update_http_post=fake_post)
     with TestClient(app) as client:
         html = client.get("/").text
-        ops_js = client.get("/static/js/ops.js").text
-        assert "updateConfirmModal" in html
-        assert "updAutoEnabled" in html
-        assert "openUpdateConfirmModal" in ops_js
-        assert "v2.0.0" in html
+        assert "/static/assets/" in html
+        bundle_paths = [p.name for p in Path("frontend/assets").glob("index-*.js")]
+        assert bundle_paths
+        bundle_js = client.get(f"/static/assets/{bundle_paths[0]}").text
+        assert "查看 Diff 并确认" in bundle_js
+        assert "auto_update_enabled" in bundle_js
+        assert "/api/system/update/confirm-token" in bundle_js
+        assert client.get("/healthz").json()["version"] == "2.1.0"
 
         tok_login = client.post("/api/auth/login", json={"username": "admin", "password": "ConfirmPass2026!"}).json()["access_token"]
         headers = {"Authorization": f"Bearer {tok_login}"}

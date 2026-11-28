@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 import time
 
 from fastapi.testclient import TestClient
@@ -73,9 +74,11 @@ def test_online_update_github_check_trigger_callback_and_rollback_alert():
 
     with TestClient(app) as client:
         html = client.get("/").text
-        ops_js = client.get("/static/js/ops.js").text
-        assert "check-update" in html and "trigger-update" in html
-        assert "checkSystemUpdate" in ops_js and "triggerSystemUpdate" in ops_js
+        assert "/static/assets/" in html
+        bundle_paths = [p.name for p in Path("frontend/assets").glob("index-*.js")]
+        assert bundle_paths
+        bundle_js = client.get(f"/static/assets/{bundle_paths[0]}").text
+        assert "/api/system/update/check" in bundle_js and "/api/system/update/trigger" in bundle_js
 
         token = client.post("/api/auth/login", json={"username": "admin", "password": "UpdateTestPass2026!"}).json()["access_token"]
         headers = {"Authorization": f"Bearer {token}"}

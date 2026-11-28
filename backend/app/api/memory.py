@@ -1,8 +1,8 @@
 """Memory, QQ Identity Cards, Slang Review, and One-Click Forget API."""
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import select
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_admin, get_db, get_runtime
@@ -36,17 +36,47 @@ async def _resolve_bot_qqs(session: AsyncSession, runtime: object | None = None)
 
 @router.get("/identities")
 async def list_identities(
+    response: Response,
+    q: str | None = None,
+    group_id: int | None = None,
+    offset: int = Query(default=0, ge=0),
     limit: int = Query(default=100, ge=1, le=500),
     _admin=Depends(get_current_admin),
     session: AsyncSession = Depends(get_db),
     runtime=Depends(get_runtime),
 ):
     bot_qqs = await _resolve_bot_qqs(session, runtime)
-    items = await runtime.identity_service.list_identities(session, limit=limit, exclude_qqs=bot_qqs)
-    result = []
+    has_filter = bool((q and q.strip()) or group_id is not None or offset > 0)
+    fetch_limit = 5000 if has_filter else limit
+    items = await runtime.identity_service.list_identities(session, limit=fetch_limit, exclude_qqs=bot_qqs)
+
+    q_lower = (q or "").strip().lower()
+    gid_key = str(group_id) if group_id is not None else None
+    filtered = []
     for i in items:
         if i.qq_id in bot_qqs:
             continue
+        cards = i.group_cards or {}
+        known = i.known_names or []
+        if gid_key is not None and gid_key not in cards:
+            continue
+        if q_lower:
+            haystack = " ".join(
+                [
+                    str(i.qq_id),
+                    str(i.nickname or ""),
+                    *[str(x) for x in known],
+                    *[str(v) for v in cards.values()],
+                ]
+            ).lower()
+            if q_lower not in haystack:
+                continue
+        filtered.append(i)
+
+    response.headers["X-Total-Count"] = str(len(filtered))
+    sliced = filtered[offset : offset + limit]
+    result = []
+    for i in sliced:
         tier_key, tier_label = relationship_tier(i.relationship_level)
         result.append(
             {
@@ -62,8 +92,6 @@ async def list_identities(
                 "last_seen_at": i.last_seen_at.isoformat(),
             }
         )
-        if len(result) >= limit:
-            break
     return result
 
 
@@ -129,18 +157,39 @@ async def list_ambient_summaries(
 
 @router.get("/episodes")
 async def list_episodes(
+    response: Response,
     scope: str | None = None,
+    q: str | None = None,
+    group_id: int | None = None,
+    include_archived: bool = Query(default=True),
     include_invalidated: bool = Query(default=False),
+    offset: int = Query(default=0, ge=0),
     limit: int = Query(default=50, ge=1, le=200),
     _admin=Depends(get_current_admin),
     session: AsyncSession = Depends(get_db),
 ):
-    stmt = select(MemoryEpisode).order_by(MemoryEpisode.created_at.desc()).limit(limit)
+    filters = []
     if scope:
-        stmt = stmt.where(MemoryEpisode.scope == scope)
+        filters.append(MemoryEpisode.scope == scope)
+    if group_id is not None:
+        filters.append(MemoryEpisode.group_id == group_id)
+    if not include_archived:
+        filters.append(MemoryEpisode.is_archived.is_(False))
     if not include_invalidated:
-        stmt = stmt.where(MemoryEpisode.invalidated_at.is_(None))
-    rows = list((await session.execute(stmt)).scalars().all())
+        filters.append(MemoryEpisode.invalidated_at.is_(None))
+    if q and q.strip():
+        kw = f"%{q.strip()}%"
+        filters.append(or_(MemoryEpisode.title.ilike(kw), MemoryEpisode.content.ilike(kw)))
+
+    count_stmt = select(func.count(MemoryEpisode.id))
+    stmt = select(MemoryEpisode).order_by(MemoryEpisode.created_at.desc(), MemoryEpisode.id.desc())
+    if filters:
+        count_stmt = count_stmt.where(*filters)
+        stmt = stmt.where(*filters)
+
+    total = int((await session.execute(count_stmt)).scalar_one() or 0)
+    response.headers["X-Total-Count"] = str(total)
+    rows = list((await session.execute(stmt.offset(offset).limit(limit))).scalars().all())
     return [
         {
             "id": r.id,

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
@@ -103,7 +104,11 @@ def test_v1_1_jev_gatekeeper_traces_probe_isolation_tts_receipts_and_consciousne
         h = client.get("/healthz").json()
         assert h["version"] == settings.app_version
         html = client.get("/").text
-        assert "意识海" in html and "mobile-bottom-nav" in html and "typesafe_systemone" in html
+        assert "EchoSea" in html and "/static/assets/" in html
+        bundle_paths = [p.name for p in Path("frontend/assets").glob("index-*.js")]
+        assert bundle_paths
+        bundle_js = client.get(f"/static/assets/{bundle_paths[0]}").text
+        assert "意识海" in bundle_js and "typesafe_systemone" in bundle_js
 
         token = client.post("/api/auth/login", json={"username": "admin", "password": "V11TestPassword!"}).json()["access_token"]
         headers = {"Authorization": f"Bearer {token}"}
@@ -401,14 +406,11 @@ async def test_local_timezone_for_schedule_backup_and_webui_logs(db_session, mon
     assert filename == "echosea_backup_20261126_010500.json.gz"
 
     # 4. WebUI renders trace/update/alert/backup timestamps via formatLocalTime (no raw UTC slicing)
-    api_js = Path("frontend/js/api.js").read_text(encoding="utf-8")
-    all_js = "\n".join(p.read_text(encoding="utf-8") for p in Path("frontend/js").glob("*.js"))
-    assert "function formatLocalTime(" in api_js
-    assert "formatLocalTime(r.created_at)" in all_js
-    assert "formatLocalTime(j.created_at)" in all_js
-    assert "formatLocalTime(e.created_at)" in all_js
-    assert "formatLocalTime(bkCfg.last_auto_backup_at, true)" in all_js
-    assert ".slice(5,19).replace('T',' ')" not in all_js
-    assert "last_auto_backup_at.slice(0,19)" not in all_js
+    utils_ts = Path("web/src/lib/utils.ts").read_text(encoding="utf-8")
+    all_tsx = "\n".join(p.read_text(encoding="utf-8") for p in Path("web/src").rglob("*.tsx"))
+    assert "export function formatLocalTime(" in utils_ts
+    assert "formatLocalTime(" in all_tsx
+    assert ".slice(5,19).replace('T',' ')" not in all_tsx
+    assert "last_auto_backup_at.slice(0,19)" not in all_tsx
 
 

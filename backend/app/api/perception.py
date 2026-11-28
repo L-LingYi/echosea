@@ -419,7 +419,7 @@ async def export_diagnostics_bundle(
 
     bundle = {
         "project": "EchoSea",
-        "version": getattr(runtime.settings, "app_version", "2.0.0"),
+        "version": getattr(runtime.settings, "app_version", "2.1.0"),
         "commit": getattr(runtime.settings, "app_git_commit", ""),
         "generated_at": now_utc.isoformat(),
         "window_days": days,

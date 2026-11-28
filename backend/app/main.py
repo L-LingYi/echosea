@@ -383,15 +383,37 @@ def create_app(
         @app.middleware("http")
         async def _no_stale_frontend_cache(request, call_next):
             response = await call_next(request)
-            if request.url.path == "/" or request.url.path.startswith("/static/"):
+            path = request.url.path
+            if path.startswith("/static/assets/"):
+                response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+            elif path.startswith("/static/wallpapers/"):
+                response.headers["Cache-Control"] = "public, max-age=86400"
+            elif path == "/" or path.startswith("/static/") or any(
+                path == p or path.startswith(p + "/") for p in ("/login", "/monitor", "/memory", "/config", "/system")
+            ):
                 response.headers["Cache-Control"] = "no-cache"
             return response
 
         app.mount("/static", StaticFiles(directory=str(frontend_dir)), name="static")
 
+        def _serve_spa_index():
+            return FileResponse(str(frontend_dir / "index.html"), headers={"Cache-Control": "no-cache"})
+
         @app.get("/")
         async def serve_index():
-            return FileResponse(str(frontend_dir / "index.html"), headers={"Cache-Control": "no-cache"})
+            return _serve_spa_index()
+
+        @app.get("/login")
+        @app.get("/monitor")
+        @app.get("/monitor/{_spa_path:path}")
+        @app.get("/memory")
+        @app.get("/memory/{_spa_path:path}")
+        @app.get("/config")
+        @app.get("/config/{_spa_path:path}")
+        @app.get("/system")
+        @app.get("/system/{_spa_path:path}")
+        async def serve_spa_routes(_spa_path: str = ""):
+            return _serve_spa_index()
 
     return app
 

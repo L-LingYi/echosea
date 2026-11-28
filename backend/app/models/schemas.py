@@ -110,6 +110,15 @@ class PersonaCreate(BaseModel):
     activate: bool = True
 
 
+class PersonaVersionPatch(BaseModel):
+    version_tag: str | None = None
+    bot_name: str | None = None
+    aliases: list[str] | None = None
+    system_prompt: str | None = None
+    few_shot_examples: list[dict[str, str]] | None = None
+    banned_phrases: list[str] | None = None
+
+
 class ConfigUpsert(BaseModel):
     scope_type: Literal["global", "group", "user"]
     scope_id: str = "default"

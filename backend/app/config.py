@@ -29,7 +29,7 @@ class Settings(BaseSettings):
 
     # Core App
     app_name: str = "EchoSea（回声海）"
-    app_version: str = "2.0.0"
+    app_version: str = "2.1.0"
     app_timezone: str = Field(default="Asia/Shanghai", validation_alias=AliasChoices("app_timezone", "tz"))
     environment: str = "production"
     log_level: str = "INFO"

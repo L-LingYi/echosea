@@ -14,7 +14,7 @@ from app.main import create_app
 
 def test_v1_4_1_readme_version_and_frontend_dark_mode_and_guides():
     readme = Path("README.md").read_text(encoding="utf-8")
-    assert "v2.0.0" in readme
+    assert "v2.1.0" in readme
     assert "v1.3.3" not in readme
 
     settings = Settings(
@@ -29,22 +29,16 @@ def test_v1_4_1_readme_version_and_frontend_dark_mode_and_guides():
     app = create_app(settings_override=settings, force_memory_store=True)
 
     with TestClient(app) as client:
-        assert client.get("/healthz").json()["version"] == "2.0.0"
+        assert client.get("/healthz").json()["version"] == "2.1.0"
         html = client.get("/").text
-        css = client.get("/static/css/app.css").text
-        api_js = client.get("/static/js/api.js").text
-        # Dark mode support (modularized CSS & JS)
-        assert 'data-theme="dark"' in css
-        assert "function toggleTheme()" in api_js
-        assert "max-width: 100%; max-height: 100%; width: auto; height: auto; object-fit: contain;" in css
-        # Links-only sticker recommendations + local upload (no remote preset download button)
-        assert "stickerFileInput" in html
-        assert "前往仓库下载" in client.get("/static/js/stickers.js").text
-        assert "importStickerPreset('" not in html
-        # Backup automation + guided wizard
-        assert "bkAutoEnabled" in html
-        assert "bkInterval" in html
-        assert "bkGuideBox" in html
+        assert "echosea_appearance_v1" in html
+        assert "/static/assets/" in html
+        # Verify built CSS & SPA routes are served properly
+        css_paths = [p.name for p in Path("frontend/assets").glob("index-*.css")]
+        assert css_paths
+        css = client.get(f"/static/assets/{css_paths[0]}").text
+        assert ".dark" in css
+        assert client.get("/monitor/overview").status_code == 200
 
         token = client.post("/api/auth/login", json={"username": "admin", "password": "V141TestPassword!"}).json()["access_token"]
         headers = {"Authorization": f"Bearer {token}"}

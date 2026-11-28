@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import httpx
+from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
@@ -203,10 +204,12 @@ def test_token_only_dashboard_without_money_ui():
     app = create_app(settings_override=settings, force_memory_store=True)
     with TestClient(app) as client:
         html = client.get("/").text
-        dash_js = client.get("/static/js/dashboard.js").text
-        assert "今日 Token 消耗" in dash_js
-        assert "今日费用 / 预算" not in (html + dash_js)
-        assert "预估费用 (USD)" not in (html + dash_js)
+        bundle_paths = [p.name for p in Path("frontend/assets").glob("index-*.js")]
+        assert bundle_paths
+        bundle_js = client.get(f"/static/assets/{bundle_paths[0]}").text
+        assert "今日 Token 消耗" in bundle_js
+        assert "今日费用 / 预算" not in (html + bundle_js)
+        assert "预估费用 (USD)" not in (html + bundle_js)
         token = client.post("/api/auth/login", json={"username": "admin", "password": "V135TestPassword!"}).json()["access_token"]
         dash = client.get("/api/dashboard/overview?days=7", headers={"Authorization": f"Bearer {token}"}).json()
         assert "today_total_tokens" in dash["tokens"]

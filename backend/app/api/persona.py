@@ -13,7 +13,14 @@ from app.core.gatekeeper import GatekeeperService
 from app.core.prompt_builder import build_prompt_messages, detect_recent_bot_cliche_streak
 from app.core.redis_store import StateStore
 from app.models.db import ChatMessage, EvolutionSuggestion, ExpressionExample, PersonaVersion, SystemConfig
-from app.models.schemas import ConfigUpsert, MessageEnvelope, PersonaCreate, SandboxReplayRequest, SuggestionReviewRequest
+from app.models.schemas import (
+    ConfigUpsert,
+    MessageEnvelope,
+    PersonaCreate,
+    PersonaVersionPatch,
+    SandboxReplayRequest,
+    SuggestionReviewRequest,
+)
 
 router = APIRouter(prefix="/api/persona", tags=["persona_and_config"])
 
@@ -79,6 +86,55 @@ async def activate_persona(
     return {"ok": True, "active_version": target.version_tag}
 
 
+@router.patch("/versions/{persona_id}")
+async def update_persona_draft(
+    persona_id: int,
+    payload: PersonaVersionPatch,
+    _admin=Depends(get_current_admin),
+    session: AsyncSession = Depends(get_db),
+):
+    """Edit an inactive persona draft version (active versions are immutable; create a new draft instead)."""
+    target = await session.get(PersonaVersion, persona_id)
+    if target is None:
+        raise HTTPException(status_code=404, detail="Persona version not found")
+    if target.is_active:
+        raise HTTPException(status_code=409, detail="不能直接修改生效中的人设版本，请新建草稿或先切换其他版本")
+
+    updates = payload.model_dump(exclude_unset=True)
+    if "version_tag" in updates and updates["version_tag"]:
+        new_tag = str(updates["version_tag"]).strip()
+        if new_tag != target.version_tag:
+            dup = (
+                await session.execute(select(PersonaVersion).where(PersonaVersion.version_tag == new_tag))
+            ).scalar_one_or_none()
+            if dup is not None:
+                raise HTTPException(status_code=409, detail=f"版本标识 {new_tag} 已存在")
+            target.version_tag = new_tag
+    if "bot_name" in updates and updates["bot_name"] is not None:
+        target.bot_name = str(updates["bot_name"]).strip() or target.bot_name
+    if "aliases" in updates and updates["aliases"] is not None:
+        target.aliases = [str(a).strip() for a in updates["aliases"] if str(a).strip()]
+    if "system_prompt" in updates and updates["system_prompt"] is not None:
+        target.system_prompt = str(updates["system_prompt"])
+    if "few_shot_examples" in updates and updates["few_shot_examples"] is not None:
+        target.few_shot_examples = updates["few_shot_examples"]
+    if "banned_phrases" in updates and updates["banned_phrases"] is not None:
+        target.banned_phrases = [str(p).strip() for p in updates["banned_phrases"] if str(p).strip()]
+    await session.flush()
+    return {
+        "ok": True,
+        "id": target.id,
+        "version_tag": target.version_tag,
+        "bot_name": target.bot_name,
+        "aliases": target.aliases,
+        "system_prompt": target.system_prompt,
+        "few_shot_examples": target.few_shot_examples,
+        "banned_phrases": target.banned_phrases,
+        "is_active": target.is_active,
+        "created_at": target.created_at.isoformat(),
+    }
+
+
 @router.get("/configs")
 async def list_configs(
     _admin=Depends(get_current_admin),
@@ -118,6 +174,23 @@ async def upsert_config(
         existing.config_json = payload.config_json
     await session.flush()
     return {"ok": True}
+
+
+@router.delete("/configs/{config_id}")
+async def delete_config(
+    config_id: int,
+    _admin=Depends(get_current_admin),
+    session: AsyncSession = Depends(get_db),
+):
+    """Delete a group/user override or custom config so it falls back to global/default inheritance."""
+    row = await session.get(SystemConfig, config_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="Config not found")
+    if row.scope_type == "global" and row.scope_id in ("backup_target", "auto_update", "dashboard_latency"):
+        raise HTTPException(status_code=400, detail="内部系统保留配置不可在此删除")
+    await session.delete(row)
+    await session.flush()
+    return {"ok": True, "id": config_id}
 
 
 @router.post("/sandbox/replay")

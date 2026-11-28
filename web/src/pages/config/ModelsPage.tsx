@@ -1,0 +1,493 @@
+import { useState } from 'react';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useForm } from 'react-hook-form';
+import { z } from 'zod';
+import { zodResolver } from '@hookform/resolvers/zod';
+import * as Collapsible from '@radix-ui/react-collapsible';
+import { ChevronDown, Cpu, Edit3, Plus, RefreshCw, Trash2, Zap } from 'lucide-react';
+import { toast } from 'sonner';
+import { apiFetch, ApiError } from '@/lib/api';
+import { Badge, EmptyState, SectionCard } from '@/components/ui/Primitives';
+import { Button } from '@/components/ui/Button';
+import { Field, Input, NativeSelect, Textarea } from '@/components/ui/FormControls';
+import { ConfirmAlertDialog, SlideOverSheet } from '@/components/ui/Overlays';
+import { HEALTH_LABELS, PROTO_LABELS, ROLE_LABELS, SLOT_DESCRIPTIONS, SLOT_LABELS } from '@/lib/utils';
+
+interface ProviderItem {
+  id: number;
+  slot: string;
+  role: 'primary' | 'fallback';
+  name: string;
+  protocol: string;
+  base_url: string;
+  model_name: string;
+  api_key_masked: string;
+  extra_config: Record<string, unknown>;
+  rate_limit_rpm: number;
+  timeout_seconds: number;
+  price_input_per_1m: number;
+  price_output_per_1m: number;
+  is_enabled: boolean;
+  last_health_status: string;
+  last_health_ms: number | null;
+  cooldown_active?: boolean;
+  cooldown_remaining_seconds?: number;
+  cooldown_reason?: string;
+}
+
+const providerSchema = z.object({
+  slot: z.string().min(1),
+  role: z.enum(['primary', 'fallback']),
+  protocol: z.string().min(1),
+  name: z.string().min(1, '请填写服务商名称'),
+  base_url: z.string().url('请输入有效 Base URL（含 http:// 或 https://）'),
+  model_name: z.string().min(1, '请填写模型 ID'),
+  api_key: z.string().optional(),
+  tts_appid: z.string().optional(),
+  tts_voice_type: z.string().optional(),
+  timeout_seconds: z.coerce.number().int().min(3).max(180),
+  rate_limit_rpm: z.coerce.number().int().min(1).max(10000),
+  extra_json: z.string().optional(),
+});
+
+type ProviderFormValues = z.infer<typeof providerSchema>;
+
+export function ModelsPage() {
+  const qc = useQueryClient();
+  const [sheetOpen, setSheetOpen] = useState(false);
+  const [editing, setEditing] = useState<ProviderItem | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<ProviderItem | null>(null);
+  const [probeMap, setProbeMap] = useState<Record<number, { ok: boolean; latency_ms?: number; error?: string; sample_reply?: string }>>({});
+  const [jsonOpen, setJsonOpen] = useState(false);
+  const [submitErr, setSubmitErr] = useState<string | null>(null);
+
+  const query = useQuery({
+    queryKey: ['providers'],
+    queryFn: () => apiFetch<{ slots: string[]; items: ProviderItem[] }>('/api/providers'),
+  });
+
+  const form = useForm<ProviderFormValues>({
+    resolver: zodResolver(providerSchema),
+    defaultValues: {
+      slot: 'main_brain',
+      role: 'primary',
+      protocol: 'openai_compatible',
+      name: '',
+      base_url: 'https://api.openai.com/v1',
+      model_name: '',
+      api_key: '',
+      tts_appid: '',
+      tts_voice_type: '',
+      timeout_seconds: 30,
+      rate_limit_rpm: 60,
+      extra_json: '',
+    },
+  });
+
+  const openCreate = (defaultSlot = 'main_brain') => {
+    setEditing(null);
+    setSubmitErr(null);
+    setJsonOpen(false);
+    form.reset({
+      slot: defaultSlot,
+      role: 'primary',
+      protocol: defaultSlot === 'gatekeeper' ? 'openai_compatible' : defaultSlot === 'tts' ? 'doubao_tts' : 'openai_compatible',
+      name: '',
+      base_url: defaultSlot === 'tts' ? 'https://openspeech.bytedance.com/api/v1/tts' : 'https://api.openai.com/v1',
+      model_name: '',
+      api_key: '',
+      tts_appid: '',
+      tts_voice_type: '',
+      timeout_seconds: 30,
+      rate_limit_rpm: 60,
+      extra_json: '',
+    });
+    setSheetOpen(true);
+  };
+
+  const openEdit = (p: ProviderItem) => {
+    setEditing(p);
+    setSubmitErr(null);
+    const extra = { ...(p.extra_config || {}) };
+    const appid = typeof extra.appid === 'string' ? extra.appid : '';
+    const voice = typeof extra.voice_type === 'string' ? extra.voice_type : '';
+    delete extra.appid;
+    delete extra.voice_type;
+    const remJson = Object.keys(extra).length ? JSON.stringify(extra, null, 2) : '';
+    setJsonOpen(Boolean(remJson));
+    form.reset({
+      slot: p.slot,
+      role: p.role,
+      protocol: p.protocol,
+      name: p.name,
+      base_url: p.base_url,
+      model_name: p.model_name,
+      api_key: '',
+      tts_appid: appid,
+      tts_voice_type: voice,
+      timeout_seconds: p.timeout_seconds,
+      rate_limit_rpm: p.rate_limit_rpm,
+      extra_json: remJson,
+    });
+    setSheetOpen(true);
+  };
+
+  const saveMutation = useMutation({
+    mutationFn: async (values: ProviderFormValues) => {
+      let extraObj: Record<string, unknown> = {};
+      if (values.extra_json?.trim()) {
+        extraObj = JSON.parse(values.extra_json);
+      }
+      if (values.tts_appid?.trim()) extraObj.appid = values.tts_appid.trim();
+      if (values.tts_voice_type?.trim()) extraObj.voice_type = values.tts_voice_type.trim();
+
+      const body: Record<string, unknown> = {
+        slot: values.slot,
+        role: values.role,
+        protocol: values.protocol,
+        name: values.name.trim(),
+        base_url: values.base_url.trim(),
+        model_name: values.model_name.trim(),
+        timeout_seconds: values.timeout_seconds,
+        rate_limit_rpm: values.rate_limit_rpm,
+      };
+      if (values.api_key?.trim()) body.api_key = values.api_key.trim();
+      if (Object.keys(extraObj).length || editing) {
+        body.extra_config = extraObj;
+      }
+
+      if (editing) {
+        return apiFetch(`/api/providers/${editing.id}`, {
+          method: 'PATCH',
+          body: JSON.stringify(body),
+        });
+      }
+      return apiFetch('/api/providers', {
+        method: 'PUT',
+        body: JSON.stringify({ ...body, api_key: values.api_key?.trim() || '' }),
+      });
+    },
+    onSuccess: () => {
+      toast.success(editing ? '模型配置已安全更新' : '模型路由已保存并热生效');
+      setSheetOpen(false);
+      qc.invalidateQueries({ queryKey: ['providers'] });
+    },
+    onError: err => {
+      const msg = err instanceof ApiError ? err.detail : err instanceof SyntaxError ? '高级扩展 JSON 格式有误' : '保存失败';
+      setSubmitErr(msg);
+      toast.error(msg);
+    },
+  });
+
+  const probeMutation = useMutation({
+    mutationFn: (id: number) =>
+      apiFetch<{ ok: boolean; latency_ms?: number; error?: string; sample_reply?: string }>(`/api/providers/${id}/test`, {
+        method: 'POST',
+      }),
+    onSuccess: (res, id) => {
+      setProbeMap(prev => ({ ...prev, [id]: res }));
+      if (res.ok) toast.success(`测活成功 (${res.latency_ms}ms)`);
+      else toast.error(`测活失败：${res.error || '未知错误'}`);
+      qc.invalidateQueries({ queryKey: ['providers'] });
+    },
+    onError: err => toast.error(err instanceof Error ? err.message : '测活请求异常'),
+  });
+
+  const resetCooldownMutation = useMutation({
+    mutationFn: (id: number) => apiFetch(`/api/providers/${id}/reset-cooldown`, { method: 'POST' }),
+    onSuccess: () => {
+      toast.success('已解除冷却，下一次请求优先使用主路');
+      qc.invalidateQueries({ queryKey: ['providers'] });
+    },
+    onError: err => toast.error(err instanceof Error ? err.message : '操作失败'),
+  });
+
+  const deleteMutation = useMutation({
+    mutationFn: (id: number) => apiFetch(`/api/providers/${id}`, { method: 'DELETE' }),
+    onSuccess: () => {
+      toast.success('已删除模型路由');
+      setDeleteTarget(null);
+      qc.invalidateQueries({ queryKey: ['providers'] });
+    },
+    onError: err => toast.error(err instanceof Error ? err.message : '删除失败'),
+  });
+
+  const slots = query.data?.slots || ['main_brain', 'gatekeeper', 'reflection', 'embedding', 'tts', 'web_search', 'asr'];
+  const items = query.data?.items || [];
+  const watchSlot = form.watch('slot');
+
+  return (
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h1 className="text-lg font-bold tracking-tight text-[var(--text-primary)]">
+            模型路由控制中心
+          </h1>
+          <p className="text-xs text-[var(--text-muted)]">
+            按 7 大能力槽位管理主/备路故障转移；单次测活结果独立展示，绝不污染生产统计
+          </p>
+        </div>
+        <Button onClick={() => openCreate('main_brain')}>
+          <Plus className="h-4 w-4" />
+          新增模型槽位
+        </Button>
+      </div>
+
+      <SectionCard
+        title="7 槽位主备路由矩阵"
+        isLoading={query.isLoading}
+        isError={query.isError}
+        error={query.error}
+        onRetry={() => query.refetch()}
+      >
+        <div className="space-y-4">
+          {slots.map(slot => {
+            const slotItems = items.filter(x => x.slot === slot);
+            return (
+              <div
+                key={slot}
+                className="rounded-xl border border-[var(--border-subtle)] p-3.5 space-y-3"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <Cpu className="h-4 w-4 text-[var(--accent)]" />
+                      <span className="text-sm font-semibold text-[var(--text-primary)]">
+                        {SLOT_LABELS[slot] || slot}
+                      </span>
+                      <code className="text-[11px] text-[var(--text-muted)]">{slot}</code>
+                    </div>
+                    <p className="mt-0.5 text-xs text-[var(--text-muted)]">
+                      {SLOT_DESCRIPTIONS[slot] || ''}
+                    </p>
+                  </div>
+                  <Button size="sm" variant="secondary" onClick={() => openCreate(slot)}>
+                    <Plus className="h-3.5 w-3.5" />
+                    配置此槽位
+                  </Button>
+                </div>
+
+                {!slotItems.length ? (
+                  <EmptyState title="尚未配置模型节点" hint="点击右上角「配置此槽位」添加主路或备路" />
+                ) : (
+                  <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                    {slotItems.map(p => {
+                      const probe = probeMap[p.id];
+                      const healthVariant = p.cooldown_active
+                        ? 'warn'
+                        : p.last_health_status === 'healthy'
+                          ? 'ok'
+                          : p.last_health_status === 'error'
+                            ? 'err'
+                            : 'neutral';
+                      return (
+                        <div
+                          key={p.id}
+                          className="data-guardrail flex flex-col gap-2.5 rounded-xl border border-[var(--border-subtle)] p-3.5"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <Badge variant={p.role === 'primary' ? 'accent' : 'neutral'}>
+                              {ROLE_LABELS[p.role] || p.role}
+                            </Badge>
+                            <Badge variant={healthVariant}>
+                              {p.cooldown_active
+                                ? `冷却中 ${Math.max(1, Math.ceil((p.cooldown_remaining_seconds || 0) / 60))}m`
+                                : `${HEALTH_LABELS[p.last_health_status] || p.last_health_status}${p.last_health_ms ? ` · ${p.last_health_ms}ms` : ''}`}
+                            </Badge>
+                          </div>
+
+                          <div>
+                            <div className="font-semibold text-sm text-[var(--text-primary)]">{p.name}</div>
+                            <div className="font-mono text-xs text-[var(--text-muted)]">{p.model_name}</div>
+                          </div>
+
+                          <div className="break-all font-mono text-[11px] text-[var(--text-secondary)]">
+                            {p.base_url}
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                            <Badge variant="info">{PROTO_LABELS[p.protocol] || p.protocol}</Badge>
+                            <code className="rounded bg-black/5 dark:bg-white/8 px-1.5 py-0.5 text-[var(--text-muted)]">
+                              {p.api_key_masked || '(空密钥)'}
+                            </code>
+                          </div>
+
+                          {p.cooldown_active && (
+                            <div className="rounded-lg border border-[var(--warn-border)] bg-[var(--warn-bg)] px-2.5 py-1.5 text-[11.5px] text-[var(--warn-fg)]">
+                              自动切备路：{p.cooldown_reason || '触发熔断冷却保护'}
+                            </div>
+                          )}
+
+                          {probe && (
+                            <div
+                              className={`rounded-lg border px-2.5 py-1.5 text-[11.5px] ${
+                                probe.ok
+                                  ? 'border-[var(--ok-border)] bg-[var(--ok-bg)] text-[var(--ok-fg)]'
+                                  : 'border-[var(--err-border)] bg-[var(--err-bg)] text-[var(--err-fg)]'
+                              }`}
+                            >
+                              {probe.ok
+                                ? `测活通过 (${probe.latency_ms}ms)：${probe.sample_reply || 'OK'}`
+                                : `测活失败：${probe.error || '未知错误'}`}
+                            </div>
+                          )}
+
+                          <div className="mt-auto flex flex-wrap gap-1.5 border-t border-[var(--border-subtle)] pt-2.5">
+                            <Button size="sm" variant="outline" onClick={() => openEdit(p)}>
+                              <Edit3 className="h-3.5 w-3.5" />
+                              编辑
+                            </Button>
+                            <Button
+                              size="sm"
+                              variant="secondary"
+                              loading={probeMutation.isPending && probeMutation.variables === p.id}
+                              onClick={() => probeMutation.mutate(p.id)}
+                            >
+                              <Zap className="h-3.5 w-3.5" />
+                              测活
+                            </Button>
+                            {p.cooldown_active && (
+                              <Button
+                                size="sm"
+                                variant="primary"
+                                loading={resetCooldownMutation.isPending && resetCooldownMutation.variables === p.id}
+                                onClick={() => resetCooldownMutation.mutate(p.id)}
+                              >
+                                <RefreshCw className="h-3.5 w-3.5" />
+                                恢复主路
+                              </Button>
+                            )}
+                            <Button size="sm" variant="danger" onClick={() => setDeleteTarget(p)}>
+                              <Trash2 className="h-3.5 w-3.5" />
+                              删除
+                            </Button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      </SectionCard>
+
+      {/* Edit / Add Sheet */}
+      <SlideOverSheet
+        open={sheetOpen}
+        onOpenChange={setSheetOpen}
+        title={editing ? `编辑模型节点：${editing.name}` : '新增 / 覆盖模型槽位'}
+        description="API Key 使用 AES-256-GCM 加密存库；编辑时留空密钥将保持原密钥不变"
+      >
+        <form onSubmit={form.handleSubmit(v => { setSubmitErr(null); saveMutation.mutate(v); })} className="space-y-4">
+          <div className="grid grid-cols-2 gap-3">
+            <Field label="能力槽位">
+              <NativeSelect {...form.register('slot')} disabled={Boolean(editing)}>
+                {slots.map(s => (
+                  <option key={s} value={s}>{SLOT_LABELS[s] || s}</option>
+                ))}
+              </NativeSelect>
+            </Field>
+            <Field label="主/备角色">
+              <NativeSelect {...form.register('role')} disabled={Boolean(editing)}>
+                <option value="primary">主路 (primary)</option>
+                <option value="fallback">备路 (fallback)</option>
+              </NativeSelect>
+            </Field>
+          </div>
+
+          <Field label="接口协议">
+            <NativeSelect {...form.register('protocol')}>
+              <option value="openai_compatible">OpenAI 兼容</option>
+              <option value="typesafe_systemone">TypeSafe AI System One (Jev)</option>
+              <option value="doubao_tts">豆包 TTS</option>
+              <option value="tavily">Tavily / 搜索</option>
+              <option value="whisper_asr">Whisper ASR</option>
+            </NativeSelect>
+          </Field>
+
+          <Field label="显示名称" error={form.formState.errors.name?.message}>
+            <Input {...form.register('name')} placeholder="如：DeepSeek 主脑" />
+          </Field>
+
+          <Field label="Base URL" error={form.formState.errors.base_url?.message}>
+            <Input {...form.register('base_url')} placeholder="https://api.deepseek.com/v1" />
+          </Field>
+
+          <Field label="模型名称 (model_name)" error={form.formState.errors.model_name?.message}>
+            <Input {...form.register('model_name')} placeholder="deepseek-chat" />
+          </Field>
+
+          <Field label="API Key / Token" hint={editing ? '留空表示保持当前已加密密钥' : undefined}>
+            <Input type="password" {...form.register('api_key')} placeholder={editing ? '留空保持原密钥' : 'sk-...'} />
+          </Field>
+
+          <div className="grid grid-cols-2 gap-3">
+            <Field label="超时时间 (秒)">
+              <Input type="number" {...form.register('timeout_seconds')} />
+            </Field>
+            <Field label="限流 (RPM)">
+              <Input type="number" {...form.register('rate_limit_rpm')} />
+            </Field>
+          </div>
+
+          {watchSlot === 'tts' && (
+            <div className="grid grid-cols-2 gap-3 rounded-xl border border-[var(--border-subtle)] p-3">
+              <Field label="豆包 AppID">
+                <Input {...form.register('tts_appid')} placeholder="火山引擎 AppID" />
+              </Field>
+              <Field label="默认音色 (voice_type)">
+                <Input {...form.register('tts_voice_type')} placeholder="zh_female_..." />
+              </Field>
+            </div>
+          )}
+
+          <Collapsible.Root open={jsonOpen} onOpenChange={setJsonOpen}>
+            <Collapsible.Trigger asChild>
+              <button
+                type="button"
+                className="flex items-center gap-1.5 text-xs font-medium text-[var(--accent)] cursor-pointer"
+              >
+                <ChevronDown className={`h-3.5 w-3.5 transition-transform ${jsonOpen ? 'rotate-180' : ''}`} />
+                高级扩展配置 (extra_config JSON)
+              </button>
+            </Collapsible.Trigger>
+            <Collapsible.Content className="mt-2">
+              <Field label="extra_config (可选 JSON)" hint='如 {"extra_headers": {...}, "extra_body": {...}}'>
+                <Textarea rows={4} className="font-mono text-xs" {...form.register('extra_json')} />
+              </Field>
+            </Collapsible.Content>
+          </Collapsible.Root>
+
+          {submitErr && (
+            <p role="alert" className="text-xs font-medium text-[var(--err-fg)]">
+              {submitErr}
+            </p>
+          )}
+
+          <div className="flex justify-end gap-2 border-t border-[var(--border-subtle)] pt-3">
+            <Button variant="outline" onClick={() => setSheetOpen(false)}>取消</Button>
+            <Button type="submit" loading={saveMutation.isPending}>保存并热生效</Button>
+          </div>
+        </form>
+      </SlideOverSheet>
+
+      <ConfirmAlertDialog
+        open={Boolean(deleteTarget)}
+        onOpenChange={v => { if (!v) setDeleteTarget(null); }}
+        title="确认删除模型路由？"
+        description={
+          deleteTarget
+            ? `即将删除「${deleteTarget.name}」(${SLOT_LABELS[deleteTarget.slot] || deleteTarget.slot} · ${ROLE_LABELS[deleteTarget.role]})，删除后该节点立即停用。`
+            : ''
+        }
+        confirmLabel="确认删除"
+        isPending={deleteMutation.isPending}
+        onConfirm={() => {
+          if (deleteTarget) deleteMutation.mutate(deleteTarget.id);
+        }}
+      />
+    </div>
+  );
+}
