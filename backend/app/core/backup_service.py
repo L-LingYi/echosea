@@ -46,7 +46,7 @@ class BackupService:
     def __init__(
         self,
         master_key: str,
-        local_backup_dir: str = "./backups",
+        local_backup_dir: str = "data/backups",
         http_client_factory: Callable[[], Any] | None = None,
         timezone_name: str = "Asia/Shanghai",
     ) -> None:

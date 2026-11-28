@@ -34,7 +34,8 @@ async def add_hot_source(body: dict[str, Any], _admin=Depends(get_current_admin)
 
 
 HOT_SOURCE_PRESETS = [
-    {"name": "36氪快讯", "category": "tech", "feed_url": "https://36kr.com/feed"},
+    {"name": "IT之家", "category": "tech", "feed_url": "https://www.ithome.com/rss/"},
+    {"name": "Solidot 奇客", "category": "tech", "feed_url": "https://www.solidot.org/index.rss"},
     {"name": "少数派", "category": "lifestyle", "feed_url": "https://sspai.com/feed"},
     {"name": "V2EX 最热", "category": "community", "feed_url": "https://www.v2ex.com/index.xml"},
     {"name": "机核网", "category": "acg", "feed_url": "https://www.gcores.com/rss"},

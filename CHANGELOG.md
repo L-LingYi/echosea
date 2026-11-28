@@ -1,5 +1,10 @@
 # 更新日志（Changelog）
 
+## v1.9.7 (2026-11-28)
+- **内置热点预设源替换与本地备份持久化**：
+  - `HOT_SOURCE_PRESETS` 将已失效返回 HTML 的 `36氪快讯` 替换为实测可用的公开科技 RSS 源 `IT之家`（`https://www.ithome.com/rss/`）与 `Solidot 奇客`（`https://www.solidot.org/index.rss`）。
+  - `BackupService` 默认本地备份目录从 `./backups` 迁移至持久卷目录 `data/backups`（对应容器 `/app/data/backups`），确保快照在容器重建后不丢失。
+
 ## v1.9.6 (2026-11-28)
 - **群聊社交反馈闭环与门卫自调参修正**：
   - 修复 `CompanionPipeline._evaluate_inbound_social_feedback()` 忽略纯表情/图片引用且仅靠 19 个静态夸奖词判定 `engaged` 的问题，新增门卫后段 `_confirm_post_gatekeeper_engagement()` 闭环：当群友在 120 秒内通过关注窗口追问（`attention_passed`）、群话题余温接茬（`group_warmth_passed`）或直接跟 Bot 续聊时自动回填 `engaged` 并强化召回的 L3 记忆，消除连续对话被误记为冷场（`cold_drop`）抬高主动接话门槛的偏差。
