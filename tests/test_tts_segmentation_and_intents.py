@@ -41,12 +41,14 @@ def test_detect_voice_intent_relaxed_and_precedence():
     assert detect_voice_intent("再读一遍将进酒") == "answer_voice"
     assert detect_voice_intent("念一下这段话") == "answer_voice"
     assert detect_voice_intent("朗读一下") == "answer_voice"
+    assert detect_voice_intent("来个全文朗诵") == "answer_voice"
     assert detect_voice_intent("把这句念出来") == "answer_voice"
     assert detect_voice_intent("背给我听") == "answer_voice"
 
     # Quote triggers take precedence when replying to a quoted message
     assert detect_voice_intent("读一遍", has_reply_quote=True) == "read_quote"
     assert detect_voice_intent("念一下", has_reply_quote=True) == "read_quote"
+    assert detect_voice_intent("朗诵一下", has_reply_quote=True) == "read_quote"
 
     # force_text always wins
     assert detect_voice_intent("别发语音，再读一遍", has_reply_quote=True) == "force_text"

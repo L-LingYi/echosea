@@ -40,7 +40,7 @@ SENTENCE_SPLIT_RE = re.compile(r"(?<=[。！？!?；;\n])")
 CLAUSE_SPLIT_RE = re.compile(r"(?<=[，,、：:—…\s])")
 
 FORCE_TEXT_KEYWORDS = ("别发语音", "不要发语音", "用文字", "打字说", "别用语音")
-READ_QUOTE_KEYWORDS = ("用语音", "读一下", "读一遍", "念一下", "念一遍", "朗读")
+READ_QUOTE_KEYWORDS = ("用语音", "读一下", "读一遍", "念一下", "念一遍", "朗读", "朗诵")
 ANSWER_VOICE_KEYWORDS = (
     "用语音",
     "发语音",
@@ -59,6 +59,7 @@ ANSWER_VOICE_KEYWORDS = (
     "念一遍",
     "再念一遍",
     "朗读",
+    "朗诵",
     "念出来",
     "读出来",
     "背给我听",
