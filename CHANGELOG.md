@@ -1,5 +1,17 @@
 # 更新日志（Changelog）
 
+## v2.2.0 (2026-11-30)
+- **真人群友化表达重构（去 AI 表演腔）**：
+  - 调整主脑默认采样参数（`main_brain_temperature` `0.98 → 0.78`，`main_brain_frequency_penalty` `0.3 → 0.05`），消除高惩罚下的中文语序拼接与抽风。
+  - 精简 `persona.json`（`echosea_v2_2`）与 `expression_service.py` 默认表达种子，去除 `40%/30%/20%/10%` 百分比混腔与高密度“呀/嘛/咯”发嗲三段式，改为 3–15 字自然群友口语；明确禁止大群排他恋爱台词、禁止假装上线打游戏/下线睡觉、禁止硬缝旧记忆。
+  - 将 `LifeScheduleService` 昼夜作息从“每轮强塞 Prompt 演困倦”改为**静默调节行为阈值**（深夜低精力自动抬高门卫沉默门槛），并将 `l2_ambient_summaries` 移出半静态前缀以提升 Prompt Cache 命中率；增强 `detect_recent_bot_cliche_streak` 的相邻复读检测。
+- **外围情境感知与自然互动节奏**：
+  - 新增 Redis 滑窗**群聊空气/节奏感知**（`record_group_rhythm` / `get_group_rhythm`），自动识别短水词刷屏、认真问事与多人热聊；热窗口内对「我了/666/哈哈」类低信息短水词取消 `0.35` 折扣，优先沉默或以低打扰 `set_msg_emoji_like` 贴表情回应（90 秒冷却），并提前启动连续轮次收紧。
+  - 新增 **链接与 QQ 分享卡片轻解析**（`WebPerceptionService.preview_links`，SSRF 防护 + 10 分钟缓存），自动把群友转发的卡片/链接标题摘要注入上下文；新增群聊首句自然输入停顿（`natural_first_bubble_delay_max_seconds`）。
+- **私聊跨群别称反查与 P1 可观测性清噪**：
+  - 新增只读社交工具 `lookup_group_member`（支持按外号/昵称/群名片反查 QQ 号与活跃群号）并允许与 `ping_group_member` 在单轮内两步链式调用；私聊启用社交工具时自动注入活跃群摘要，单活跃群下 `ping_group_member` 自动缺省 `group_id`。
+  - 修复 `model_hub.py` 推理模型正常发起 `tool_calls` 时误报 `returned empty content with reasoning_content` 告警；补齐 `tts_service.py` 合成后回写 `last_health_status` / `last_health_ms`；拓宽 `mood_service.py` 日常群聊互动词表；清理 `ops/searxng/settings.yml` 中失效/缺配置的引擎。
+
 ## v2.1.1 (2026-11-29)
 - **群聊与私聊黑白名单（完全拦截）**：
   - 新增全局入站访问控制（`global:access_control`），群聊与私聊均支持 **黑名单模式 / 白名单模式 / 全面停用**，并保留 `ADMIN_QQ` 私聊免拦截开关。

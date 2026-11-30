@@ -29,7 +29,7 @@ class Settings(BaseSettings):
 
     # Core App
     app_name: str = "EchoSea（回声海）"
-    app_version: str = "2.1.1"
+    app_version: str = "2.2.0"
     app_timezone: str = Field(default="Asia/Shanghai", validation_alias=AliasChoices("app_timezone", "tz"))
     environment: str = "production"
     log_level: str = "INFO"
@@ -88,9 +88,11 @@ class Settings(BaseSettings):
     searxng_url: str = "http://searxng:8080"
     default_free_search_enabled: bool = True
     webpage_fetch_enabled: bool = True
+    link_preview_enabled: bool = True
+    natural_first_bubble_delay_max_seconds: float = 1.4
     web_search_timeout_seconds: float = 8.0
-    main_brain_temperature: float = 0.98
-    main_brain_frequency_penalty: float = 0.3
+    main_brain_temperature: float = 0.78
+    main_brain_frequency_penalty: float = 0.05
     tts_daily_char_limit: int = 5000
     proactive_outreach_enabled: bool = True
 

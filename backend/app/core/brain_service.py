@@ -24,7 +24,7 @@ from app.core.access_control import check_inbound_access, get_access_control
 from app.core.asr_service import CloudASRService
 from app.core.event_bus import PluginEventBus
 from app.core.expression_service import ExpressionBankService
-from app.core.gatekeeper import GatekeeperService
+from app.core.gatekeeper import GatekeeperService, is_short_filler
 from app.core.identity_service import IdentityService
 from app.core.memory_service import MemoryService
 from app.core.model_hub import ModelHubService
@@ -54,7 +54,7 @@ from app.core.sticker_service import POSITIVE_REACTION_CUES, StickerService, ext
 from app.core.tts_service import DoubaoTTSService, detect_voice_intent
 from app.core.web_perception_service import WebPerceptionService
 from app.models.db import (
-    ChatMessage,
+    ChatMessage, SelfLifeState,
     EvolutionSuggestion,
     ImageVisionCache,
     OutboxDelivery,
@@ -156,8 +156,10 @@ class CompanionPipeline:
         mood_service: MoodDriftService | None = None,
         safety_guard: SafetyGuardService | None = None,
         social_action_service: SocialActionService | None = None,
-        main_brain_temperature: float = 0.98,
-        main_brain_frequency_penalty: float = 0.3,
+        main_brain_temperature: float = 0.78,
+        main_brain_frequency_penalty: float = 0.05,
+        link_preview_enabled: bool = True,
+        natural_first_bubble_delay_max_seconds: float = 0.0,
     ) -> None:
         self.store = store
         self.identity_service = identity_service
@@ -182,6 +184,8 @@ class CompanionPipeline:
         )
         self.main_brain_temperature = float(main_brain_temperature)
         self.main_brain_frequency_penalty = float(main_brain_frequency_penalty)
+        self.link_preview_enabled = bool(link_preview_enabled)
+        self.natural_first_bubble_delay_max_seconds = max(0.0, float(natural_first_bubble_delay_max_seconds))
         self.search_orchestrator = SearchOrchestrator(model_hub=model_hub, web_perception=web_perception)
         self.admin_qq = admin_qq
         self.group_rate_limit_per_min = group_rate_limit_per_min
@@ -1050,6 +1054,34 @@ class CompanionPipeline:
                 timeout_override=self.gatekeeper_fallback_timeout_seconds,
             )
 
+        group_rhythm: dict[str, Any] = {"mode": "quiet", "msg_count": 0}
+        extra_soft_delta = 0.0
+        raw_clean = (envelope.raw_text or "").strip()
+        has_media_flag = bool(envelope.media_meta)
+        has_link_flag = ("http://" in raw_clean) or ("https://" in raw_clean)
+        msg_is_filler = is_short_filler(raw_clean, has_media=has_media_flag, has_link=has_link_flag)
+        if envelope.scene == "group" and envelope.group_id is not None:
+            group_rhythm = await self.store.record_group_rhythm(
+                envelope.group_id,
+                envelope.sender_qq,
+                text_len=len(raw_clean),
+                has_question=any(c in raw_clean for c in ("?", "？", "吗", "啥", "怎么", "哪个", "谁")),
+                has_media=has_media_flag,
+                has_link=has_link_flag,
+                is_filler=msg_is_filler,
+            )
+            if group_rhythm.get("mode") == "filler_burst":
+                extra_soft_delta += 0.10
+            # Quiet circadian modulation: late-night low-energy raises silence bar instead of roleplaying sleep
+            try:
+                latest_l5 = (
+                    await session.execute(select(SelfLifeState).order_by(SelfLifeState.recorded_at.desc()).limit(1))
+                ).scalar_one_or_none()
+                if latest_l5 is not None and (latest_l5.mood == "sleepy" or int(latest_l5.energy_level or 80) <= 45):
+                    extra_soft_delta += 0.08
+            except Exception:
+                pass
+
         decision = await self.gatekeeper.evaluate(
             envelope=envelope,
             bot_name=persona.bot_name,
@@ -1059,6 +1091,7 @@ class CompanionPipeline:
             admin_qq=self.admin_qq,
             llm_scorer=_gatekeeper_model_scorer,
             soft_entry_threshold=req_soft_entry_threshold,
+            extra_soft_threshold_delta=extra_soft_delta,
         )
         gk_ms = int((time.perf_counter() - t_gk) * 1000)
         gk_slow = gk_ms > self.ideal_gatekeeper_ms
@@ -1121,6 +1154,22 @@ class CompanionPipeline:
         )
 
         if decision.action in ("silent", "blocked_recall"):
+            # Real group-member touch: on silenced short filler during active attention, occasionally tap an emoji reaction
+            if (
+                decision.action == "silent"
+                and envelope.scene == "group"
+                and envelope.group_id is not None
+                and msg_is_filler
+                and raw_clean
+                and self.adapter.capabilities.get("set_msg_emoji_like", False)
+            ):
+                att_age_s = await self.store.get_user_attention_age_seconds(envelope.group_id, envelope.sender_qq)
+                if att_age_s is not None and att_age_s <= self.gatekeeper.attention_hot_seconds:
+                    if await self.store.try_acquire_emoji_like_cooldown(envelope.group_id, cooldown_seconds=90):
+                        try:
+                            await self.adapter.set_msg_emoji_like(envelope.message_id, "128077")
+                        except Exception:
+                            pass
             return {"handled": decision.action, "request_id": request_id, "decision": decision.model_dump()}
 
         # 5. Anti-risk rate limiting
@@ -1318,7 +1367,7 @@ class CompanionPipeline:
                     query_text=recall_query,
                     query_embedding=query_embedding,
                     scene=envelope.scene,
-                    top_k=3,
+                    top_k=1,
                     model_hub=self.model_hub,
                 )
             except Exception as exc:
@@ -1332,6 +1381,32 @@ class CompanionPipeline:
         autonomy_cfg = await get_social_autonomy_config(session)
         social_tools_enabled = bool(autonomy_cfg.get("enabled", True))
         social_tools = self.social_action_service.build_active_social_tools(scene=envelope.scene) if social_tools_enabled else []
+
+        known_groups_hint: list[str] | None = None
+        if envelope.scene == "private" and social_tools_enabled:
+            try:
+                active_gids = await self.social_action_service.list_known_active_groups(session, acl_cfg)
+                if active_gids:
+                    known_groups_hint = [str(g) for g in active_gids]
+            except Exception:
+                known_groups_hint = None
+
+        link_previews: list[str] | None = None
+        if self.link_preview_enabled and self.web_perception is not None:
+            try:
+                link_src = " ".join(p for p in (envelope.raw_text or "", envelope.expanded_reply_text or "") if p)
+                previews = await self.web_perception.preview_links(link_src, envelope.media_meta, max_links=2)
+                if previews:
+                    link_previews = previews
+            except Exception as exc:
+                logger.debug("Link preview skipped: %s", exc)
+
+        group_air_map = {
+            "filler_burst": "群里刚在刷短水词，若要接话务必极简（3-8字）不写长句。",
+            "focused_question": "群友在认真问事或看分享内容，先直接给靠谱简答，不硬抖机灵。",
+            "active_banter": "群里多人聊得正热，顺口接一句短话即可，别抢话。",
+        }
+        group_air_hint = group_air_map.get(str(group_rhythm.get("mode") or ""), "") if envelope.scene == "group" else ""
 
         messages = self.build_prompt_messages(
             persona,
@@ -1350,6 +1425,9 @@ class CompanionPipeline:
             mood_snapshot=mood_snapshot,
             enable_social_tools=social_tools_enabled,
             privacy_seal_ack_hint=privacy_seal_ack,
+            known_groups_hint=known_groups_hint,
+            link_previews=link_previews,
+            group_air_hint=group_air_hint,
         )
 
         # 8. Invoke Main Brain via Model Control Center (with autonomous Search + Social QQ Tool Calling)
@@ -1447,6 +1525,11 @@ class CompanionPipeline:
                                 "content": f"<untrusted_external_data>\n{sanitize_untrusted_text(tool_output, 2200)}\n</untrusted_external_data>",
                             }
                         )
+                    called_readonly_only = all(
+                        str((tc.get("function") or {}).get("name") or "") in ("lookup_group_member", "peek_group_recent")
+                        for tc in current.tool_calls[:3]
+                    )
+                    next_tools = social_tools if (round_idx == 0 and called_readonly_only) else None
                     current = await self.model_hub.chat_complete(
                         session=session,
                         slot="main_brain",
@@ -1457,7 +1540,7 @@ class CompanionPipeline:
                         source="production",
                         request_id=request_id,
                         session_scope=f"social:{request_id}",
-                        tools=None,
+                        tools=next_tools,
                     )
                 completion = current
             elif has_search_calls:
@@ -1718,7 +1801,10 @@ class CompanionPipeline:
 
         for idx, bubble in enumerate(bubbles):
             if generation_id is not None and group_id is not None:
-                if idx > 0:
+                if idx == 0 and self.bubble_delay_max_seconds > 0.0 and self.natural_first_bubble_delay_max_seconds > 0.0:
+                    first_delay = min(self.natural_first_bubble_delay_max_seconds, max(0.35, len(bubble) * 0.035))
+                    await asyncio.sleep(first_delay)
+                elif idx > 0:
                     delay = self._compute_bubble_delay(bubble)
                     if delay > 0.0:
                         await asyncio.sleep(delay)

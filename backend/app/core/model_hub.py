@@ -337,15 +337,15 @@ class ModelHubService:
                     msg = choices[0].get("message", {}) or {}
                     raw_message = dict(msg)
                     content = msg.get("content") or ""
-                    if not content.strip() and msg.get("reasoning_content"):
+                    if isinstance(msg.get("tool_calls"), list):
+                        tool_calls = [tc for tc in msg["tool_calls"] if isinstance(tc, dict)]
+                    if not content.strip() and not tool_calls and msg.get("reasoning_content"):
                         logger.warning(
                             "Provider '%s' returned empty content with reasoning_content (max_tokens=%d, completion_tokens=%d)",
                             provider.name,
                             max_tokens,
                             completion_tokens,
                         )
-                    if isinstance(msg.get("tool_calls"), list):
-                        tool_calls = [tc for tc in msg["tool_calls"] if isinstance(tc, dict)]
 
                 # Auto-clear cooldown & refresh health on live success
                 was_cooling = self.clear_cooldown(provider.id)

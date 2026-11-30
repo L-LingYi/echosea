@@ -12,6 +12,7 @@ import html
 import ipaddress
 import logging
 import re
+import time
 import socket
 import xml.etree.ElementTree as ET
 from datetime import date
@@ -262,6 +263,7 @@ class WebPerceptionService:
         self.search_timeout_seconds = search_timeout_seconds
         self.webpage_fetch_enabled = webpage_fetch_enabled
         self.timezone_name = timezone_name
+        self._link_preview_cache: dict[str, tuple[float, str]] = {}
 
     async def refresh_daily_briefing(self, session: AsyncSession) -> DailyBriefing | None:
         """Slow channel: fetch enabled RSS/Atom/JSON sources and distill today's background briefing."""
@@ -575,3 +577,82 @@ class WebPerceptionService:
             if title_clean:
                 titles.append(title_clean)
         return titles
+
+    @staticmethod
+    def extract_urls_and_cards(text: str, media_meta: list[dict[str, Any]] | None = None) -> tuple[list[str], list[str]]:
+        """Extract public HTTP(S) URLs and QQ share-card hints from a message."""
+        urls: list[str] = []
+        seen: set[str] = set()
+        card_hints: list[str] = []
+        for raw_url in re.findall(r"https?://[^\s<>\"'\]）】》]+", text or ""):
+            cleaned = raw_url.rstrip(".,;:!?。，；：！？)")
+            if cleaned and cleaned not in seen:
+                seen.add(cleaned)
+                urls.append(cleaned)
+        for m in media_meta or []:
+            if not isinstance(m, dict):
+                continue
+            mtype = str(m.get("type") or "").lower()
+            if mtype in ("json", "share", "card"):
+                title = str(m.get("title") or m.get("prompt") or "").strip()
+                desc = str(m.get("desc") or m.get("summary") or "").strip()
+                url = str(m.get("url") or m.get("jumpUrl") or "").strip()
+                if title or desc:
+                    card_hints.append(f"{title} — {desc}".strip(" —"))
+                if url and url.startswith(("http://", "https://")) and url not in seen:
+                    seen.add(url)
+                    urls.append(url)
+        return urls, card_hints
+
+    async def preview_links(
+        self,
+        text: str,
+        media_meta: list[dict[str, Any]] | None = None,
+        *,
+        max_links: int = 2,
+        timeout_seconds: float = 3.0,
+    ) -> list[str]:
+        """Fetch compact <title> + meta description previews for shared links/cards (SSRF-safe, cached 10m)."""
+        urls, card_hints = self.extract_urls_and_cards(text, media_meta)
+        previews: list[str] = [f"[分享卡片] {h[:180]}" for h in card_hints[:max_links]]
+        if not self.webpage_fetch_enabled or not urls:
+            return previews
+
+        now = time.monotonic()
+        for url in urls[:max_links]:
+            cached = self._link_preview_cache.get(url)
+            if cached and cached[0] > now:
+                if cached[1]:
+                    previews.append(cached[1])
+                continue
+            if not _is_public_http_url(url):
+                self._link_preview_cache[url] = (now + 600.0, "")
+                continue
+            summary = ""
+            try:
+                async with httpx.AsyncClient(
+                    timeout=httpx.Timeout(timeout_seconds, connect=1.8),
+                    follow_redirects=True,
+                    headers=_BROWSER_HEADERS,
+                ) as client:
+                    resp = await client.get(url)
+                    if resp.status_code < 400 and _is_public_http_url(str(resp.url)):
+                        body = resp.text[:32000]
+                        t_m = re.search(r"<title[^>]*>(.*?)</title>", body, flags=re.IGNORECASE | re.DOTALL)
+                        title = html.unescape(re.sub(r"\s+", " ", t_m.group(1)).strip()) if t_m else ""
+                        d_m = re.search(
+                            r'<meta[^>]+(?:name|property)=["\'](?:description|og:description)["\'][^>]+content=["\']([^"\']+)["\']',
+                            body,
+                            flags=re.IGNORECASE,
+                        )
+                        desc = html.unescape(re.sub(r"\s+", " ", d_m.group(1)).strip()) if d_m else ""
+                        if title or desc:
+                            host = urlparse(str(resp.url)).hostname or urlparse(url).hostname or ""
+                            piece = f"{title}：{desc}" if (title and desc and desc not in title) else (title or desc)
+                            summary = f"[链接预览 {host}] {piece[:180]}"
+            except Exception as exc:
+                logger.debug("Link preview skipped for '%s': %s", url, type(exc).__name__)
+            self._link_preview_cache[url] = (now + 600.0, summary)
+            if summary:
+                previews.append(summary)
+        return previews

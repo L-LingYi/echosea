@@ -1,6 +1,9 @@
 # SearXNG configuration for EchoSea (enables JSON API for zero-API-key web search)
 use_default_settings: true
 
+general:
+  contact_url: "mailto:ops@echosea.local"
+
 server:
   secret_key: "echosea-local-searxng-secret-change-in-prod"
   limiter: false
@@ -17,11 +20,19 @@ search:
 engines:
   - name: bing
     disabled: false
+  - name: duckduckgo
+    disabled: false
   - name: baidu
     disabled: true
   - name: sogou
     disabled: true
-  - name: duckduckgo
-    disabled: false
   - name: wikipedia
-    disabled: false
+    disabled: true
+  - name: wikidata
+    disabled: true
+  - name: openstreetmap
+    disabled: true
+  - name: ahmia
+    disabled: true
+  - name: torch
+    disabled: true

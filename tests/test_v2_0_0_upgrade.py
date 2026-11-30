@@ -406,14 +406,14 @@ def test_v2_0_diagnostics_bundle_and_real_slice_ab_replay():
     )
     app = create_app(settings_override=settings, force_memory_store=True)
     with TestClient(app) as client:
-        assert client.get("/healthz").json()["version"] == "2.1.1"
+        assert client.get("/healthz").json()["version"] == "2.2.0"
         tok = client.post("/api/auth/login", json={"username": "admin", "password": "V200TestPassword!"}).json()["access_token"]
         headers = {"Authorization": f"Bearer {tok}"}
 
         bundle_res = client.get("/api/ops/diagnostics/bundle", headers=headers)
         assert bundle_res.status_code == 200
         b = bundle_res.json()
-        assert b["version"] == "2.1.1"
+        assert b["version"] == "2.2.0"
         assert "latency_by_stage" in b
         assert "memory_stats" in b
         assert "briefing_source_distribution" in b

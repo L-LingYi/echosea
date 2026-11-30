@@ -307,6 +307,86 @@ class StateStore:
         return True
 
 
+
+    async def record_group_rhythm(
+        self,
+        group_id: int,
+        sender_qq: int,
+        *,
+        text_len: int,
+        has_question: bool = False,
+        has_media: bool = False,
+        has_link: bool = False,
+        is_filler: bool = False,
+        window_seconds: int = 180,
+    ) -> dict[str, Any]:
+        """Record a lightweight sliding-window event for group conversation air/rhythm perception."""
+        now = time.time()
+        key = f"rhythm:group:{group_id}"
+        events = await self.get_json(key)
+        if not isinstance(events, list):
+            events = []
+        cutoff = now - max(30, int(window_seconds))
+        events = [e for e in events if isinstance(e, dict) and float(e.get("ts", 0.0)) >= cutoff][-19:]
+        events.append(
+            {
+                "ts": now,
+                "qq": int(sender_qq),
+                "len": int(text_len),
+                "q": bool(has_question),
+                "m": bool(has_media),
+                "l": bool(has_link),
+                "f": bool(is_filler),
+            }
+        )
+        await self.set_json(key, events, ttl_seconds=max(60, int(window_seconds) + 60))
+        return self._classify_group_rhythm(events)
+
+    async def get_group_rhythm(self, group_id: int, window_seconds: int = 180) -> dict[str, Any]:
+        now = time.time()
+        key = f"rhythm:group:{group_id}"
+        events = await self.get_json(key)
+        if not isinstance(events, list):
+            return self._classify_group_rhythm([])
+        cutoff = now - max(30, int(window_seconds))
+        active = [e for e in events if isinstance(e, dict) and float(e.get("ts", 0.0)) >= cutoff]
+        return self._classify_group_rhythm(active)
+
+    @staticmethod
+    def _classify_group_rhythm(events: list[dict[str, Any]]) -> dict[str, Any]:
+        count = len(events)
+        if count == 0:
+            return {"mode": "quiet", "msg_count": 0, "unique_speakers": 0, "filler_ratio": 0.0, "avg_len": 0.0}
+        unique_speakers = len({int(e.get("qq", 0)) for e in events})
+        filler_count = sum(1 for e in events if e.get("f"))
+        q_count = sum(1 for e in events if e.get("q") or e.get("l"))
+        avg_len = sum(int(e.get("len", 0)) for e in events) / max(1, count)
+        filler_ratio = filler_count / max(1, count)
+        if count >= 3 and (filler_ratio >= 0.6 or (avg_len <= 5.0 and q_count == 0)):
+            mode = "filler_burst"
+        elif q_count >= 1 and avg_len >= 8.0 and filler_ratio < 0.5:
+            mode = "focused_question"
+        elif unique_speakers >= 2 and count >= 4:
+            mode = "active_banter"
+        else:
+            mode = "quiet"
+        return {
+            "mode": mode,
+            "msg_count": count,
+            "unique_speakers": unique_speakers,
+            "filler_ratio": round(filler_ratio, 3),
+            "avg_len": round(avg_len, 1),
+        }
+
+    async def try_acquire_emoji_like_cooldown(self, group_id: int, cooldown_seconds: int = 90) -> bool:
+        """Return True if a low-disturbance emoji-like reaction is allowed (and arm cooldown)."""
+        key = f"emoji_like_cd:{group_id}"
+        if await self.get_json(key):
+            return False
+        await self.set_json(key, {"ts": time.time()}, ttl_seconds=max(10, int(cooldown_seconds)))
+        return True
+
+
 class MessageDebouncer:
     """2.0-2.5s debounce window per (scene, group_id, sender_qq) with max_wait cap to merge burst messages."""
 

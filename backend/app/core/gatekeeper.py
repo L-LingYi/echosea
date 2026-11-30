@@ -58,6 +58,39 @@ BANTER_OR_HOOK_CUES = (
 )
 
 
+SHORT_FILLER_TOKENS = frozenset(
+    {
+        "6", "66", "666", "6666", "草", "哈哈", "哈哈哈", "哈哈哈哈", "笑死",
+        "我了", "我了我了", "哦", "哦哦", "嗯", "嗯嗯", "啊", "行", "好", "好的",
+        "可以", "牛", "牛逼", "nb", "?", "？", "??", "？？", "...", "。。。",
+        "彳亍", "寄", "润", "确实", "懂了", "乐", "典", "蚌", "麻了", "一般",
+    }
+)
+
+
+def is_short_filler(text: str, *, has_media: bool = False, has_link: bool = False) -> bool:
+    """Detect low-information short group fillers that real humans usually ignore or react to with an emoji."""
+    if has_media or has_link:
+        return False
+    clean = (text or "").strip()
+    if not clean:
+        return True
+    lower = clean.lower()
+    if lower in SHORT_FILLER_TOKENS:
+        return True
+    if any(ch in clean for ch in ("?", "？", "吗", "啥", "怎么", "为啥", "哪里", "多少", "谁")):
+        return False
+    # Repeated 1-2 char burst like "我了我了", "哈哈哈哈", "。。。"
+    stripped = clean.strip(" ~!！.。、,，")
+    if not stripped:
+        return True
+    if len(stripped) <= 1:
+        return True
+    if 3 <= len(stripped) <= 4 and len(set(stripped)) <= 2:
+        return True
+    return False
+
+
 GOODBYE_CUES = ("没事了", "好了", "退下", "拜拜", "先忙了", "不用了", "闭嘴", "行了")
 
 
@@ -92,6 +125,7 @@ class GatekeeperService:
         admin_qq: int = 0,
         llm_scorer: Callable[[MessageEnvelope, str], Awaitable[dict[str, Any] | None]] | None = None,
         soft_entry_threshold: float | None = None,
+        extra_soft_threshold_delta: float = 0.0,
     ) -> GatekeeperDecision:
         # 0. Instant recall interception
         if await self.store.is_recalled(envelope.message_id):
@@ -234,6 +268,7 @@ class GatekeeperService:
                 base_score=0.72,
                 llm_scorer=llm_scorer,
                 default_threshold=soft_entry_threshold,
+                extra_threshold_delta=extra_soft_threshold_delta,
             )
 
         # --- Layer 3: Active Peer-to-Peer Thread Guard, Adjacency Pair Yield & Air Guardrail ---
@@ -275,6 +310,11 @@ class GatekeeperService:
                 base_thr = self.soft_entry_threshold if soft_entry_threshold is None else soft_entry_threshold
                 eff_threshold = self.compute_attention_threshold(attention_age, soft_entry_threshold=soft_entry_threshold)
                 base = 0.72 if attention_age <= self.attention_hot_seconds else 0.50
+                has_link = ("http://" in text) or ("https://" in text)
+                if is_short_filler(text, has_media=has_media_image, has_link=has_link):
+                    # Real group members don't write full replies to "我了" / "666" even right after chatting
+                    eff_threshold = max(base_thr, 0.86)
+                    base = 0.25
                 interrupted_by_other = bool(
                     last_human
                     and int(last_human.get("qq", 0)) != envelope.sender_qq
@@ -303,6 +343,7 @@ class GatekeeperService:
                     attention_age_seconds=attention_age,
                     in_attention_window=True,
                     interrupted_by_other=interrupted_by_other,
+                    extra_threshold_delta=extra_soft_threshold_delta,
                 )
                 if decision.action in ("direct_pass", "soft_entry"):
                     await self.store.record_user_attention(group_id, envelope.sender_qq, int(self.attention_decay_seconds) + 20)
@@ -326,6 +367,7 @@ class GatekeeperService:
             threshold_override=warmth_threshold,
             default_threshold=soft_entry_threshold,
             group_warmth_age_seconds=group_warmth_age,
+            extra_threshold_delta=extra_soft_threshold_delta,
         )
 
     def compute_attention_threshold(
@@ -371,6 +413,7 @@ class GatekeeperService:
         in_attention_window: bool = False,
         group_warmth_age_seconds: float | None = None,
         interrupted_by_other: bool = False,
+        extra_threshold_delta: float = 0.0,
     ) -> GatekeeperDecision:
         group_id = envelope.group_id or 0
         consecutive_turns = await self.store.get_consecutive_bot_turns(group_id)
@@ -431,10 +474,13 @@ class GatekeeperService:
 
         base_thr = default_threshold if default_threshold is not None else self.soft_entry_threshold
         eff_thr = threshold_override if threshold_override is not None else base_thr
-        if in_attention_window and consecutive_turns >= self.max_consecutive_turns:
+        if extra_threshold_delta:
+            eff_thr = max(0.35, min(0.94, round(eff_thr + float(extra_threshold_delta), 3)))
+        tighten_start = max(2, self.max_consecutive_turns - 1)
+        if in_attention_window and consecutive_turns >= tighten_start:
             # Progressive tightening instead of hard cutoff: filters weak filler while keeping clear follow-ups alive
-            extra_turns = consecutive_turns - self.max_consecutive_turns + 1
-            eff_thr = min(0.90, round(eff_thr + 0.08 * extra_turns, 3))
+            extra_turns = consecutive_turns - tighten_start + 1
+            eff_thr = min(0.92, round(eff_thr + 0.08 * extra_turns, 3))
 
         tags: list[str] = []
         if attention_age_seconds is not None:

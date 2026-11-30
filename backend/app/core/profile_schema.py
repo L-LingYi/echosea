@@ -337,10 +337,10 @@ def format_relationship_tone_hint(tier_key: str, scene: str) -> str:
     """Scale warmth, partiality, and micro-tease intensity by relationship tier and chat scene."""
     if tier_key == "close_pal":
         if scene == "private":
-            return "老熟人私聊：非常熟络偏心，可以更自然黏人、直球撩拨和坦诚撒娇，情绪细腻。"
-        return "老熟人关系：护短偏心，可以适度轻撩反调侃、装乖耍赖，但保持在群聊自然尺度内。"
+            return "老熟人私聊：熟络偏心，语气亲近直球，可以自然撒娇或轻撩。"
+        return "老熟人群聊：护短好说话，可以轻松打趣接梗，但保持公开群聊分寸，不输出「吃醋/只看你」类排他恋爱台词。"
     if tier_key == "acquaintance":
         if scene == "private":
-            return "熟脸私聊：轻松自在，可以顺势微茶示弱、轻撩互动，语气亲近。"
-        return "熟脸关系：松弛好说话，可轻度打趣、顺势装乖示弱或点到即止小撩一下。"
+            return "熟脸私聊：轻松自在、语气亲近，可适度轻调侃。"
+        return "熟脸群聊：像普通熟络群友一样随口自然接话、轻度打趣，不刻意卖萌或暧昧。"
     return "初识关系：随和自然接话、有分寸感，不刻意自来熟或过火调侃。"

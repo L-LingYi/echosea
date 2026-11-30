@@ -109,7 +109,7 @@ RECALL_TEASE_LINES = (
     "手滑了还是趁我没看清偷偷撤回呀",
 )
 
-SOCIAL_TOOL_NAMES = frozenset({"ping_group_member", "send_poke", "peek_group_recent", "set_msg_emoji_like"})
+SOCIAL_TOOL_NAMES = frozenset({"ping_group_member", "send_poke", "peek_group_recent", "set_msg_emoji_like", "lookup_group_member"})
 
 
 def normalize_social_autonomy(raw: dict[str, Any] | None) -> dict[str, Any]:
@@ -488,7 +488,7 @@ class SocialActionService:
                                 "target_qq": {"type": "integer", "description": "要 @ 的群友 QQ 号"},
                                 "message": {"type": "string", "description": "群内自然喊话正文（10-50字口语）"},
                             },
-                            "required": ["group_id", "target_qq", "message"],
+                            "required": ["target_qq", "message"],
                         },
                     },
                 }
@@ -517,6 +517,24 @@ class SocialActionService:
                     },
                 }
             )
+
+        tools.append(
+            {
+                "type": "function",
+                "function": {
+                    "name": "lookup_group_member",
+                    "description": "按群友昵称、外号/别称、群名片或QQ号反查其 QQ 号及所在活跃群号（只读，不发消息）。私聊中需要跨群找人但不知道群号或对方QQ号时，先调用此工具。",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "query": {"type": "string", "description": "要查找的群友外号、昵称、群名片关键词或QQ号"},
+                            "group_id": {"type": "integer", "description": "可选：限定在某个 QQ 群内查找"},
+                        },
+                        "required": ["query"],
+                    },
+                },
+            }
+        )
 
         tools.append(
             {
@@ -625,6 +643,104 @@ class SocialActionService:
         except Exception as exc:
             logger.warning("Failed notifying ADMIN_QQ %s: %s", self.admin_qq, exc)
 
+    async def list_known_active_groups(
+        self,
+        session: AsyncSession,
+        acl: dict[str, Any] | None = None,
+        limit: int = 6,
+    ) -> list[int]:
+        """Return known allowed group IDs from ACL whitelist and recent group chat history."""
+        acl_cfg = acl if acl is not None else await get_access_control(session)
+        candidates: list[int] = []
+        seen: set[int] = set()
+        for gid in acl_cfg.get("group_whitelist") or []:
+            ig = int(gid)
+            if ig > 0 and ig not in seen:
+                seen.add(ig)
+                candidates.append(ig)
+        recent_rows = (
+            await session.execute(
+                select(ChatMessage.group_id)
+                .where(ChatMessage.scene == "group", ChatMessage.group_id.is_not(None), ChatMessage.is_recalled.is_(False))
+                .order_by(ChatMessage.created_at.desc())
+                .limit(40)
+            )
+        ).scalars().all()
+        for gid in recent_rows:
+            if gid is None:
+                continue
+            ig = int(gid)
+            if ig > 0 and ig not in seen:
+                ok_g, _ = check_inbound_access(acl_cfg, scene="group", group_id=ig, sender_qq=self.admin_qq or 0, admin_qq=self.admin_qq)
+                if ok_g:
+                    seen.add(ig)
+                    candidates.append(ig)
+            if len(candidates) >= limit:
+                break
+        return candidates[:limit]
+
+    async def lookup_group_member(
+        self,
+        session: AsyncSession,
+        *,
+        query: str,
+        group_id: int | None = None,
+        acl: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Resolve a member's QQ ID and group(s) from aliases, nicknames, group cards, and profiles."""
+        q = (query or "").strip()
+        q_lower = q.lower()
+        acl_cfg = acl if acl is not None else await get_access_control(session)
+        known_groups = await self.list_known_active_groups(session, acl_cfg)
+        if not q_lower:
+            return {"ok": True, "matches": [], "known_groups": known_groups}
+
+        identities = list((await session.execute(select(QQIdentity).limit(300))).scalars().all())
+        matches: list[dict[str, Any]] = []
+        for ident in identities:
+            qq_str = str(ident.qq_id)
+            aliases = [str(a).strip() for a in (ident.known_names or []) if str(a).strip()]
+            cards = ident.group_cards if isinstance(ident.group_cards, dict) else {}
+            pub = ident.public_profile if isinstance(ident.public_profile, dict) else {}
+            priv = ident.private_profile if isinstance(ident.private_profile, dict) else {}
+            pref_addrs = [
+                str((prof.get("relationship") or {}).get("preferred_address") or "").strip()
+                for prof in (pub, priv)
+                if isinstance(prof, dict)
+            ]
+            searchable = [qq_str, str(ident.nickname or ""), *aliases, *[str(v) for v in cards.values()], *pref_addrs]
+            score = 0
+            for token in searchable:
+                t = token.strip().lower()
+                if not t:
+                    continue
+                if t == q_lower:
+                    score = max(score, 100)
+                elif q_lower in t or (len(t) >= 2 and t in q_lower):
+                    score = max(score, 70)
+            if score <= 0:
+                continue
+            member_groups = [int(k) for k in cards.keys() if str(k).isdigit()]
+            if group_id and int(group_id) not in member_groups:
+                if await self._is_member_of_group(session, ident.qq_id, int(group_id)):
+                    member_groups.append(int(group_id))
+                else:
+                    continue
+            if not member_groups and len(known_groups) == 1:
+                if await self._is_member_of_group(session, ident.qq_id, known_groups[0]):
+                    member_groups.append(known_groups[0])
+            matches.append(
+                {
+                    "qq_id": int(ident.qq_id),
+                    "display_name": ident.nickname,
+                    "aliases": aliases[:5],
+                    "group_ids": member_groups,
+                    "score": score,
+                }
+            )
+        matches.sort(key=lambda x: (-x["score"], x["qq_id"]))
+        return {"ok": True, "matches": matches[:5], "known_groups": known_groups}
+
     async def execute_tool_call(
         self,
         session: AsyncSession,
@@ -643,7 +759,7 @@ class SocialActionService:
         """Execute a social QQ tool with strict permissions, elastic cooldown, audit log & real receipt."""
         acl = await get_access_control(session)
         action_blacklist = set(acl.get("action_blacklist") or [])
-        if int(actor_qq) in action_blacklist and fn_name != "peek_group_recent":
+        if int(actor_qq) in action_blacklist and fn_name not in ("peek_group_recent", "lookup_group_member"):
             res = {"ok": False, "status": "action_blacklisted", "error": "发起人已被加入动作黑名单，拒绝代跑腿动作"}
             await self.log_audit(
                 session,
@@ -662,8 +778,18 @@ class SocialActionService:
         autonomy = await get_social_autonomy_config(session)
         is_admin = self.admin_qq > 0 and int(actor_qq) == self.admin_qq
 
+        if fn_name == "lookup_group_member":
+            query = str(args.get("query") or "").strip()
+            gid_arg = int(args.get("group_id") or origin_group_id or 0) or None
+            res = await self.lookup_group_member(session, query=query, group_id=gid_arg, acl=acl)
+            return True, res
+
         if fn_name == "ping_group_member":
             gid = int(args.get("group_id") or origin_group_id or 0)
+            if gid <= 0:
+                known_g = await self.list_known_active_groups(session, acl)
+                if len(known_g) == 1:
+                    gid = known_g[0]
             target_qq = int(args.get("target_qq") or 0)
             text = str(args.get("message") or "").strip() or "喊你一下"
             if gid <= 0 or target_qq <= 0:

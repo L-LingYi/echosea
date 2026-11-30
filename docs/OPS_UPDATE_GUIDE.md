@@ -106,3 +106,21 @@ curl -fsS http://127.0.0.1:8000/healthz
      DEFAULT_FREE_SEARCH_ENABLED=true
      ```
    - 若管理后台「模型总控中心」的 `web_search` 槽位已配置第三方付费 API（如 Tavily / Serper），系统仍优先使用该配置；删除或禁用后自动回落至 SearXNG / 内置免费检索。
+
+---
+
+## v2.2.0 升级与宿主机收尾说明
+
+本次 `v2.2.0` 无数据库破坏性变更，无需手动 SQL 迁移；建议升级 Core 后顺手完成以下 3 项宿主机收尾：
+
+1. **同步生效新版 SearXNG 配置**（关闭已失效的 `baidu`/`sogou` 及缺配置引擎）：
+   ```bash
+   cd /opt/echosea
+   docker compose --profile search up -d --force-recreate searxng
+   ```
+2. **宿主机开启 Redis `overcommit_memory`**（2 GB 小内存机避免 RDB fork 告警/失败）：
+   ```bash
+   sudo sysctl -w vm.overcommit_memory=1
+   grep -q '^vm.overcommit_memory=1' /etc/sysctl.conf || echo 'vm.overcommit_memory=1' | sudo tee -a /etc/sysctl.conf
+   ```
+3. **反代层拦截公网扫描路径**：建议在 1Panel / OpenResty / Caddy 反代规则中直接拒绝 `*.php`、`/.git`、`/.svn` 请求，并在 WebUI「告警通道」对 `qq_admin` 点击一次测试通知确认链路畅通。

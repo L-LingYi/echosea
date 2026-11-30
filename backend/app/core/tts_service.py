@@ -8,6 +8,7 @@ import base64
 import json
 import logging
 import re
+import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable
@@ -160,6 +161,7 @@ class DoubaoTTSService:
             await session.flush()
             return {"ok": False, "delivery_id": delivery.id, "fallback_text": text, "reason": delivery.fallback_reason}
 
+        t0 = time.perf_counter()
         try:
             if self._synthesizer is not None:
                 audio_bytes, actual_duration = await self._synthesizer(cleaned, {"emotion": emotion}, speed)
@@ -167,6 +169,10 @@ class DoubaoTTSService:
                 assert provider is not None
                 token = decrypt_secret(provider.api_key_enc, self.master_key)
                 audio_bytes, actual_duration = await self._call_doubao_api(provider, token, cleaned, emotion, speed)
+            if provider is not None:
+                provider.last_health_status = "healthy"
+                provider.last_health_ms = int((time.perf_counter() - t0) * 1000)
+                provider.last_checked_at = datetime.now(timezone.utc)
 
             if actual_duration > self.max_duration_seconds:
                 delivery.synthesis_status = "fallback_text"
@@ -190,6 +196,10 @@ class DoubaoTTSService:
                 "synthesis_status": "synthesized",
             }
         except Exception as exc:
+            if provider is not None:
+                provider.last_health_status = "error"
+                provider.last_health_ms = int((time.perf_counter() - t0) * 1000)
+                provider.last_checked_at = datetime.now(timezone.utc)
             logger.warning("Doubao TTS failed, falling back to text: %s", type(exc).__name__)
             delivery.synthesis_status = "failed"
             delivery.onebot_status = "skipped"
