@@ -94,6 +94,8 @@ class Settings(BaseSettings):
     main_brain_temperature: float = 0.78
     main_brain_frequency_penalty: float = 0.05
     tts_daily_char_limit: int = 5000
+    tts_max_duration_seconds: float = 45.0
+    tts_max_segments: int = 3
     proactive_outreach_enabled: bool = True
 
     # Industry-Standard Online Update (Privilege-Separated Host Updater Daemon)

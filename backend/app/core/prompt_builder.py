@@ -368,7 +368,10 @@ def build_prompt_messages(
 
     voice_intent = detect_voice_intent(envelope.raw_text, bool(envelope.expanded_reply_text))
     if voice_intent == "answer_voice":
-        dynamic_parts.append("【输出协议】本轮是语音回答，整条只输出一对 <tts>...</tts>，里面只写口播纯文本。")
+        dynamic_parts.append(
+            "【输出协议】本轮是语音回答，整条只输出一对 <tts>...</tts>，里面只写口播纯文本。"
+            "日常语音回复尽量精简自然（建议 120 字以内，避免啰嗦）；若对方明确要求完整朗诵或背诵较长内容，可自然口播，系统会自动分段发送（总长请尽量控制在 400 字以内）。"
+        )
     else:
         dynamic_parts.append("【输出协议】直接写聊天正文，不输出语音标签。")
 

@@ -36,16 +36,45 @@ EMOTION_SPEED_MAP = {
 URL_RE = re.compile(r"https?://\S+")
 PAREN_ACTION_RE = re.compile(r"[（(][^）)]{1,24}[）)]|\[[^\]]{1,24}\]")
 MD_RE = re.compile(r"[*_`#~>]+")
+SENTENCE_SPLIT_RE = re.compile(r"(?<=[。！？!?；;\n])")
+CLAUSE_SPLIT_RE = re.compile(r"(?<=[，,、：:—…\s])")
+
+FORCE_TEXT_KEYWORDS = ("别发语音", "不要发语音", "用文字", "打字说", "别用语音")
+READ_QUOTE_KEYWORDS = ("用语音", "读一下", "读一遍", "念一下", "念一遍", "朗读")
+ANSWER_VOICE_KEYWORDS = (
+    "用语音",
+    "发语音",
+    "语音说",
+    "语音回复",
+    "语音读",
+    "语音念",
+    "语音背",
+    "发条语音",
+    "来段语音",
+    "说段语音",
+    "读一下",
+    "读一遍",
+    "再读一遍",
+    "念一下",
+    "念一遍",
+    "再念一遍",
+    "朗读",
+    "念出来",
+    "读出来",
+    "背给我听",
+    "念给我听",
+    "读给我听",
+)
 
 
 def detect_voice_intent(text: str, has_reply_quote: bool = False) -> str:
     """Classify user's explicit voice instruction into: force_text | read_quote | answer_voice | default."""
     t = text.strip()
-    if any(k in t for k in ("别发语音", "不要发语音", "用文字", "打字说", "别用语音")):
+    if any(k in t for k in FORCE_TEXT_KEYWORDS):
         return "force_text"
-    if has_reply_quote and any(k in t for k in ("用语音", "读一下", "念一下", "朗读")):
+    if has_reply_quote and any(k in t for k in READ_QUOTE_KEYWORDS):
         return "read_quote"
-    if any(k in t for k in ("用语音", "发语音", "语音说", "语音回复")):
+    if any(k in t for k in ANSWER_VOICE_KEYWORDS):
         return "answer_voice"
     return "default"
 
@@ -59,6 +88,62 @@ def clean_text_for_tts(text: str) -> str:
     return cleaned
 
 
+def max_chars_for_tts(max_duration_seconds: float, speed: float) -> int:
+    """Compute the largest character count whose estimated duration never exceeds max_duration_seconds."""
+    safe_speed = max(0.1, float(speed))
+    limit = max(1, int(max_duration_seconds * 4.2 * safe_speed))
+    while limit > 1 and round(max(1.0, limit / (4.2 * safe_speed)), 2) > max_duration_seconds:
+        limit -= 1
+    return limit
+
+
+def _pack_pieces(pieces: list[str], max_chars: int) -> list[str]:
+    chunks: list[str] = []
+    current = ""
+    for piece in pieces:
+        if not piece:
+            continue
+        if len(piece) > max_chars:
+            if current.strip():
+                chunks.append(current.strip())
+                current = ""
+            for i in range(0, len(piece), max_chars):
+                sub = piece[i : i + max_chars].strip()
+                if sub:
+                    chunks.append(sub)
+            continue
+        candidate = f"{current}{piece}"
+        if len(candidate) <= max_chars:
+            current = candidate
+        else:
+            if current.strip():
+                chunks.append(current.strip())
+            current = piece.lstrip()
+    if current.strip():
+        chunks.append(current.strip())
+    return chunks
+
+
+def split_text_for_tts(text: str, max_chars: int) -> list[str]:
+    """Split text into sentence-aligned chunks, each within max_chars."""
+    stripped = text.strip()
+    if not stripped:
+        return []
+    safe_max = max(1, int(max_chars))
+    if len(stripped) <= safe_max:
+        return [stripped]
+
+    sentences = [s for s in SENTENCE_SPLIT_RE.split(stripped) if s]
+    expanded_pieces: list[str] = []
+    for sent in sentences:
+        if len(sent) <= safe_max:
+            expanded_pieces.append(sent)
+        else:
+            clauses = [c for c in CLAUSE_SPLIT_RE.split(sent) if c]
+            expanded_pieces.extend(clauses)
+    return _pack_pieces(expanded_pieces, safe_max)
+
+
 class DoubaoTTSService:
     """Synthesizes speech via Doubao TTS slot in Model Control Center with automatic text fallback."""
 
@@ -66,12 +151,14 @@ class DoubaoTTSService:
         self,
         master_key: str,
         max_duration_seconds: float = 45.0,
+        max_segments: int = 3,
         synthesizer: Callable[[str, dict[str, Any], float], Awaitable[tuple[bytes, float]]] | None = None,
         daily_char_limit: int = 5000,
         timezone_name: str = "Asia/Shanghai",
     ) -> None:
         self.master_key = master_key
         self.max_duration_seconds = max_duration_seconds
+        self.max_segments = max(1, int(max_segments))
         self._synthesizer = synthesizer
         self.daily_char_limit = int(daily_char_limit)
         self.timezone_name = timezone_name
@@ -200,13 +287,164 @@ class DoubaoTTSService:
                 provider.last_health_status = "error"
                 provider.last_health_ms = int((time.perf_counter() - t0) * 1000)
                 provider.last_checked_at = datetime.now(timezone.utc)
-            logger.warning("Doubao TTS failed, falling back to text: %s", type(exc).__name__)
+            logger.warning("Doubao TTS failed, falling back to text: %s (%s)", type(exc).__name__, str(exc)[:120])
             delivery.synthesis_status = "failed"
             delivery.onebot_status = "skipped"
             delivery.status = "fallback_text"
             delivery.fallback_reason = str(exc)
             await session.flush()
             return {"ok": False, "delivery_id": delivery.id, "fallback_text": text, "reason": str(exc)}
+
+    async def synthesize_segments_and_record(
+        self,
+        session: AsyncSession,
+        scene: str,
+        target_id: int,
+        text: str,
+        intent: str = "answer_voice",
+        emotion: str = "neutral",
+        request_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Synthesize text into 1..max_segments sentence-aligned voice chunks with atomic fallback."""
+        cleaned = clean_text_for_tts(text)
+        if not cleaned:
+            res = await self.synthesize_and_record(
+                session=session,
+                scene=scene,
+                target_id=target_id,
+                text=text,
+                intent=intent,
+                emotion=emotion,
+                request_id=request_id,
+            )
+            return {**res, "segments": [], "segment_count": 0}
+
+        speed = EMOTION_SPEED_MAP.get(emotion, 1.0)
+        chunk_max_chars = max_chars_for_tts(self.max_duration_seconds, speed)
+        chunks = split_text_for_tts(cleaned, chunk_max_chars)
+
+        if len(chunks) <= 1:
+            res = await self.synthesize_and_record(
+                session=session,
+                scene=scene,
+                target_id=target_id,
+                text=text,
+                intent=intent,
+                emotion=emotion,
+                request_id=request_id,
+            )
+            return {
+                **res,
+                "segments": [res] if res.get("ok") else [],
+                "segment_count": 1,
+            }
+
+        if len(chunks) > self.max_segments:
+            est_total = round(max(1.0, len(cleaned) / (4.2 * speed)), 2)
+            reason = f"exceeded_max_segments_{self.max_segments}({len(chunks)}_segments)"
+            delivery = TTSDelivery(
+                request_id=request_id,
+                scene=scene,
+                target_id=target_id,
+                intent=intent,
+                cleaned_text=cleaned,
+                emotion=emotion,
+                speed_ratio=speed,
+                duration_seconds=est_total,
+                synthesis_status="fallback_text",
+                onebot_status="skipped",
+                status="fallback_text",
+                fallback_reason=reason,
+            )
+            session.add(delivery)
+            await session.flush()
+            logger.warning("TTS fallback before synthesis: %s (chars=%d)", reason, len(cleaned))
+            return {
+                "ok": False,
+                "delivery_id": delivery.id,
+                "fallback_text": text,
+                "reason": reason,
+                "segments": [],
+                "segment_count": len(chunks),
+            }
+
+        if self.daily_char_limit > 0:
+            today_chars = await self.get_today_synthesized_chars(session)
+            total_batch_chars = sum(len(c) for c in chunks)
+            if today_chars + total_batch_chars > self.daily_char_limit:
+                est_total = round(max(1.0, len(cleaned) / (4.2 * speed)), 2)
+                delivery = TTSDelivery(
+                    request_id=request_id,
+                    scene=scene,
+                    target_id=target_id,
+                    intent=intent,
+                    cleaned_text=cleaned,
+                    emotion=emotion,
+                    speed_ratio=speed,
+                    duration_seconds=est_total,
+                    synthesis_status="blocked_limit",
+                    onebot_status="skipped",
+                    status="fallback_text",
+                    fallback_reason="tts_daily_char_limit_exceeded",
+                )
+                session.add(delivery)
+                await session.flush()
+                logger.warning(
+                    "TTS blocked by daily char limit: today=%d batch=%d limit=%d",
+                    today_chars,
+                    total_batch_chars,
+                    self.daily_char_limit,
+                )
+                return {
+                    "ok": False,
+                    "delivery_id": delivery.id,
+                    "fallback_text": text,
+                    "reason": "tts_daily_char_limit_exceeded",
+                    "today_chars": today_chars,
+                    "limit": self.daily_char_limit,
+                    "segments": [],
+                    "segment_count": len(chunks),
+                }
+
+        segments: list[dict[str, Any]] = []
+        for chunk in chunks:
+            seg_res = await self.synthesize_and_record(
+                session=session,
+                scene=scene,
+                target_id=target_id,
+                text=chunk,
+                intent=intent,
+                emotion=emotion,
+                request_id=request_id,
+            )
+            if not seg_res.get("ok"):
+                for prev in segments:
+                    prev_row = await session.get(TTSDelivery, prev["delivery_id"])
+                    if prev_row is not None:
+                        prev_row.onebot_status = "skipped"
+                        prev_row.status = "fallback_text"
+                await session.flush()
+                return {
+                    "ok": False,
+                    "delivery_id": seg_res["delivery_id"],
+                    "fallback_text": text,
+                    "reason": seg_res.get("reason", "segment_synthesis_failed"),
+                    "segments": [],
+                    "segment_count": len(chunks),
+                }
+            segments.append(seg_res)
+
+        return {
+            "ok": True,
+            "delivery_id": segments[0]["delivery_id"],
+            "delivery_ids": [s["delivery_id"] for s in segments],
+            "audio_b64": segments[0]["audio_b64"],
+            "duration_seconds": round(sum(float(s["duration_seconds"]) for s in segments), 2),
+            "cleaned_text": cleaned,
+            "synthesis_status": "synthesized",
+            "segments": segments,
+            "segment_count": len(segments),
+        }
 
     async def mark_onebot_receipt(
         self,

@@ -308,6 +308,110 @@ class CompanionPipeline:
             error_type or "none",
         )
 
+    async def _synthesize_and_deliver_voice(
+        self,
+        session: AsyncSession,
+        envelope: MessageEnvelope,
+        persona: PersonaVersion,
+        request_id: str,
+        target_id: int | None,
+        text: str,
+        intent: str,
+        emotion: str = "neutral",
+    ) -> tuple[dict[str, Any], list[tuple[str, str | None]], Any | None]:
+        """Synthesize 1..N voice segments and deliver via OneBot with per-segment receipts and trace metadata."""
+        assert self.tts_service is not None
+        dest_id = target_id or envelope.sender_qq
+        t_tts = time.perf_counter()
+        if hasattr(self.tts_service, "synthesize_segments_and_record"):
+            tts_res = await self.tts_service.synthesize_segments_and_record(
+                session=session,
+                scene=envelope.scene,
+                target_id=dest_id,
+                text=text,
+                intent=intent,
+                emotion=emotion,
+                request_id=request_id,
+            )
+        else:
+            tts_res = await self.tts_service.synthesize_and_record(
+                session=session,
+                scene=envelope.scene,
+                target_id=dest_id,
+                text=text,
+                intent=intent,
+                emotion=emotion,
+                request_id=request_id,
+            )
+
+        tts_meta: dict[str, Any] = {
+            "intent": intent,
+            "segment_count": tts_res.get("segment_count", 1),
+            "duration_seconds": tts_res.get("duration_seconds"),
+        }
+        if not tts_res["ok"]:
+            tts_meta["fallback_reason"] = str(tts_res.get("reason") or "tts_fallback")[:200]
+        await self._trace(
+            session,
+            request_id,
+            envelope.scene,
+            envelope.group_id,
+            "tts",
+            "synthesized" if tts_res["ok"] else "fallback",
+            latency_ms=int((time.perf_counter() - t_tts) * 1000),
+            error_type=None if tts_res["ok"] else str(tts_res.get("reason") or "tts_fallback")[:64],
+            meta=tts_meta,
+        )
+        if not tts_res["ok"]:
+            return tts_res, [], None
+
+        segments = tts_res.get("segments") or [tts_res]
+        sent_items: list[tuple[str, str | None]] = []
+        unsent_texts: list[str] = []
+        last_out = None
+        for idx, seg in enumerate(segments):
+            if idx > 0:
+                await asyncio.sleep(0.5)
+            t_ob = time.perf_counter()
+            out = await self.adapter.send_voice(session, envelope.scene, dest_id, seg["audio_b64"])
+            out.request_id = request_id
+            last_out = out
+            await self.tts_service.mark_onebot_receipt(session, seg["delivery_id"], out.onebot_echo, out.onebot_status)
+            await self._trace(
+                session,
+                request_id,
+                envelope.scene,
+                envelope.group_id,
+                "onebot",
+                out.onebot_status,
+                latency_ms=int((time.perf_counter() - t_ob) * 1000),
+                meta={"segment_index": idx + 1, "segment_count": len(segments)},
+            )
+            seg_text = str(seg.get("cleaned_text") or text)
+            if out.status == "sent":
+                sent_items.append((seg_text, out.onebot_message_id))
+            else:
+                unsent_texts.append(seg_text)
+
+        if sent_items:
+            if unsent_texts:
+                remainder = " ".join(t for t in unsent_texts if t).strip()
+                if remainder:
+                    rem_out = await self.adapter.send_message(session, envelope.scene, dest_id, remainder)
+                    rem_out.request_id = request_id
+                    if rem_out.status == "sent":
+                        sent_items.append((remainder, rem_out.onebot_message_id))
+            await self._record_bot_chat_messages(
+                session=session,
+                envelope=envelope,
+                persona=persona,
+                request_id=request_id,
+                target_id=target_id,
+                sent_items=sent_items,
+                should_quote=False,
+            )
+        return tts_res, sent_items, last_out
+
     async def get_active_persona(self, session: AsyncSession) -> PersonaVersion:
         stmt = select(PersonaVersion).where(PersonaVersion.is_active.is_(True)).order_by(PersonaVersion.id.desc()).limit(1)
         persona = (await session.execute(stmt)).scalar_one_or_none()
@@ -1184,37 +1288,17 @@ class CompanionPipeline:
         voice_intent = detect_voice_intent(envelope.raw_text, has_reply_quote=bool(envelope.expanded_reply_text))
         quoted_text = envelope.quoted_text or envelope.expanded_reply_text
         if voice_intent == "read_quote" and quoted_text and self.tts_service is not None:
-            t_tts = time.perf_counter()
-            tts_res = await self.tts_service.synthesize_and_record(
+            tts_res, sent_items, _last_out = await self._synthesize_and_deliver_voice(
                 session=session,
-                scene=envelope.scene,
-                target_id=target_id or envelope.sender_qq,
+                envelope=envelope,
+                persona=persona,
+                request_id=request_id,
+                target_id=target_id,
                 text=quoted_text,
                 intent="read_quote",
-                request_id=request_id,
             )
-            await self._trace(
-                session, request_id, envelope.scene, envelope.group_id, "tts",
-                "synthesized" if tts_res["ok"] else "fallback",
-                latency_ms=int((time.perf_counter() - t_tts) * 1000),
-                error_type=None if tts_res["ok"] else "tts_fallback",
-            )
-            if tts_res["ok"]:
-                out = await self.adapter.send_voice(session, envelope.scene, target_id or envelope.sender_qq, tts_res["audio_b64"])
-                out.request_id = request_id
-                await self.tts_service.mark_onebot_receipt(session, tts_res["delivery_id"], out.onebot_echo, out.onebot_status)
-                await self._trace(session, request_id, envelope.scene, envelope.group_id, "onebot", out.onebot_status)
-                if out.status == "sent":
-                    await self._record_bot_chat_messages(
-                        session=session,
-                        envelope=envelope,
-                        persona=persona,
-                        request_id=request_id,
-                        target_id=target_id,
-                        sent_items=[(quoted_text, out.onebot_message_id)],
-                        should_quote=False,
-                    )
-                    return {"handled": "voice_read_quote", "request_id": request_id, "decision": decision.model_dump(), "tts": tts_res}
+            if sent_items:
+                return {"handled": "voice_read_quote", "request_id": request_id, "decision": decision.model_dump(), "tts": tts_res}
             out = await self.adapter.send_message(session, envelope.scene, target_id or envelope.sender_qq, quoted_text)
             out.request_id = request_id
             await self._trace(session, request_id, envelope.scene, envelope.group_id, "onebot", out.onebot_status)
@@ -1692,50 +1776,30 @@ class CompanionPipeline:
 
         # 10. Voice synthesis if requested ('answer_voice')
         if voice_intent == "answer_voice" and self.tts_service is not None:
-            t_tts = time.perf_counter()
             mood = memory_ctx["l5_self_state"].get("mood", "neutral")
-            tts_res = await self.tts_service.synthesize_and_record(
+            tts_res, sent_items, last_out = await self._synthesize_and_deliver_voice(
                 session=session,
-                scene=envelope.scene,
-                target_id=target_id or envelope.sender_qq,
+                envelope=envelope,
+                persona=persona,
+                request_id=request_id,
+                target_id=target_id,
                 text=cleaned,
                 intent="answer_voice",
                 emotion=mood,
-                request_id=request_id,
             )
-            await self._trace(
-                session, request_id, envelope.scene, envelope.group_id, "tts",
-                "synthesized" if tts_res["ok"] else "fallback",
-                latency_ms=int((time.perf_counter() - t_tts) * 1000),
-                error_type=None if tts_res["ok"] else "tts_fallback",
-            )
-            if tts_res["ok"]:
-                t_ob = time.perf_counter()
-                out = await self.adapter.send_voice(session, envelope.scene, target_id or envelope.sender_qq, tts_res["audio_b64"])
-                out.request_id = request_id
-                await self.tts_service.mark_onebot_receipt(session, tts_res["delivery_id"], out.onebot_echo, out.onebot_status)
-                await self._trace(
-                    session, request_id, envelope.scene, envelope.group_id, "onebot", out.onebot_status,
-                    latency_ms=int((time.perf_counter() - t_ob) * 1000),
-                )
-                if out.status == "sent":
-                    await self._record_bot_chat_messages(
-                        session=session,
-                        envelope=envelope,
-                        persona=persona,
-                        request_id=request_id,
-                        target_id=target_id,
-                        sent_items=[(cleaned, out.onebot_message_id)],
-                        should_quote=False,
-                    )
-                    return {
-                        "handled": "voice_answer",
-                        "request_id": request_id,
-                        "decision": decision.model_dump(),
-                        "bubbles": [cleaned],
-                        "tts": {**tts_res, "onebot_status": out.onebot_status, "onebot_echo": out.onebot_echo},
-                        "provider": completion.provider_name,
-                    }
+            if sent_items:
+                return {
+                    "handled": "voice_answer",
+                    "request_id": request_id,
+                    "decision": decision.model_dump(),
+                    "bubbles": [s[0] for s in sent_items],
+                    "tts": {
+                        **tts_res,
+                        "onebot_status": last_out.onebot_status if last_out is not None else "sent",
+                        "onebot_echo": last_out.onebot_echo if last_out is not None else None,
+                    },
+                    "provider": completion.provider_name,
+                }
 
         # 11. Natural Bubble Splitting + Casual Punctuation Cleanup + Smart Buried-Only Quoting
         should_quote = False
