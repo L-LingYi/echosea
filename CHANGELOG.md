@@ -1,5 +1,11 @@
 # 更新日志（Changelog）
 
+## v2.2.1 (2026-12-01)
+- **豆包 TTS V3 情感与语气标签全链路透传（基于最新 `0e0693a` 多段语音管线）**：
+  - **主脑语音协议升级（`prompt_builder.py`）**：语音回答时允许主脑在 `<tts>...</tts>` 内句首或情绪转折处附轻量中文语气标签（如 `[轻快偷笑]`、`[装委屈]`），最多 2–3 段自然变调。
+  - **先解析再清洗 + 逐段情感演绎（`tts_service.py`）**：新增 `parse_tts_emotion_segments`、`strip_tts_emotion_tags`、`resolve_v3_context_text` 与 `resolve_v1_emotion`；在清洗剥离方括号之前先提取每段语气标签，并与现有 `synthesize_segments_and_record` 多段合成无缝衔接，保证标签**绝不被念出来**、降级发文字时也不会泄露原始标签。
+  - **火山引擎 V3 `additions` 原生适配**：`/api/v3/tts/` 请求体新增 JSON 序列化 `req_params.additions`，自动透传自然语言情感指令 `context_texts`（不额外计入 TTS 字符费用），对 `seed-icl-2.0` / `S_` 复刻 2.0 音色自动附加 `model_type: 4`，并同步把中文标签映射至 V1 `audio.emotion` 与 `TTSDelivery.emotion` / 链路追踪 `style_tags`。
+
 ## v2.2.0 (2026-11-30)
 - **真人群友化表达重构（去 AI 表演腔）**：
   - 调整主脑默认采样参数（`main_brain_temperature` `0.98 → 0.78`，`main_brain_frequency_penalty` `0.3 → 0.05`），消除高惩罚下的中文语序拼接与抽风。

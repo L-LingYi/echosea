@@ -25,7 +25,7 @@ from app.security import encrypt_secret
 
 def test_v220_settings_and_persona_defaults():
     settings = Settings()
-    assert settings.app_version == "2.2.0"
+    assert settings.app_version == "2.2.1"
     assert settings.main_brain_temperature == pytest.approx(0.78)
     assert settings.main_brain_frequency_penalty == pytest.approx(0.05)
     assert settings.link_preview_enabled is True
@@ -81,7 +81,7 @@ async def test_v220_short_filler_and_group_rhythm_gatekeeper():
 
 def test_v220_prompt_builder_cache_stability_and_repeat_guard():
     persona = PersonaVersion(
-        version_tag="v2.2.0",
+        version_tag="v2.2.1",
         bot_name="小呆呆",
         aliases=["呆呆"],
         system_prompt="你是小呆呆。",

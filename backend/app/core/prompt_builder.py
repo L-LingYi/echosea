@@ -369,8 +369,9 @@ def build_prompt_messages(
     voice_intent = detect_voice_intent(envelope.raw_text, bool(envelope.expanded_reply_text))
     if voice_intent == "answer_voice":
         dynamic_parts.append(
-            "【输出协议】本轮是语音回答，整条只输出一对 <tts>...</tts>，里面只写口播纯文本。"
-            "日常语音回复尽量精简自然（建议 120 字以内，避免啰嗦）；若对方明确要求完整朗诵或背诵较长内容，可自然口播，系统会自动分段发送（总长请尽量控制在 400 字以内）。"
+            "【输出协议】本轮是语音回答，整条只输出一对 <tts>...</tts>。"
+            "可在句首或情绪转折处附简短中文语气标签（如 <tts>[轻快偷笑]真的假的，你今天怎么突然这么会说话</tts> 或 <tts>[装委屈]行吧行吧，[俏皮]下回可不许这样了</tts>，最多 2–3 个标签，系统会自动解析为语音情感演绎并剥离标签不念出来）。"
+            "日常语音回复尽量精简自然（建议 120 字以内）；若对方明确要求完整朗诵或背诵较长内容，可自然口播，系统会自动分段发送（总长尽量控制在 400 字以内）。"
         )
     else:
         dynamic_parts.append("【输出协议】直接写聊天正文，不输出语音标签。")

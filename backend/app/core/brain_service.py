@@ -51,7 +51,7 @@ from app.core.social_action_service import (
     get_social_autonomy_config,
 )
 from app.core.sticker_service import POSITIVE_REACTION_CUES, StickerService, extract_sticker_tags
-from app.core.tts_service import DoubaoTTSService, detect_voice_intent
+from app.core.tts_service import DoubaoTTSService, detect_voice_intent, strip_tts_emotion_tags
 from app.core.web_perception_service import WebPerceptionService
 from app.models.db import (
     ChatMessage, SelfLifeState,
@@ -344,10 +344,13 @@ class CompanionPipeline:
                 request_id=request_id,
             )
 
+        seg_list = tts_res.get("segments") or ([tts_res] if tts_res.get("style_tag") else [])
+        style_tags = [str(seg.get("style_tag")) for seg in seg_list if seg.get("style_tag")]
         tts_meta: dict[str, Any] = {
             "intent": intent,
             "segment_count": tts_res.get("segment_count", 1),
             "duration_seconds": tts_res.get("duration_seconds"),
+            "style_tags": style_tags,
         }
         if not tts_res["ok"]:
             tts_meta["fallback_reason"] = str(tts_res.get("reason") or "tts_fallback")[:200]
@@ -1776,7 +1779,8 @@ class CompanionPipeline:
 
         # 10. Voice synthesis if requested ('answer_voice')
         if voice_intent == "answer_voice" and self.tts_service is not None:
-            mood = memory_ctx["l5_self_state"].get("mood", "neutral")
+            snap_label = str((mood_snapshot or {}).get("label") or "").strip()
+            mood = snap_label if (snap_label and snap_label != "relaxed") else memory_ctx["l5_self_state"].get("mood", "neutral")
             tts_res, sent_items, last_out = await self._synthesize_and_deliver_voice(
                 session=session,
                 envelope=envelope,
@@ -1802,6 +1806,8 @@ class CompanionPipeline:
                 }
 
         # 11. Natural Bubble Splitting + Casual Punctuation Cleanup + Smart Buried-Only Quoting
+        if voice_intent == "answer_voice":
+            cleaned = strip_tts_emotion_tags(cleaned) or cleaned
         should_quote = False
         if envelope.scene == "group" and envelope.group_id is not None:
             should_quote = await self.should_quote_target(
