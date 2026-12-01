@@ -1,5 +1,16 @@
 # 更新日志（Changelog）
 
+## v2.3.0 (2026-12-01)
+- **情感核心架构升级（Affective Core）**：
+  - **双层 PAD 连续情感状态机（`mood_service.py`）**：将全局单桶情绪拆分为全局慢变心境（`mood:drift:global`，半衰期 6 小时）与分人快变情绪（`mood:user:{qq_id}`，半衰期 1.5 小时，65%/35% 融合并向全局温和溢出 25%），持久留存每人的 `last_cause` 因果与 `last_thought` 内心余温；新增低落倾诉感知（`warm_concern`）与连续恶意挤兑边界保护（`negative_streak >= 3` 切入 `cool_boundary`，防止情绪过载麻木或无底线讨好）。
+  - **单次输出 `<appraisal>` 隐式认知评估链 + 有边界的温暖（`prompt_builder.py`、`brain_service.py`）**：在私聊与 `direct_pass` 轮次引导主脑在正文前输出极简隐藏 `<appraisal>` 标签（零额外 RTT、不破坏 Prompt Cache），后端在贴表情/TTS/防 AI 味清洗前彻底剥离并回写 PAD 状态；静态系统前缀固化“有边界的温暖”准则，拒绝客服式安慰套话。
+  - **情感注意力有状态记忆 EASM（`models/db.py`、`memory_service.py`、`reflection_service.py`、`db/migrations_v2_2.sql`）**：为 `memory_episodes` 新增 `emotion_valence`（-1~1）与 `emotional_salience`（0~1）字段并注册启动期幂等迁移；L3 混合 RRF 检索叠加情绪显著度与同频共鸣加权，30 天记忆代谢对高情绪记忆放缓衰减（`0.88x` vs `0.75x`），夜间反思同步标注情感效价与显著度。
+- **TTS 语音管线与群聊自然度增强**：
+  - 实现双层语音意图检测（正则护栏 + 主脑语义 `<tts>` opt-in）、整段优先合成与 `Semaphore(3)` 并发多段合成、句内括号语音情绪 cue 提取、呼吸停顿标点归一化、场景感知 V3 `context_texts` 基线与 `httpx.AsyncClient` 长连接复用。
+  - 增强语音触发容错（`用语言说`/`念这个`/`读这首`）与 `read_quote` 情绪 cue 透传；纯 `?` 跳过误触点赞，静默贴表情回应同步回写 L1 `chat_messages` 防止角色失忆。
+- **核心模块拆分与运维治理**：
+  - 将 `brain_service.py` 拆分为 `brain_delivery.py`、`brain_media.py`、`brain_feedback.py` 三个 Mixin 模块；`CoreScheduler` 新增 `pipeline_traces`/`self_life_states` 30 天保留期清理；`host_updater.py` 支持自动清理旧回滚镜像；新增 `db/migrations_v2_2.sql`（含清理重复索引 `ix_pipeline_traces_req`）与 `.github/workflows/docker-publish.yml`。
+
 ## v2.2.1 (2026-12-01)
 - **豆包 TTS V3 情感与语气标签全链路透传（基于最新 `0e0693a` 多段语音管线）**：
   - **主脑语音协议升级（`prompt_builder.py`）**：语音回答时允许主脑在 `<tts>...</tts>` 内句首或情绪转折处附轻量中文语气标签（如 `[轻快偷笑]`、`[装委屈]`），最多 2–3 段自然变调。
