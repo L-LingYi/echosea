@@ -112,6 +112,8 @@ class MemoryEpisode(Base):
     privacy_tier: Mapped[str] = mapped_column(String(8), default="L2", index=True, nullable=False)  # L0 | L1 | L2 | L3
     privacy_summary: Mapped[str] = mapped_column(Text, default="", nullable=False)
     importance: Mapped[float] = mapped_column(Float, default=0.5, nullable=False)
+    emotion_valence: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    emotional_salience: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
     is_anniversary: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     event_date: Mapped[date | None] = mapped_column(Date, nullable=True)
     embedding_json: Mapped[list[float] | None] = mapped_column(JSON, nullable=True)

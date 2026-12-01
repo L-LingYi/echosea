@@ -774,6 +774,8 @@ class ReflectionService:
             is_anniversary: bool,
             privacy_tier: str | None = None,
             privacy_summary: str = "",
+            emotion_valence: float = 0.0,
+            emotional_salience: float = 0.0,
         ) -> None:
             resolved_tier = privacy_tier
             if scope == "private_dm":
@@ -798,6 +800,8 @@ class ReflectionService:
                 model_hub=self.model_hub,
                 privacy_tier=resolved_tier,
                 privacy_summary=privacy_summary,
+                emotion_valence=emotion_valence,
+                emotional_salience=emotional_salience,
             )
 
         for m in msgs:
@@ -813,6 +817,8 @@ class ReflectionService:
                     content=f"{m.sender_display_name}: {m.raw_text[:200]}",
                     importance=0.85,
                     is_anniversary=True,
+                    emotion_valence=0.65,
+                    emotional_salience=0.85,
                 )
                 episodes_created += 1
 
@@ -847,6 +853,8 @@ class ReflectionService:
                 is_anniversary=bool(ep.get("is_anniversary", False)),
                 privacy_tier=str(ep.get("privacy_tier") or ("L0" if raw_scope == "public_group" else "L2")).upper(),
                 privacy_summary=str(ep.get("privacy_summary") or ""),
+                emotion_valence=float(ep.get("emotion_valence", 0.0) or 0.0),
+                emotional_salience=float(ep.get("emotional_salience", 0.0) or 0.0),
             )
             episodes_created += 1
         return episodes_created
@@ -1067,7 +1075,7 @@ class ReflectionService:
                 "3. persona_advices 仅针对 [我/机器人] 自身的回复语气/节奏/习惯提出改进建议（若机器人本轮几乎未发言或无明显问题则输出空数组 []），严禁评价或建议人类群友如何发言。\n"
                 '{"profile_clues":[{"qq_id":123,"category":"interests","value":"...","recent_state":"","ttl_days":10,"interaction_style":"","boundary":""}],'
                 '"slang_candidates":[{"group_id":123,"phrase":"...","meaning":"简短释义"}],'
-                '"episodes":[{"group_id":123,"qq_id":123,"title":"...","content":"...","importance":0.7,"is_anniversary":false}],'
+                '"episodes":[{"group_id":123,"qq_id":123,"title":"...","content":"...","importance":0.7,"emotion_valence":0.0,"emotional_salience":0.4,"is_anniversary":false}],'
                 '"persona_advices":[{"title":"...","advice":"...","reason":"..."}]}\n\n'
                 + transcript
             )
@@ -1076,7 +1084,7 @@ class ReflectionService:
                 "请从以下【私聊】记录提炼纯 JSON（不要输出 markdown 代码块或额外解释；仅提炼该用户的私聊画像线索与共同记忆事件）：\n"
                 "privacy_tier 分级标准：L0=普通游戏/动漫/吃饭等公开日常；L1=轻私密小约定/悄悄话（必须填极简脱敏存在性摘要 privacy_summary，不含具体细节）；L2=高度隐私/感情情绪倾诉/个人资料/不确定默认。\n"
                 '{"profile_clues":[{"qq_id":123,"category":"interests","value":"...","recent_state":"","ttl_days":10,"interaction_style":"","boundary":""}],'
-                '"episodes":[{"qq_id":123,"title":"...","content":"...","privacy_tier":"L2","privacy_summary":"","importance":0.7,"is_anniversary":false}]}\n\n'
+                '"episodes":[{"qq_id":123,"title":"...","content":"...","privacy_tier":"L2","privacy_summary":"","importance":0.7,"emotion_valence":0.0,"emotional_salience":0.5,"is_anniversary":false}]}\n\n'
                 + transcript
             )
         try:

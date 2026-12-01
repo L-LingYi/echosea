@@ -40,6 +40,7 @@ from app.core.prompt_builder import (
     DEFAULT_BANNED_PHRASES,
     DEFAULT_SYSTEM_PROMPT,
     build_prompt_messages,
+    extract_appraisal_block,
     format_casual_bubbles,
     sanitize_anti_ai_flavor,
     split_natural_bubbles,
@@ -887,6 +888,11 @@ class CompanionPipeline(BrainDeliveryMixin, BrainMediaMixin, BrainFeedbackMixin)
             or (envelope.quoted_text or "").strip()
             or (envelope.expanded_reply_text or "").strip()
         )
+        mood_snapshot = await self.mood_service.observe_interaction(
+            envelope.raw_text or "",
+            addressed_to_bot=(decision.action == "direct_pass"),
+            user_qq=envelope.sender_qq,
+        )
         query_embedding = await self.model_hub.embed_text(session, recall_query)
         memory_ctx = await self.memory_service.assemble_context(
             session=session,
@@ -895,6 +901,7 @@ class CompanionPipeline(BrainDeliveryMixin, BrainMediaMixin, BrainFeedbackMixin)
             group_id=envelope.group_id,
             query_text=recall_query,
             query_embedding=query_embedding,
+            current_valence=float((mood_snapshot or {}).get("valence", 0.0)),
         )
         briefing_text = ""
         if self.web_perception is not None:
@@ -1007,11 +1014,6 @@ class CompanionPipeline(BrainDeliveryMixin, BrainMediaMixin, BrainFeedbackMixin)
             except Exception as exc:
                 logger.debug("Expression retrieval skipped: %s", exc)
 
-        mood_snapshot = await self.mood_service.observe_interaction(
-            envelope.raw_text or "",
-            addressed_to_bot=(decision.action == "direct_pass"),
-        )
-
         autonomy_cfg = await get_social_autonomy_config(session)
         social_tools_enabled = bool(autonomy_cfg.get("enabled", True))
         social_tools = self.social_action_service.build_active_social_tools(scene=envelope.scene) if social_tools_enabled else []
@@ -1062,6 +1064,7 @@ class CompanionPipeline(BrainDeliveryMixin, BrainMediaMixin, BrainFeedbackMixin)
             known_groups_hint=known_groups_hint,
             link_previews=link_previews,
             group_air_hint=group_air_hint,
+            enable_appraisal=(decision.action == "direct_pass" or envelope.scene == "private"),
         )
 
         # 8. Invoke Main Brain via Model Control Center (with autonomous Search + Social QQ Tool Calling)
@@ -1248,8 +1251,19 @@ class CompanionPipeline(BrainDeliveryMixin, BrainMediaMixin, BrainFeedbackMixin)
                 )
                 return {"handled": "aborted_stale_soft_entry", "request_id": request_id, "decision": decision.model_dump()}
 
-        # 9. Extract Sticker Tags + Zero-Cost Fake-Execution Anti-Hallucination Guard + Anti-AI Sanitization + Output Safety Guardrail
-        text_without_tags, sticker_tags = extract_sticker_tags(completion.content)
+        # 9. Extract Hidden <appraisal> + Sticker Tags + Anti-Hallucination Guard + Anti-AI Sanitization + Output Safety Guardrail
+        reply_without_appraisal, parsed_appraisal = extract_appraisal_block(completion.content or "")
+        if parsed_appraisal:
+            try:
+                mood_snapshot = await self.mood_service.apply_appraisal(
+                    parsed_appraisal,
+                    user_qq=envelope.sender_qq,
+                    baseline_mood=str(memory_ctx.get("l5_self_state", {}).get("mood") or "relaxed"),
+                    baseline_energy=int(memory_ctx.get("l5_self_state", {}).get("energy_level") or 80),
+                )
+            except Exception as exc:
+                logger.debug("Appraisal state update skipped: %s", exc)
+        text_without_tags, sticker_tags = extract_sticker_tags(reply_without_appraisal)
         llm_requested_voice = False
         if voice_intent == "default" and decision.action == "direct_pass" and self.tts_service is not None:
             m_tts = _TTS_TAG_BLOCK_RE.search(text_without_tags or "")

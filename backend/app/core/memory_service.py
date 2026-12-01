@@ -200,14 +200,16 @@ class MemoryService:
         pg_fts_ranks: dict[int, float] | None,
         limit: int,
         pg_vec_sims: dict[int, float] | None = None,
+        current_valence: float | None = None,
     ) -> list[MemoryEpisode]:
-        """Reciprocal Rank Fusion (RRF) across lexical match, vector similarity, importance, and recency."""
+        """Emotion-Attended Reciprocal Rank Fusion (EASM-RRF) across lexical match, vector similarity,
+        importance, recency, emotional salience, and mood-congruent resonance."""
         if not candidates:
             return []
         q_tokens = self._tokenize_for_recall(query_text)
         now_utc = datetime.now(timezone.utc)
 
-        scored: list[tuple[int, float, float, float, float]] = []
+        scored: list[tuple[int, float, float, float, float, float, float]] = []
         for idx, ep in enumerate(candidates):
             doc_tokens = self._tokenize_for_recall(f"{ep.title} {ep.content}")
             overlap = (len(q_tokens & doc_tokens) / max(1, len(q_tokens))) if q_tokens else 0.0
@@ -222,7 +224,14 @@ class MemoryService:
                 ref_dt = ref_dt.replace(tzinfo=timezone.utc)
             age_days = max(0.0, (now_utc - ref_dt).total_seconds() / 86400.0)
             recency = math.exp(-age_days / 30.0)
-            scored.append((idx, lex, vec, imp, recency))
+            salience = max(0.0, min(1.0, float(getattr(ep, "emotional_salience", 0.0) or 0.0)))
+            ep_val = max(-1.0, min(1.0, float(getattr(ep, "emotion_valence", 0.0) or 0.0)))
+            congruence = 0.0
+            if current_valence is not None and abs(current_valence) >= 0.15 and abs(ep_val) >= 0.15:
+                prod = ep_val * float(current_valence)
+                if prod > 0:
+                    congruence = min(1.0, prod * (0.5 + 0.5 * salience))
+            scored.append((idx, lex, vec, imp, recency, salience, congruence))
 
         rrf: dict[int, float] = {i: 0.0 for i in range(len(candidates))}
         k = 60.0
@@ -244,8 +253,16 @@ class MemoryService:
         for rank, (idx, *_) in enumerate(sorted(scored, key=lambda x: x[4], reverse=True), start=1):
             rrf[idx] += 0.6 / (k + rank)
 
+        # EASM: emotional salience prior & mood-congruent recall resonance
+        sal_hits = [s for s in scored if s[5] >= 0.35]
+        for rank, (idx, *_) in enumerate(sorted(sal_hits, key=lambda x: x[5], reverse=True), start=1):
+            rrf[idx] += 0.7 / (k + rank)
+        cong_hits = [s for s in scored if s[6] > 0.0]
+        for rank, (idx, *_) in enumerate(sorted(cong_hits, key=lambda x: x[6], reverse=True), start=1):
+            rrf[idx] += 0.5 / (k + rank)
+
         relevant_flags = [
-            (s[1] > 0.0) or (s[2] >= 0.38) or bool(candidates[s[0]].is_anniversary)
+            (s[1] > 0.0) or (s[2] >= 0.38) or bool(candidates[s[0]].is_anniversary) or (s[6] >= 0.25 and s[5] >= 0.65)
             for s in scored
         ]
         ranked_indices = sorted(range(len(candidates)), key=lambda i: rrf[i], reverse=True)
@@ -294,7 +311,9 @@ class MemoryService:
                 ref_dt = ref_dt.replace(tzinfo=timezone.utc)
             if ref_dt > cutoff:
                 continue
-            ep.importance = max(0.05, round(float(ep.importance or 0.5) * 0.75, 4))
+            sal = float(getattr(ep, "emotional_salience", 0.0) or 0.0)
+            decay_factor = 0.88 if sal >= 0.7 else 0.75
+            ep.importance = max(0.05, round(float(ep.importance or 0.5) * decay_factor, 4))
             decayed += 1
             if ep.importance <= 0.35 or (int(ep.recall_count or 0) == 0 and ep.importance <= 0.50):
                 ep.is_archived = True
@@ -311,6 +330,7 @@ class MemoryService:
         working_limit: int = 16,
         query_text: str = "",
         query_embedding: list[float] | None = None,
+        current_valence: float | None = None,
     ) -> dict[str, Any]:
         """Retrieve all 5 memory layers with STRICT SQL-level public/private semi-isolation.
 
@@ -432,7 +452,13 @@ class MemoryService:
                     pg_vec_sims = {}
             candidate_count = len(candidates)
             episodes = self._hybrid_rank_episodes(
-                candidates, clean_query, query_embedding, pg_fts_ranks, ep_limit, pg_vec_sims=pg_vec_sims
+                candidates,
+                clean_query,
+                query_embedding,
+                pg_fts_ranks,
+                ep_limit,
+                pg_vec_sims=pg_vec_sims,
+                current_valence=current_valence,
             )
         else:
             ep_stmt = (
@@ -555,6 +581,8 @@ class MemoryService:
                     "title": ep.title,
                     "content": ep.content,
                     "is_anniversary": ep.is_anniversary,
+                    "emotion_valence": float(getattr(ep, "emotion_valence", 0.0) or 0.0),
+                    "emotional_salience": float(getattr(ep, "emotional_salience", 0.0) or 0.0),
                 }
                 for ep in episodes
             ],
@@ -728,6 +756,8 @@ class MemoryService:
         model_hub: Any = None,
         privacy_tier: str | None = None,
         privacy_summary: str = "",
+        emotion_valence: float = 0.0,
+        emotional_salience: float = 0.0,
     ) -> tuple[str, MemoryEpisode | None]:
         """Resolve ADD / UPDATE / INVALIDATE before saving an episodic memory to prevent context rot."""
         now_utc = datetime.now(timezone.utc)
@@ -821,6 +851,8 @@ class MemoryService:
             privacy_tier=resolved_tier,
             privacy_summary=(privacy_summary or "")[:300],
             importance=importance,
+            emotion_valence=max(-1.0, min(1.0, float(emotion_valence or 0.0))),
+            emotional_salience=max(0.0, min(1.0, float(emotional_salience or 0.0))),
             is_anniversary=is_anniversary,
             event_date=event_date,
             embedding_json=embedding,
