@@ -121,6 +121,37 @@ def test_compose_semantic_diff_tier1_vs_tier2(updater):
     assert ok is False
 
 
+def test_health_accepts_short_commit_prefix(updater, monkeypatch):
+    full_sha = "7509c7d94fcc3c3dfa4a8b222c9057ff8bcade0e"
+    reported_val = ["7509c7d"]
+
+    class DummyResp:
+        def __init__(self, payload: dict):
+            self._data = json.dumps(payload).encode("utf-8")
+
+        def read(self, _n: int = -1) -> bytes:
+            return self._data
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    monkeypatch.setattr(
+        updater.urllib.request,
+        "urlopen",
+        lambda *args, **kwargs: DummyResp({"status": "ok", "commit": reported_val[0]}),
+    )
+    assert updater.health(full_sha, seconds=1) is True
+
+    reported_val[0] = "aaaaaaa"
+    assert updater.health(full_sha, seconds=1) is False
+
+    reported_val[0] = "7509"
+    assert updater.health(full_sha, seconds=1) is False
+
+
 def test_tier2_confirmation_token_single_use_and_inspect(updater, monkeypatch, tmp_path):
     import base64
     import hashlib

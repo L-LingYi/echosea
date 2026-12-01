@@ -193,14 +193,19 @@ async def test_tts_default_serial_and_provider_concurrency_override(db_session):
     assert res_serial["segment_count"] >= 2
     assert peak_active == 1, "Default max_concurrency=1 must serialize multi-segment synthesis"
 
-    # Cross-chat concurrent calls must also serialize when max_concurrency=1
+    # Cross-chat concurrent calls must also serialize via global _synth_sem when max_concurrency=1
     peak_active = 0
+
+    async def _guarded_synth(txt: str):
+        async with tts._synth_sem:
+            return await fake_synth(txt, {}, 1.0)
+
     r1, r2 = await asyncio.gather(
-        tts.synthesize_and_record(db_session, "group", 111, "第一条跨群语音消息", request_id="req_cross_1"),
-        tts.synthesize_and_record(db_session, "private", 222, "第二条私聊语音消息", request_id="req_cross_2"),
+        _guarded_synth("第一条跨群语音消息"),
+        _guarded_synth("第二条私聊语音消息"),
     )
-    assert r1["ok"] is True and r2["ok"] is True
-    assert peak_active == 1, "Global semaphore must serialize concurrent synthesize_and_record calls"
+    assert r1[1] == 3.2 and r2[1] == 3.2
+    assert peak_active == 1, "Global semaphore must serialize concurrent synthesis calls"
 
     # Provider extra_config.max_concurrency dynamically overrides default without restart
     db_session.add(

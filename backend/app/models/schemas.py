@@ -77,6 +77,15 @@ class ModelProviderUpsert(BaseModel):
     is_enabled: bool = True
 
 
+class ModelDiscoverRequest(BaseModel):
+    slot: str = "main_brain"
+    protocol: str = "openai_compatible"
+    base_url: str
+    api_key: str = ""
+    provider_id: int | None = None
+    extra_config: dict[str, Any] | None = None
+
+
 class ModelProviderView(BaseModel):
     id: int
     slot: str

@@ -680,6 +680,18 @@ class ModelHubService:
                 if resp.status_code >= 500:
                     resp.raise_for_status()
                 reply = f"asr_ready({provider.model_name}, http={resp.status_code})"
+            elif provider.slot == "tts" or provider.protocol == "doubao_tts":
+                from app.core.tts_service import DoubaoTTSService
+
+                audio_bytes, dur = await DoubaoTTSService._call_doubao_api(
+                    provider,
+                    api_key,
+                    "你好",
+                    "neutral",
+                    1.0,
+                    http_client=self._http_client,
+                )
+                reply = f"tts_ready({provider.model_name}, {dur:.1f}s, {len(audio_bytes)}B)"
             elif self._http_caller is not None:
                 res = await self._http_caller(provider, api_key, [{"role": "user", "content": "ping"}], 0.0, 16)
                 reply = res.get("choices", [{}])[0].get("message", {}).get("content", "ok")
@@ -724,6 +736,94 @@ class ModelHubService:
             )
             await session.flush()
             return {"ok": False, "latency_ms": ms, "error": str(exc)}
+
+    async def discover_models(
+        self,
+        session: AsyncSession,
+        *,
+        slot: str,
+        protocol: str,
+        base_url: str,
+        api_key: str = "",
+        provider_id: int | None = None,
+        extra_config: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Fetch available model IDs from an OpenAI-compatible /models endpoint or return Doubao TTS 3.0 presets."""
+        key = (api_key or "").strip()
+        if not key and provider_id is not None:
+            provider = await session.get(ModelProvider, provider_id)
+            if provider is not None and provider.api_key_enc:
+                key = decrypt_secret(provider.api_key_enc, self.master_key)
+
+        url = (base_url or "").strip().rstrip("/")
+        if not url.startswith(("http://", "https://")):
+            raise ValueError("请先填写有效的 Base URL（含 http:// 或 https://）")
+
+        low_url = url.lower()
+        is_volc_tts = (slot == "tts" or protocol == "doubao_tts") and any(
+            marker in low_url
+            for marker in ("openspeech.bytedance.com", "bytepluses.com", "volces.com", "/api/v3/tts", "/api/v1/tts")
+        )
+        if is_volc_tts:
+            from app.core.tts_service import DOUBAO_TTS_PRESET_VOICES
+
+            return {
+                "ok": True,
+                "source": "preset",
+                "message": "火山引擎官方 TTS 不提供 /models 枚举接口，已为你列出豆包语音合成 3.0 推荐音色（声音复刻可直接填写 S_ 开头音色 ID）",
+                "models": DOUBAO_TTS_PRESET_VOICES,
+            }
+
+        models_url = url
+        for suffix in ("/chat/completions", "/embeddings", "/audio/transcriptions", "/audio/speech", "/systemone"):
+            if models_url.endswith(suffix):
+                models_url = models_url[: -len(suffix)]
+                break
+        if not models_url.endswith("/models"):
+            models_url = f"{models_url}/models"
+
+        headers: dict[str, str] = {"Accept": "application/json"}
+        if isinstance((extra_config or {}).get("extra_headers"), dict):
+            headers.update({str(k): str(v) for k, v in (extra_config or {})["extra_headers"].items()})
+        if key:
+            headers["Authorization"] = f"Bearer {key}"
+
+        resp = await self._http_client.get(models_url, headers=headers, timeout=15.0)
+        resp.raise_for_status()
+        data = resp.json()
+
+        raw_list: list[Any] = []
+        if isinstance(data, dict):
+            if isinstance(data.get("data"), list):
+                raw_list = data["data"]
+            elif isinstance(data.get("models"), list):
+                raw_list = data["models"]
+        elif isinstance(data, list):
+            raw_list = data
+
+        seen: set[str] = set()
+        items: list[dict[str, str]] = []
+        for entry in raw_list:
+            if isinstance(entry, str):
+                mid = entry.strip()
+                meta = ""
+            elif isinstance(entry, dict):
+                mid = str(entry.get("id") or entry.get("name") or entry.get("model") or "").strip()
+                meta = str(entry.get("owned_by") or entry.get("type") or "").strip()
+            else:
+                continue
+            if not mid or mid in seen:
+                continue
+            seen.add(mid)
+            items.append({"id": mid, "label": mid, "meta": meta})
+
+        items.sort(key=lambda x: x["id"])
+        return {
+            "ok": True,
+            "source": "remote",
+            "message": f"已从 {models_url} 获取 {len(items)} 个可用模型",
+            "models": items,
+        }
 
     async def _check_budget_alerts(self, session: AsyncSession) -> None:
         if self.daily_budget_usd <= 0:

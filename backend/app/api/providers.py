@@ -7,7 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_admin, get_db, get_runtime
 from app.models.db import ModelProvider
-from app.models.schemas import ModelProviderPatch, ModelProviderUpsert
+from app.models.schemas import ModelDiscoverRequest, ModelProviderPatch, ModelProviderUpsert
 from app.security import encrypt_secret
 
 router = APIRouter(prefix="/api/providers", tags=["model_control_center"])
@@ -75,6 +75,27 @@ async def test_provider(
         return await runtime.model_hub.probe_provider(session, provider_id)
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
+
+
+@router.post("/discover-models")
+async def discover_provider_models(
+    payload: ModelDiscoverRequest,
+    _admin=Depends(get_current_admin),
+    session: AsyncSession = Depends(get_db),
+    runtime=Depends(get_runtime),
+):
+    try:
+        return await runtime.model_hub.discover_models(
+            session,
+            slot=payload.slot,
+            protocol=payload.protocol,
+            base_url=payload.base_url,
+            api_key=payload.api_key,
+            provider_id=payload.provider_id,
+            extra_config=payload.extra_config,
+        )
+    except Exception as exc:
+        return {"ok": False, "source": "error", "message": str(exc), "models": []}
 
 
 @router.post("/{provider_id}/reset-cooldown")

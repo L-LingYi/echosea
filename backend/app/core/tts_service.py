@@ -24,6 +24,74 @@ from app.security import decrypt_secret
 
 logger = logging.getLogger(__name__)
 
+DOUBAO_TTS_PRESET_VOICES: list[dict[str, str]] = [
+    {
+        "id": "zh_female_vv_uranus_bigtts",
+        "label": "Vivi 3.0（多语种/多方言，高表现力情感演绎，推荐）",
+        "resource_id": "seed-tts-3.0",
+        "meta": "seed-tts-3.0 · 女声",
+    },
+    {
+        "id": "zh_female_shuangkuaisisi_uranus_bigtts",
+        "label": "爽快思思（自然聊天气息、活泼亲切）",
+        "resource_id": "seed-tts-3.0",
+        "meta": "seed-tts-3.0 · 女声",
+    },
+    {
+        "id": "zh_female_zhixingnv_uranus_bigtts",
+        "label": "知性女声（温柔沉稳、叙事自然）",
+        "resource_id": "seed-tts-3.0",
+        "meta": "seed-tts-3.0 · 女声",
+    },
+    {
+        "id": "zh_female_sajiaonvyou_moon_bigtts",
+        "label": "撒娇女友（甜美俏皮、陪伴场景）",
+        "resource_id": "seed-tts-3.0",
+        "meta": "seed-tts-3.0 · 女声",
+    },
+    {
+        "id": "zh_female_tianmeixiaoyuan_moon_bigtts",
+        "label": "甜美小源（轻快温柔日常聊天）",
+        "resource_id": "seed-tts-3.0",
+        "meta": "seed-tts-3.0 · 女声",
+    },
+    {
+        "id": "zh_male_yuanboxiaoshu_uranus_bigtts",
+        "label": "渊博小叔（沉稳磁性旁白/聊天）",
+        "resource_id": "seed-tts-3.0",
+        "meta": "seed-tts-3.0 · 男声",
+    },
+    {
+        "id": "zh_male_shenyeboke_uranus_bigtts",
+        "label": "深夜播客（松弛感男声、夜聊氛围）",
+        "resource_id": "seed-tts-3.0",
+        "meta": "seed-tts-3.0 · 男声",
+    },
+    {
+        "id": "zh_male_cixingjieshuonan_uranus_bigtts",
+        "label": "磁性解说男声（张力强、抑扬顿挫）",
+        "resource_id": "seed-tts-3.0",
+        "meta": "seed-tts-3.0 · 男声",
+    },
+    {
+        "id": "BV700_V2_streaming",
+        "label": "灿灿 V2（经典 V1 接口兼容音色）",
+        "resource_id": "volcano_tts",
+        "meta": "volcano_tts · V1",
+    },
+]
+
+
+def resolve_doubao_v3_resource_id(model_name: str, extra: dict[str, Any] | None) -> str:
+    """Resolve Volcengine V3 X-Api-Resource-Id, defaulting to seed-tts-3.0 (or seed-icl-2.0 for S_ clones)."""
+    cfg = extra or {}
+    explicit = str(cfg.get("resource_id") or cfg.get("cluster") or "").strip()
+    if explicit:
+        return explicit
+    if str(model_name or "").strip().startswith("S_"):
+        return "seed-icl-2.0"
+    return "seed-tts-3.0"
+
 EMOTION_SPEED_MAP = {
     "excited": 1.15,
     "happy": 1.08,
@@ -1205,28 +1273,42 @@ class DoubaoTTSService:
     ) -> tuple[bytes, float]:
         extra = provider.extra_config or {}
         if "/api/v3/tts/" in provider.base_url:
-            resource_id = str(extra.get("cluster", "seed-icl-2.0"))
-            headers = {
-                "X-Api-Key": api_key,
-                "X-Api-Resource-Id": resource_id,
-                "X-Api-Request-Id": str(uuid.uuid4()),
-            }
+            speaker = (provider.model_name or str(extra.get("voice_type") or "")).strip()
+            resource_id = resolve_doubao_v3_resource_id(speaker, extra)
+            if str(extra.get("auth_mode") or "").lower() == "app_key" and extra.get("appid"):
+                headers = {
+                    "X-Api-App-Key": str(extra["appid"]),
+                    "X-Api-Access-Key": api_key,
+                    "X-Api-Resource-Id": resource_id,
+                    "X-Api-Request-Id": str(uuid.uuid4()),
+                }
+            else:
+                headers = {
+                    "X-Api-Key": api_key,
+                    "X-Api-Resource-Id": resource_id,
+                    "X-Api-Request-Id": str(uuid.uuid4()),
+                }
             base_speed = float(extra["speed_ratio"]) if extra.get("speed_ratio") is not None else 1.0
             eff_speed = base_speed if extra.get("lock_speed_ratio") else max(0.75, min(1.25, base_speed * float(speed)))
+            audio_params: dict[str, Any] = {
+                "format": str(extra.get("format") or "mp3"),
+                "sample_rate": int(extra.get("sample_rate") or 24000),
+                "loudness_rate": int(extra.get("loudness_rate", 0)),
+                "speech_rate": max(-50, min(100, round((eff_speed - 1.0) * 100))),
+            }
+            if extra.get("pitch_rate") is not None:
+                audio_params["pitch_rate"] = max(-12, min(12, int(extra["pitch_rate"])))
             req_params: dict[str, Any] = {
                 "text": cleaned_text,
-                "speaker": provider.model_name,
-                "audio_params": {
-                    "format": "mp3",
-                    "sample_rate": 24000,
-                    "loudness_rate": int(extra.get("loudness_rate", 0)),
-                    "speech_rate": max(-50, min(100, round((eff_speed - 1.0) * 100))),
-                },
+                "speaker": speaker,
+                "audio_params": audio_params,
             }
             additions_obj: dict[str, Any] = {}
             if isinstance(extra.get("additions"), dict):
                 additions_obj.update(extra["additions"])
-            is_clone_v2 = resource_id == "seed-icl-2.0" or str(provider.model_name or "").startswith("S_")
+            is_clone_v2 = resource_id == "seed-icl-2.0" or (
+                speaker.startswith("S_") and resource_id not in ("seed-tts-3.0", "seed-tts-2.0", "seed-tts-1.0")
+            )
             if is_clone_v2 and extra.get("enable_clone_v2_model_type", True):
                 additions_obj.setdefault("model_type", 4)
             ctx_hint = (context_text or "").strip() or str(extra.get("default_context_text") or "").strip()

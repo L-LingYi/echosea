@@ -154,6 +154,9 @@ async def test_v221_doubao_v3_payload_serializes_additions_context_texts_and_mod
         async def __aexit__(self, exc_type, exc, tb):
             return False
 
+        async def aclose(self):
+            return None
+
     class DummyClient:
         def __init__(self, *args, **kwargs):
             pass
@@ -167,6 +170,9 @@ async def test_v221_doubao_v3_payload_serializes_additions_context_texts_and_mod
 
         async def __aexit__(self, exc_type, exc, tb):
             return False
+
+        async def aclose(self):
+            return None
 
     monkeypatch.setattr("app.core.tts_service.httpx.AsyncClient", DummyClient)
     audio_bytes, _ = await DoubaoTTSService._call_doubao_api(
@@ -258,6 +264,9 @@ async def test_v222_over_limit_splits_minimally_with_continuity_and_speed_fix(db
         async def __aexit__(self, exc_type, exc, tb):
             return False
 
+        async def aclose(self):
+            return None
+
     class DummyClient:
         def __init__(self, *args, **kwargs):
             pass
@@ -271,6 +280,9 @@ async def test_v222_over_limit_splits_minimally_with_continuity_and_speed_fix(db
 
         async def __aexit__(self, exc_type, exc, tb):
             return False
+
+        async def aclose(self):
+            return None
 
     monkeypatch.setattr("app.core.tts_service.httpx.AsyncClient", DummyClient)
     await DoubaoTTSService._call_doubao_api(
@@ -303,3 +315,136 @@ async def test_v222_over_limit_splits_minimally_with_continuity_and_speed_fix(db
     )
     assert mixed_res["ok"] is True
     assert mixed_res["segment_count"] >= 2
+
+
+@pytest.mark.asyncio
+async def test_doubao_tts_3_0_headers_and_discover_models(db_session, monkeypatch):
+    from app.core.alert_service import AlertService
+    from app.core.model_hub import ModelHubService
+    from app.core.tts_service import resolve_doubao_v3_resource_id
+
+    assert resolve_doubao_v3_resource_id("zh_female_vv_uranus_bigtts", {}) == "seed-tts-3.0"
+    assert resolve_doubao_v3_resource_id("S_clone_1", {}) == "seed-icl-2.0"
+    assert resolve_doubao_v3_resource_id("zh_female_vv_uranus_bigtts", {"resource_id": "seed-tts-2.0"}) == "seed-tts-2.0"
+
+    master_key = "test-master-key-32-bytes-minimum!!"
+    provider = ModelProvider(
+        slot="tts",
+        role="primary",
+        name="volcengine/tts-3.0",
+        protocol="doubao_tts",
+        base_url="https://openspeech.bytedance.com/api/v3/tts/unidirectional",
+        model_name="zh_female_vv_uranus_bigtts",
+        api_key_enc=encrypt_secret("secret-key", master_key),
+        extra_config={"resource_id": "seed-tts-3.0", "pitch_rate": 2},
+        is_enabled=True,
+    )
+
+    captured_headers: list[dict] = []
+    captured_payloads: list[dict] = []
+
+    class DummyStreamResp:
+        def raise_for_status(self):
+            return None
+
+        async def aiter_lines(self):
+            yield json.dumps({"code": 0, "data": base64.b64encode(b"MP3V3").decode("ascii")})
+            yield json.dumps({"code": 20000000})
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def aclose(self):
+            return None
+
+    class DummyClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def stream(self, method, url, headers=None, json=None):
+            captured_headers.append(headers or {})
+            captured_payloads.append(json or {})
+            return DummyStreamResp()
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def aclose(self):
+            return None
+
+    monkeypatch.setattr("app.core.tts_service.httpx.AsyncClient", DummyClient)
+    audio_bytes, _ = await DoubaoTTSService._call_doubao_api(
+        provider=provider,
+        api_key="secret-key",
+        cleaned_text="豆包语音合成3.0上线啦",
+        emotion="happy",
+        speed=1.05,
+        context_text="轻快开心",
+    )
+    assert audio_bytes == b"MP3V3"
+    assert captured_headers[0]["X-Api-Resource-Id"] == "seed-tts-3.0"
+    assert captured_headers[0]["X-Api-Key"] == "secret-key"
+    req_params = captured_payloads[0]["req_params"]
+    assert req_params["audio_params"]["pitch_rate"] == 2
+    additions = json.loads(req_params["additions"])
+    assert "model_type" not in additions
+    assert additions["context_texts"] == ["轻快开心"]
+
+    hub = ModelHubService(master_key=master_key, alert_service=AlertService(master_key=master_key))
+    tts_res = await hub.discover_models(
+        db_session,
+        slot="tts",
+        protocol="doubao_tts",
+        base_url="https://openspeech.bytedance.com/api/v3/tts/unidirectional",
+    )
+    assert tts_res["ok"] is True
+    assert tts_res["source"] == "preset"
+    assert any(m["id"] == "zh_female_vv_uranus_bigtts" for m in tts_res["models"])
+
+    # OpenAI-compatible /models discovery using DB-stored encrypted key when api_key is omitted
+    llm_provider = ModelProvider(
+        slot="main_brain",
+        role="primary",
+        name="TestLLM",
+        protocol="openai_compatible",
+        base_url="https://api.example.com/v1",
+        model_name="gpt-4o-mini",
+        api_key_enc=encrypt_secret("db-secret-token", master_key),
+        is_enabled=True,
+    )
+    db_session.add(llm_provider)
+    await db_session.flush()
+
+    seen_auth: list[str] = []
+
+    class DummyGetResp:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"data": [{"id": "deepseek-chat", "owned_by": "deepseek"}, {"id": "gpt-4o-mini", "owned_by": "openai"}]}
+
+    async def fake_get(url, headers=None, timeout=None):
+        seen_auth.append((headers or {}).get("Authorization", ""))
+        return DummyGetResp()
+
+    monkeypatch.setattr(hub._http_client, "get", fake_get, raising=False)
+    llm_res = await hub.discover_models(
+        db_session,
+        slot="main_brain",
+        protocol="openai_compatible",
+        base_url="https://api.example.com/v1",
+        api_key="",
+        provider_id=llm_provider.id,
+    )
+    assert llm_res["ok"] is True
+    assert llm_res["source"] == "remote"
+    assert seen_auth == ["Bearer db-secret-token"]
+    assert [m["id"] for m in llm_res["models"]] == ["deepseek-chat", "gpt-4o-mini"]
+    await hub.aclose()

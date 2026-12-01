@@ -1,5 +1,11 @@
 # 更新日志（Changelog）
 
+## v2.3.1 (2026-12-02)
+- **豆包语音合成 3.0 适配与测活**：`tts_service.py` 默认 V3 `X-Api-Resource-Id: seed-tts-3.0`（保留 `S_` 复刻音色自动回退 `seed-icl-2.0` 及 `model_type: 4` 作用域隔离），支持 `pitch_rate` 与 V3 单/双 Key 鉴权；`model_hub.py` 补齐 TTS 槽位真实测活。
+- **TTS 全局串行默认化与 WebUI 热生效并发配置**：新增 `TTS_MAX_CONCURRENCY`（默认 `1`），改用实例级全局信号量同时约束多段与跨会话合成；模型控制中心 TTS 槽位开放「最大并发数」与「模型版本 (`X-Api-Resource-Id`)」配置并支持热生效。
+- **WebUI 模型拉取与选择**：新增 `POST /api/providers/discover-models` 与前端搜索式模型选择器，支持按 URL + Key 拉取 OpenAI 兼容 `/models` 列表（编辑留空 Key 自动复用数据库已加密密钥），火山引擎 TTS 自动提供 3.0 推荐音色列表。
+- **在线更新器修复**：`ops/updater/host_updater.py` 修复容器短 Commit SHA 导致健康预检失败的问题，并将 `/inspect` 锁获取改为短超时等待，消除与 `/check` 连续调用时的瞬时 `409` 报错。
+
 ## v2.3.0 (2026-12-01)
 - **情感核心架构升级（Affective Core）**：
   - **双层 PAD 连续情感状态机（`mood_service.py`）**：将全局单桶情绪拆分为全局慢变心境（`mood:drift:global`，半衰期 6 小时）与分人快变情绪（`mood:user:{qq_id}`，半衰期 1.5 小时，65%/35% 融合并向全局温和溢出 25%），持久留存每人的 `last_cause` 因果与 `last_thought` 内心余温；新增低落倾诉感知（`warm_concern`）与连续恶意挤兑边界保护（`negative_streak >= 3` 切入 `cool_boundary`，防止情绪过载麻木或无底线讨好）。

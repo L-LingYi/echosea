@@ -587,7 +587,11 @@ def health(revision: str, seconds: int = 45, allow_empty_commit: bool = False) -
                 state = json.loads(response.read(8192))
             if state.get("status") == "ok":
                 reported = str(state.get("commit") or "").strip()
-                if reported == revision or (allow_empty_commit and not reported):
+                if (
+                    reported == revision
+                    or (len(reported) >= 7 and revision.startswith(reported))
+                    or (allow_empty_commit and not reported)
+                ):
                     return True
         except (OSError, ValueError):
             pass
@@ -829,7 +833,7 @@ class Handler(BaseHTTPRequestHandler):
             if cached is not None and (now_mono - float(_CHECK_CACHE.get("ts", 0.0))) < CHECK_CACHE_TTL_SECONDS:
                 self.reply(200, cached)
                 return
-            if not LOCK.acquire(blocking=False):
+            if not LOCK.acquire(timeout=10.0):
                 self.reply(409, {"error": "update_in_progress"})
                 return
             try:
@@ -869,7 +873,7 @@ class Handler(BaseHTTPRequestHandler):
             except (ValueError, TypeError, AttributeError):
                 self.reply(400, {"error": "invalid_target"})
                 return
-            if not LOCK.acquire(blocking=False):
+            if not LOCK.acquire(timeout=10.0):
                 self.reply(409, {"error": "update_in_progress"})
                 return
             try:
