@@ -55,7 +55,7 @@ from app.core.social_action_service import (
     get_social_autonomy_config,
 )
 from app.core.sticker_service import POSITIVE_REACTION_CUES, StickerService, extract_sticker_tags
-from app.core.tts_service import DoubaoTTSService, detect_voice_intent, strip_tts_emotion_tags
+from app.core.tts_service import DoubaoTTSService, detect_voice_intent, extract_quote_voice_style, strip_tts_emotion_tags
 from app.core.web_perception_service import WebPerceptionService
 from app.models.db import (
     ChatMessage, SelfLifeState,
@@ -797,13 +797,25 @@ class CompanionPipeline(BrainDeliveryMixin, BrainMediaMixin, BrainFeedbackMixin)
                 and envelope.group_id is not None
                 and msg_is_filler
                 and raw_clean
+                and not re.fullmatch(r"[?？]+", raw_clean)
                 and self.adapter.capabilities.get("set_msg_emoji_like", False)
             ):
                 att_age_s = await self.store.get_user_attention_age_seconds(envelope.group_id, envelope.sender_qq)
                 if att_age_s is not None and att_age_s <= self.gatekeeper.attention_hot_seconds:
                     if await self.store.try_acquire_emoji_like_cooldown(envelope.group_id, cooldown_seconds=90):
                         try:
-                            await self.adapter.set_msg_emoji_like(envelope.message_id, "128077")
+                            liked = await self.adapter.set_msg_emoji_like(envelope.message_id, "128077")
+                            if liked is not False:
+                                await self._record_bot_chat_messages(
+                                    session=session,
+                                    envelope=envelope,
+                                    persona=persona,
+                                    request_id=request_id,
+                                    target_id=envelope.group_id,
+                                    sent_items=[(f"[给「{envelope.display_name}」的消息贴了点赞表情 👍]", None)],
+                                    should_quote=False,
+                                    fallback_suffix="emoji_like",
+                                )
                         except Exception:
                             pass
             return {"handled": decision.action, "request_id": request_id, "decision": decision.model_dump()}
@@ -820,13 +832,19 @@ class CompanionPipeline(BrainDeliveryMixin, BrainMediaMixin, BrainFeedbackMixin)
         voice_intent = detect_voice_intent(envelope.raw_text, has_reply_quote=bool(envelope.expanded_reply_text))
         quoted_text = envelope.quoted_text or envelope.expanded_reply_text
         if voice_intent == "read_quote" and quoted_text and self.tts_service is not None:
+            quote_style = extract_quote_voice_style(envelope.raw_text)
+            tts_input_text = (
+                f"[{quote_style}]{quoted_text}"
+                if quote_style and not quoted_text.lstrip().startswith("[")
+                else quoted_text
+            )
             tts_res, sent_items, _last_out = await self._synthesize_and_deliver_voice(
                 session=session,
                 envelope=envelope,
                 persona=persona,
                 request_id=request_id,
                 target_id=target_id,
-                text=quoted_text,
+                text=tts_input_text,
                 intent="read_quote",
             )
             if sent_items:

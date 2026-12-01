@@ -205,3 +205,20 @@ async def test_tts_emotional_cues_forwarded_and_http_client_reused(db_session):
     assert c1 is c2
     await tts.aclose()
     assert tts._http_client is None
+
+
+def test_voice_intent_typo_and_read_quote_style_extraction():
+    from app.core.tts_service import detect_voice_intent, extract_quote_voice_style
+
+    # Common IME typo & demonstrative triggers
+    assert detect_voice_intent("用语言说牛逼我不活了") == "answer_voice"
+    assert detect_voice_intent("念这个 眼睛的面积小于湖") == "answer_voice"
+    assert detect_voice_intent("读这首诗") == "answer_voice"
+    assert detect_voice_intent("念这个", has_reply_quote=True) == "read_quote"
+    assert detect_voice_intent("用语言读一下", has_reply_quote=True) == "read_quote"
+
+    # Style cue extraction for read_quote
+    assert "感情" in (extract_quote_voice_style("有感情的朗读一下") or "")
+    assert extract_quote_voice_style("温柔地读一遍") == "温柔"
+    assert extract_quote_voice_style("用委屈的语气念一下") == "委屈"
+    assert extract_quote_voice_style("用语音") is None
