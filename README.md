@@ -106,3 +106,9 @@ docker compose --profile https --profile backup --profile search up -d --build
 pip install -r requirements.txt
 PYTHONPATH=backend python3 -m pytest -v
 ```
+
+## 开源许可
+
+EchoSea 的原创代码和随附文档采用 [MIT 许可证](LICENSE)。你可以使用、修改、分发，也可以将修改版用于商业服务并保留源码。复制或分发本软件或其实质性部分时，请保留版权声明和 MIT 许可全文。
+
+第三方组件遵循各自的许可证。通过图库预设或自定义来源导入的表情包、图片及数据集，其使用与再分发权限以原作者或数据源的授权为准。
