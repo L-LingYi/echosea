@@ -151,3 +151,57 @@ async def test_tts_concurrent_multi_segment_synthesis_preserves_order(db_session
     ]
     assert res["segments"][0]["cleaned_text"].startswith("第一段")
     assert res["segments"][-1]["cleaned_text"].endswith("完全不会乱。")
+
+
+def test_extract_inline_voice_cues_and_prosody_punctuation():
+    from app.core.tts_service import (
+        build_v3_context_text,
+        clean_text_for_tts,
+        extract_inline_voice_cues,
+    )
+
+    raw = "（轻笑）诶不是\n你今天怎么这么会说话...（小声）说吧想干嘛"
+    cues = extract_inline_voice_cues(raw)
+    assert len(cues) == 2
+    assert any("轻笑" in c for c in cues)
+    assert any("小声" in c for c in cues)
+
+    cleaned = clean_text_for_tts(raw)
+    assert "轻笑" not in cleaned and "小声" not in cleaned
+    assert "诶不是，你今天怎么这么会说话……说吧想干嘛" == cleaned
+
+    ctx_dm = build_v3_context_text([], emotion="neutral", scene="private", inline_cues=cues)
+    assert "私聊" in ctx_dm and "轻笑" in ctx_dm
+    ctx_grp = build_v3_context_text([], emotion="neutral", scene="group")
+    assert "群聊" in ctx_grp or "随口" in ctx_grp
+
+
+@pytest.mark.asyncio
+async def test_tts_emotional_cues_forwarded_and_http_client_reused(db_session):
+    captured: list[tuple[str, dict, float]] = []
+
+    async def fake_synth(cleaned_text: str, voice_cfg: dict, speed: float):
+        captured.append((cleaned_text, dict(voice_cfg), speed))
+        return b"FAKE_MP3", 2.8
+
+    tts = DoubaoTTSService(master_key="test-master-key", synthesizer=fake_synth)
+    res = await tts.synthesize_segments_and_record(
+        session=db_session,
+        scene="private",
+        target_id=2445955246,
+        text="（轻笑）行吧行吧...看在你这么诚恳的份上",
+        intent="answer_voice",
+        emotion="neutral",
+        request_id="req_emo_cues",
+    )
+    assert res["ok"] is True
+    assert len(captured) == 1
+    assert captured[0][0] == "行吧行吧……看在你这么诚恳的份上"
+    assert "轻笑" in captured[0][1]["context_text"]
+    assert "私聊" in captured[0][1]["context_text"]
+
+    c1 = tts._get_http_client()
+    c2 = tts._get_http_client()
+    assert c1 is c2
+    await tts.aclose()
+    assert tts._http_client is None

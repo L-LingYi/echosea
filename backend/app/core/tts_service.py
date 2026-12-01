@@ -71,6 +71,55 @@ _STYLE_SPEED_GROUPS: list[tuple[tuple[str, ...], float]] = [
 ]
 
 TTS_EMOTION_TAG_RE = re.compile(r"\[([^\[\]]{1,48})\]")
+INLINE_PAREN_CUE_RE = re.compile(r"[（(]([^）)]{1,24})[）)]")
+
+_INLINE_VOICE_CUE_RULES: list[tuple[tuple[str, ...], str]] = [
+    (("轻笑", "偷笑", "笑出声", "憋笑", "坏笑", "噗", "笑"), "句中自然带出一点轻笑的气息与笑意"),
+    (("叹气", "叹息", "轻叹", "呼气"), "句间带一点轻轻的叹息感与呼吸停顿"),
+    (("小声", "压低声音", "耳语", "悄悄", "凑近", "嘀咕"), "声音压低放轻，像凑近耳边小声说话"),
+    (("委屈", "撇嘴", "吸鼻子", "哽咽", "哭腔"), "尾音略微发软带一点委屈撒娇的鼻音"),
+    (("打哈欠", "犯困", "迷糊", "慵懒"), "带一点慵懒松弛的呼吸感和慢半拍节奏"),
+    (("深吸一口气", "顿了顿", "停顿"), "起句前先有自然吸气停顿，节奏张弛有度"),
+    (("傲娇", "哼", "白眼", "翻白眼", "嗔怪"), "语气带一点小傲娇和嘴硬心软的尾音微扬"),
+    (("害羞", "脸红", "支吾"), "语速微颤略带害羞停顿，声音柔和"),
+]
+
+
+def extract_inline_voice_cues(text: str) -> list[str]:
+    """Extract micro-expression voice cues from parenthetical stage directions before cleaning strips them."""
+    if not text:
+        return []
+    cues: list[str] = []
+    for m in INLINE_PAREN_CUE_RE.finditer(text):
+        inner = m.group(1).strip()
+        if not inner:
+            continue
+        for kws, cue_desc in _INLINE_VOICE_CUE_RULES:
+            if any(k in inner for k in kws):
+                if cue_desc not in cues:
+                    cues.append(cue_desc)
+                break
+    return cues[:2]
+
+
+def normalize_prosody_punctuation(text: str) -> str:
+    """Preserve natural breath pauses: turn bare newlines into commas and normalize ellipses for Doubao V3."""
+    if not text:
+        return ""
+    lines = [ln.strip() for ln in text.replace("\r\n", "\n").replace("\r", "\n").split("\n")]
+    lines = [ln for ln in lines if ln]
+    if len(lines) > 1:
+        joined_parts: list[str] = []
+        for idx, ln in enumerate(lines):
+            if idx < len(lines) - 1 and not ln.endswith(("。", "！", "？", "!", "?", "；", ";", "，", ",", "…", "—", "：", ":")):
+                joined_parts.append(ln + "，")
+            else:
+                joined_parts.append(ln)
+        out = "".join(joined_parts)
+    else:
+        out = lines[0] if lines else ""
+    out = re.sub(r"\.{3,}|。{3,}", "……", out)
+    return out
 
 URL_RE = re.compile(r"https?://\S+")
 PAREN_ACTION_RE = re.compile(r"[（(][^）)]{1,24}[）)]|\[[^\]]{1,24}\]")
@@ -256,8 +305,10 @@ def build_v3_context_text(
     intent: str = "answer_voice",
     segment_index: int = 0,
     segment_count: int = 1,
+    scene: str = "",
+    inline_cues: list[str] | None = None,
 ) -> str:
-    """Build a cohesive V3 context_texts instruction across 1..N tags and multi-segment continuation."""
+    """Build a cohesive V3 context_texts instruction across 1..N tags, scene tone, inline cues, and continuation."""
     dedup_tags: list[str] = []
     for t in tags:
         clean_t = (t or "").strip()
@@ -266,8 +317,8 @@ def build_v3_context_text(
 
     if len(dedup_tags) >= 2:
         base = (
-            f"整段自然连贯演绎，情绪随句意层层推进：{' → '.join(dedup_tags)}；"
-            "注意呼吸气口、句间停顿与轻重音起伏，像真人自然说话不要播音腔"
+            f"整段自然连贯演绎，情绪随句意明显转折推进：{' → '.join(dedup_tags)}；"
+            "前半段与后半段在语调高低、气口停顿和笑意力道上做出清晰反差，像真人发语音聊天不要播音腔"
         )
     elif len(dedup_tags) == 1:
         base = resolve_v3_context_text(dedup_tags[0], emotion=emotion)
@@ -277,10 +328,23 @@ def build_v3_context_text(
         else:
             base = resolve_v3_context_text(None, emotion=emotion)
 
+    if not base:
+        if scene == "private":
+            base = "像平时跟亲近的熟人发私聊语音一样，声音贴耳亲切、松弛自然，带真实呼吸气口和轻微尾音起伏，不要播音腔"
+        elif scene == "group":
+            base = "像熟人群友按住手机随口发语音聊天一样，语气鲜活松弛、带真实气口与停顿起伏，不要机械念稿"
+        else:
+            base = "像真人随口发语音聊天一样松弛自然，注意呼吸停顿和轻重音起伏，不要播音腔"
+    elif scene == "private" and intent != "read_quote" and "私聊" not in base and "贴耳" not in base:
+        base = f"{base}，私聊近场语感更柔和亲切"
+
+    extra_cues = [c.strip() for c in (inline_cues or []) if c and c.strip()]
+    if extra_cues:
+        base = f"{base}；{'，'.join(extra_cues[:2])}"
+
     if segment_count > 1 and segment_index > 0 and base:
         base = f"{base}；紧接上一段情绪与语流自然续说，保持一致的声线张力与节奏连贯，不要生硬重新起调"
     return base
-
 
 def strip_tts_emotion_tags(text: str) -> str:
     """Remove inline [emotion/style] tags while keeping normal text clean for display or fallback."""
@@ -319,14 +383,14 @@ def parse_tts_emotion_segments(text: str, default_emotion: str = "neutral") -> l
 
 
 def clean_text_for_tts(text: str) -> str:
-    """Strip emotion tags, Markdown, links, and parenthetical stage directions before voice synthesis."""
-    cleaned = strip_tts_emotion_tags(text)
+    """Strip emotion tags, Markdown, links, and parenthetical stage directions while preserving breath pauses."""
+    cleaned = normalize_prosody_punctuation(text)
+    cleaned = strip_tts_emotion_tags(cleaned)
     cleaned = URL_RE.sub("", cleaned)
     cleaned = PAREN_ACTION_RE.sub("", cleaned)
     cleaned = MD_RE.sub("", cleaned)
-    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    cleaned = re.sub(r"[ \t]+", " ", cleaned).strip()
     return cleaned
-
 
 _MP3_BITRATES_V1_L3 = (0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0)
 _MP3_BITRATES_V2_L3 = (0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0)
@@ -459,6 +523,20 @@ class DoubaoTTSService:
         self._synthesizer = synthesizer
         self.daily_char_limit = int(daily_char_limit)
         self.timezone_name = timezone_name
+        self._http_client: httpx.AsyncClient | None = None
+
+    def _get_http_client(self) -> httpx.AsyncClient:
+        if self._http_client is None or self._http_client.is_closed:
+            self._http_client = httpx.AsyncClient(
+                timeout=20.0,
+                limits=httpx.Limits(max_connections=8, max_keepalive_connections=4, keepalive_expiry=60.0),
+            )
+        return self._http_client
+
+    async def aclose(self) -> None:
+        if self._http_client is not None and not self._http_client.is_closed:
+            await self._http_client.aclose()
+        self._http_client = None
 
     async def get_today_synthesized_chars(self, session: AsyncSession) -> int:
         tz = resolve_timezone(self.timezone_name)
@@ -496,7 +574,13 @@ class DoubaoTTSService:
         context_text = (
             context_text_override
             if context_text_override is not None
-            else resolve_v3_context_text(resolved_tag, emotion=emotion)
+            else build_v3_context_text(
+                [resolved_tag] if resolved_tag else [],
+                emotion=emotion,
+                intent=intent,
+                scene=scene,
+                inline_cues=extract_inline_voice_cues(text),
+            )
         )
         display_fallback = strip_tts_emotion_tags(text) or text
         cleaned = clean_text_for_tts(text)
@@ -572,7 +656,7 @@ class DoubaoTTSService:
             else:
                 assert provider is not None
                 token = decrypt_secret(provider.api_key_enc, self.master_key)
-                audio_bytes, actual_duration = await self._call_doubao_api(provider, token, cleaned, v1_emotion, speed, context_text=context_text)
+                audio_bytes, actual_duration = await self._call_doubao_api(provider, token, cleaned, v1_emotion, speed, context_text=context_text, http_client=self._get_http_client())
             if provider is not None:
                 provider.last_health_status = "healthy"
                 provider.last_health_ms = int((time.perf_counter() - t0) * 1000)
@@ -665,6 +749,7 @@ class DoubaoTTSService:
         whole_max_chars = max_chars_for_tts(self.max_duration_seconds, whole_speed)
 
         # Whole-passage-first: keep everything in ONE cohesive synthesis unless exceeding single-voice limit
+        whole_inline_cues = extract_inline_voice_cues(text)
         if len(cleaned) <= whole_max_chars:
             whole_context = build_v3_context_text(
                 all_tags,
@@ -672,6 +757,8 @@ class DoubaoTTSService:
                 intent=intent,
                 segment_index=0,
                 segment_count=1,
+                scene=scene,
+                inline_cues=whole_inline_cues,
             )
             tag_label = "→".join(all_tags)[:32] if all_tags else None
             res = await self.synthesize_and_record(
@@ -859,6 +946,8 @@ class DoubaoTTSService:
                     intent=intent,
                     segment_index=idx,
                     segment_count=total_segs,
+                    scene=scene,
+                    inline_cues=extract_inline_voice_cues(chunk) or whole_inline_cues,
                 )
                 seg_speed = resolve_style_speed(chunk_tags[0] if chunk_tags else None, emotion=emotion)
                 seg_label = "→".join(chunk_tags)[:32] if chunk_tags else None
@@ -888,7 +977,7 @@ class DoubaoTTSService:
                         else:
                             assert provider is not None
                             audio_bytes, actual_dur = await self._call_doubao_api(
-                                provider, token, seg_cleaned, v1_emo, seg_speed, context_text=seg_context
+                                provider, token, seg_cleaned, v1_emo, seg_speed, context_text=seg_context, http_client=self._get_http_client()
                             )
                         elapsed_ms = int((time.perf_counter() - t0) * 1000)
                         hard_limit = max(self.max_duration_seconds, 58.0) if self._synthesizer is None else self.max_duration_seconds
@@ -990,6 +1079,8 @@ class DoubaoTTSService:
                     intent=intent,
                     segment_index=idx,
                     segment_count=total_segs,
+                    scene=scene,
+                    inline_cues=extract_inline_voice_cues(chunk) or whole_inline_cues,
                 )
                 seg_speed = resolve_style_speed(chunk_tags[0] if chunk_tags else None, emotion=emotion)
                 seg_label = "→".join(chunk_tags)[:32] if chunk_tags else None
@@ -1058,6 +1149,7 @@ class DoubaoTTSService:
         emotion: str,
         speed: float,
         context_text: str = "",
+        http_client: httpx.AsyncClient | None = None,
     ) -> tuple[bytes, float]:
         extra = provider.extra_config or {}
         if "/api/v3/tts/" in provider.base_url:
@@ -1095,7 +1187,9 @@ class DoubaoTTSService:
                 "req_params": req_params,
             }
             audio = bytearray()
-            async with httpx.AsyncClient(timeout=provider.timeout_seconds) as client:
+            from contextlib import nullcontext
+            client_ctx = nullcontext(http_client) if http_client is not None else httpx.AsyncClient(timeout=provider.timeout_seconds)
+            async with client_ctx as client:
                 async with client.stream("POST", provider.base_url, headers=headers, json=payload) as response:
                     response.raise_for_status()
                     async for line in response.aiter_lines():
@@ -1135,7 +1229,9 @@ class DoubaoTTSService:
             },
         }
         headers = {"Authorization": f"Bearer;{api_key}", "Content-Type": "application/json"}
-        async with httpx.AsyncClient(timeout=provider.timeout_seconds) as client:
+        from contextlib import nullcontext
+        v1_ctx = nullcontext(http_client) if http_client is not None else httpx.AsyncClient(timeout=provider.timeout_seconds)
+        async with v1_ctx as client:
             resp = await client.post(provider.base_url, headers=headers, json=payload)
             resp.raise_for_status()
             data = resp.json()
