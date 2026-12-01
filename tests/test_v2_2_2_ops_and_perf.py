@@ -126,6 +126,7 @@ async def test_tts_concurrent_multi_segment_synthesis_preserves_order(db_session
         master_key="test-master-key",
         max_duration_seconds=8.0,
         max_segments=4,
+        max_concurrency=3,
         synthesizer=fake_synth,
     )
     # 3 distinct sentences exceeding 8s (~33 chars) so it enters multi-segment path
@@ -151,6 +152,84 @@ async def test_tts_concurrent_multi_segment_synthesis_preserves_order(db_session
     ]
     assert res["segments"][0]["cleaned_text"].startswith("第一段")
     assert res["segments"][-1]["cleaned_text"].endswith("完全不会乱。")
+
+
+@pytest.mark.asyncio
+async def test_tts_default_serial_and_provider_concurrency_override(db_session):
+    from app.models.db import ModelProvider
+
+    active = 0
+    peak_active = 0
+
+    async def fake_synth(text: str, meta: dict, speed: float):
+        nonlocal active, peak_active
+        active += 1
+        peak_active = max(peak_active, active)
+        await asyncio.sleep(0.03)
+        active -= 1
+        return f"audio:{text}".encode("utf-8"), 3.2
+
+    tts = DoubaoTTSService(
+        master_key="test-master-key",
+        max_duration_seconds=8.0,
+        max_segments=4,
+        synthesizer=fake_synth,
+    )
+    long_text = (
+        "[轻快]第一段测试内容比较长一点确保会触发多段切分逻辑啊。"
+        "[温柔]第二段测试内容也要足够长用来验证默认串行执行。"
+        "[偷笑]第三段测试内容收尾确认不会同时并发请求接口。"
+    )
+    res_serial = await tts.synthesize_segments_and_record(
+        session=db_session,
+        scene="group",
+        target_id=123456,
+        text=long_text,
+        intent="answer_voice",
+        emotion="happy",
+        request_id="req_serial_tts",
+    )
+    assert res_serial["ok"] is True
+    assert res_serial["segment_count"] >= 2
+    assert peak_active == 1, "Default max_concurrency=1 must serialize multi-segment synthesis"
+
+    # Cross-chat concurrent calls must also serialize when max_concurrency=1
+    peak_active = 0
+    r1, r2 = await asyncio.gather(
+        tts.synthesize_and_record(db_session, "group", 111, "第一条跨群语音消息", request_id="req_cross_1"),
+        tts.synthesize_and_record(db_session, "private", 222, "第二条私聊语音消息", request_id="req_cross_2"),
+    )
+    assert r1["ok"] is True and r2["ok"] is True
+    assert peak_active == 1, "Global semaphore must serialize concurrent synthesize_and_record calls"
+
+    # Provider extra_config.max_concurrency dynamically overrides default without restart
+    db_session.add(
+        ModelProvider(
+            slot="tts",
+            role="primary",
+            protocol="doubao_tts",
+            name="Test TTS",
+            base_url="https://openspeech.bytedance.com/api/v3/tts/unidirectional",
+            model_name="S_test",
+            api_key_enc="enc",
+            is_enabled=True,
+            extra_config={"max_concurrency": 3},
+        )
+    )
+    await db_session.flush()
+
+    peak_active = 0
+    res_override = await tts.synthesize_segments_and_record(
+        session=db_session,
+        scene="group",
+        target_id=123456,
+        text=long_text,
+        intent="answer_voice",
+        emotion="happy",
+        request_id="req_override_tts",
+    )
+    assert res_override["ok"] is True
+    assert peak_active >= 2, "Provider extra_config.max_concurrency=3 should enable parallel synthesis"
 
 
 def test_extract_inline_voice_cues_and_prosody_punctuation():

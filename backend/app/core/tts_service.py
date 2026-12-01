@@ -539,6 +539,7 @@ class DoubaoTTSService:
         master_key: str,
         max_duration_seconds: float = 45.0,
         max_segments: int = 3,
+        max_concurrency: int = 1,
         synthesizer: Callable[[str, dict[str, Any], float], Awaitable[tuple[bytes, float]]] | None = None,
         daily_char_limit: int = 5000,
         timezone_name: str = "Asia/Shanghai",
@@ -546,10 +547,27 @@ class DoubaoTTSService:
         self.master_key = master_key
         self.max_duration_seconds = max_duration_seconds
         self.max_segments = max(1, int(max_segments))
+        self.max_concurrency = max(1, min(10, int(max_concurrency)))
+        self._synth_sem_limit: int = self.max_concurrency
+        self._synth_sem: asyncio.Semaphore = asyncio.Semaphore(self._synth_sem_limit)
         self._synthesizer = synthesizer
         self.daily_char_limit = int(daily_char_limit)
         self.timezone_name = timezone_name
         self._http_client: httpx.AsyncClient | None = None
+
+    def _resolve_concurrency(self, provider: ModelProvider | None) -> tuple[asyncio.Semaphore, int]:
+        raw = (provider.extra_config or {}).get("max_concurrency") if provider is not None else None
+        limit = self.max_concurrency
+        if raw is not None:
+            try:
+                limit = int(raw)
+            except (ValueError, TypeError):
+                limit = self.max_concurrency
+        eff = max(1, min(10, limit))
+        if eff != self._synth_sem_limit:
+            self._synth_sem_limit = eff
+            self._synth_sem = asyncio.Semaphore(eff)
+        return self._synth_sem, eff
 
     def _get_http_client(self) -> httpx.AsyncClient:
         if self._http_client is None or self._http_client.is_closed:
@@ -675,14 +693,17 @@ class DoubaoTTSService:
             await session.flush()
             return {"ok": False, "delivery_id": delivery.id, "fallback_text": display_fallback, "reason": delivery.fallback_reason}
 
+        sem, _ = self._resolve_concurrency(provider)
         t0 = time.perf_counter()
         try:
-            if self._synthesizer is not None:
-                audio_bytes, actual_duration = await self._synthesizer(cleaned, {"emotion": v1_emotion, "style_tag": resolved_tag, "context_text": context_text}, speed)
-            else:
-                assert provider is not None
-                token = decrypt_secret(provider.api_key_enc, self.master_key)
-                audio_bytes, actual_duration = await self._call_doubao_api(provider, token, cleaned, v1_emotion, speed, context_text=context_text, http_client=self._get_http_client())
+            async with sem:
+                t0 = time.perf_counter()
+                if self._synthesizer is not None:
+                    audio_bytes, actual_duration = await self._synthesizer(cleaned, {"emotion": v1_emotion, "style_tag": resolved_tag, "context_text": context_text}, speed)
+                else:
+                    assert provider is not None
+                    token = decrypt_secret(provider.api_key_enc, self.master_key)
+                    audio_bytes, actual_duration = await self._call_doubao_api(provider, token, cleaned, v1_emotion, speed, context_text=context_text, http_client=self._get_http_client())
             if provider is not None:
                 provider.last_health_status = "healthy"
                 provider.last_health_ms = int((time.perf_counter() - t0) * 1000)
@@ -929,6 +950,9 @@ class DoubaoTTSService:
         is_monkeypatched = (
             getattr(self.synthesize_and_record, "__func__", None) is not DoubaoTTSService.synthesize_and_record
         )
+        provider: ModelProvider | None = None
+        sem = self._synth_sem
+        eff_concurrency = self.max_concurrency
         if total_segs > 1 and not is_monkeypatched:
             stmt = (
                 select(ModelProvider)
@@ -936,6 +960,9 @@ class DoubaoTTSService:
                 .order_by(ModelProvider.role.desc())
             )
             provider = (await session.execute(stmt)).scalars().first()
+            sem, eff_concurrency = self._resolve_concurrency(provider)
+
+        if total_segs > 1 and not is_monkeypatched and eff_concurrency > 1:
             if provider is None and self._synthesizer is None:
                 delivery = TTSDelivery(
                     request_id=request_id,
@@ -963,7 +990,6 @@ class DoubaoTTSService:
                 }
 
             token = decrypt_secret(provider.api_key_enc, self.master_key) if (self._synthesizer is None and provider is not None) else ""
-            sem = asyncio.Semaphore(3)
 
             async def _synth_one(idx: int, chunk: str, chunk_tags: list[str]) -> dict[str, Any]:
                 seg_context = build_v3_context_text(

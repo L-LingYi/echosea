@@ -176,6 +176,7 @@ def create_app(
             master_key=settings.master_encryption_key,
             max_duration_seconds=settings.tts_max_duration_seconds,
             max_segments=settings.tts_max_segments,
+            max_concurrency=settings.tts_max_concurrency,
             synthesizer=tts_synthesizer,
             daily_char_limit=settings.tts_daily_char_limit,
             timezone_name=settings.app_timezone,

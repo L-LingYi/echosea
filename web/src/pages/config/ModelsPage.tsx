@@ -45,6 +45,7 @@ const providerSchema = z.object({
   api_key: z.string().optional(),
   tts_appid: z.string().optional(),
   tts_voice_type: z.string().optional(),
+  tts_max_concurrency: z.coerce.number().int().min(1, '并发数至少为 1').max(10, '并发数最大为 10').optional(),
   timeout_seconds: z.coerce.number().int().min(3).max(180),
   rate_limit_rpm: z.coerce.number().int().min(1).max(10000),
   extra_json: z.string().optional(),
@@ -78,6 +79,7 @@ export function ModelsPage() {
       api_key: '',
       tts_appid: '',
       tts_voice_type: '',
+      tts_max_concurrency: 1,
       timeout_seconds: 30,
       rate_limit_rpm: 60,
       extra_json: '',
@@ -98,6 +100,7 @@ export function ModelsPage() {
       api_key: '',
       tts_appid: '',
       tts_voice_type: '',
+      tts_max_concurrency: 1,
       timeout_seconds: 30,
       rate_limit_rpm: 60,
       extra_json: '',
@@ -111,8 +114,11 @@ export function ModelsPage() {
     const extra = { ...(p.extra_config || {}) };
     const appid = typeof extra.appid === 'string' ? extra.appid : '';
     const voice = typeof extra.voice_type === 'string' ? extra.voice_type : '';
+    const rawConc = Number(extra.max_concurrency);
+    const ttsMaxConc = Number.isInteger(rawConc) && rawConc >= 1 && rawConc <= 10 ? rawConc : 1;
     delete extra.appid;
     delete extra.voice_type;
+    delete extra.max_concurrency;
     const remJson = Object.keys(extra).length ? JSON.stringify(extra, null, 2) : '';
     setJsonOpen(Boolean(remJson));
     form.reset({
@@ -125,6 +131,7 @@ export function ModelsPage() {
       api_key: '',
       tts_appid: appid,
       tts_voice_type: voice,
+      tts_max_concurrency: ttsMaxConc,
       timeout_seconds: p.timeout_seconds,
       rate_limit_rpm: p.rate_limit_rpm,
       extra_json: remJson,
@@ -140,6 +147,10 @@ export function ModelsPage() {
       }
       if (values.tts_appid?.trim()) extraObj.appid = values.tts_appid.trim();
       if (values.tts_voice_type?.trim()) extraObj.voice_type = values.tts_voice_type.trim();
+      if (values.slot === 'tts') {
+        const conc = Math.max(1, Math.min(10, Math.floor(Number(values.tts_max_concurrency) || 1)));
+        extraObj.max_concurrency = conc;
+      }
 
       const body: Record<string, unknown> = {
         slot: values.slot,
@@ -307,6 +318,11 @@ export function ModelsPage() {
 
                           <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
                             <Badge variant="info">{PROTO_LABELS[p.protocol] || p.protocol}</Badge>
+                            {p.slot === 'tts' && (
+                              <Badge variant="neutral">
+                                并发 {Number(p.extra_config?.max_concurrency) >= 2 ? Number(p.extra_config?.max_concurrency) : '1（串行）'}
+                              </Badge>
+                            )}
                             <code className="rounded bg-black/5 dark:bg-white/8 px-1.5 py-0.5 text-[var(--text-muted)]">
                               {p.api_key_masked || '(空密钥)'}
                             </code>
@@ -440,6 +456,15 @@ export function ModelsPage() {
               <Field label="默认音色 (voice_type)">
                 <Input {...form.register('tts_voice_type')} placeholder="zh_female_..." />
               </Field>
+              <div className="col-span-2">
+                <Field
+                  label="最大并发数 (max_concurrency)"
+                  hint="默认 1（全局串行，避免火山引擎/复刻音色并发超限或浪费费用）；购买高并发套餐后可调至 2–10，保存后立即生效"
+                  error={form.formState.errors.tts_max_concurrency?.message}
+                >
+                  <Input type="number" min={1} max={10} {...form.register('tts_max_concurrency')} />
+                </Field>
+              </div>
             </div>
           )}
 
