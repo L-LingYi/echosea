@@ -38,29 +38,38 @@ EMOTION_SPEED_MAP = {
 }
 
 EMOTION_CONTEXT_MAP = {
-    "excited": "用兴奋激动、语速略快的语气说",
-    "happy": "用轻快开心、带点笑意的语气说",
-    "happy_excited": "用非常开心雀跃、带笑意的语气说",
-    "playful": "用俏皮调侃、轻松活络的语气说",
-    "sweet": "用温柔亲切、自然带笑的语气说",
-    "tsundere_pout": "用一点小傲娇、嘴硬心软的语气说",
-    "relaxed": "用轻松随和、像平时聊天的语气说",
-    "sleepy": "用慵懒轻柔、稍微慢一点的语气说",
-    "sad": "用低落委屈、轻声慢语的语气说",
-    "angry": "用有点气鼓鼓、带点吐槽感的语气说",
+    "excited": "用兴奋激动、语调上扬且有感染力的语气说，重音清晰、自然流畅，不要播音腔",
+    "happy": "用轻快开心、嘴角带笑意的语气自然说出来，像熟人聊天一样松弛灵动",
+    "happy_excited": "用非常开心雀跃、眉飞色舞带笑意的语气说，语气明快有活力",
+    "playful": "用俏皮调侃、轻松活络带点小坏笑的语气说，语调有起伏、像朋友打趣",
+    "sweet": "用温柔亲切、自然带笑的语气说，声音柔软有温度，不要机械念稿",
+    "tsundere_pout": "用一点小傲娇、嘴硬心软带点嗔怪的语气说，尾音微扬自然娇俏",
+    "relaxed": "用轻松随和、像平时跟熟人聊天的语气自然说，呼吸停顿真实松弛",
+    "sleepy": "用慵懒轻柔、语速舒缓带一点鼻音和呼吸感的语气慢悠悠地说",
+    "sad": "用低落委屈、轻声慢语带一点克制叹息感的语气说，句间微停、柔和真挚",
+    "angry": "用有点气鼓鼓、带点炸毛吐槽感的语气说，语势干脆利落但不生硬",
     "neutral": "",
 }
 
 _V1_EMOTION_KEYWORDS: list[tuple[tuple[str, ...], str]] = [
-    (("兴奋", "激动", "热血", "燃", "惊喜", "惊叹"), "excited"),
-    (("开心", "高兴", "偷笑", "轻快", "俏皮", "调侃", "笑", "欢快", "打趣", "得意", "撒娇", "害羞"), "happy"),
-    (("委屈", "难过", "伤心", "失落", "叹气", "心疼", "低落", "哭"), "sad"),
-    (("生气", "气鼓鼓", "愤怒", "无语", "吐槽", "嫌弃", "傲娇", "怒"), "angry"),
-    (("困", "慵懒", "迷糊", "慢", "犯困"), "sleepy"),
-    (("温柔", "轻松", "平静", "随和", "安慰", "软", "乖"), "relaxed"),
+    (("兴奋", "激动", "热血", "燃", "惊喜", "惊叹", "豪迈", "激昂", "铿锵", "慷慨", "磅礴", "豪放", "昂扬", "抑扬顿挫"), "excited"),
+    (("开心", "高兴", "偷笑", "轻快", "俏皮", "调侃", "笑", "欢快", "打趣", "得意", "撒娇", "害羞", "雀跃", "活泼", "顽皮", "坏笑", "炫耀"), "happy"),
+    (("委屈", "难过", "伤心", "失落", "叹气", "叹息", "心疼", "低落", "哭", "哽咽", "惆怅", "遗憾", "悲伤", "苍凉"), "sad"),
+    (("生气", "气鼓鼓", "愤怒", "无语", "吐槽", "嫌弃", "傲娇", "怒", "炸毛", "嘴硬", "嗔怪"), "angry"),
+    (("困", "慵懒", "迷糊", "犯困", "慢悠悠", "放缓", "放慢", "慢"), "sleepy"),
+    (("温柔", "轻柔", "柔和", "轻声", "低语", "耳语", "呢喃", "娓娓", "深情", "抒情", "治愈", "温暖", "轻松", "平静", "随和", "安慰", "软", "乖", "柔", "沉静", "神秘", "悄悄", "感慨", "认真", "诚恳"), "relaxed"),
 ]
 
-TTS_EMOTION_TAG_RE = re.compile(r"\[([^\[\]]{1,24})\]")
+_STYLE_SPEED_GROUPS: list[tuple[tuple[str, ...], float]] = [
+    (("放缓", "放慢", "慢一点", "慢悠悠", "低语", "耳语", "呢喃", "委屈", "难过", "伤心", "失落", "叹气", "叹息", "心疼", "低落", "哭", "哽咽", "惆怅", "遗憾", "悲伤", "苍凉", "困", "慵懒", "迷糊", "犯困"), 0.90),
+    (("轻柔", "温柔", "柔和", "轻声", "娓娓", "深情", "抒情", "治愈", "温暖", "安慰", "柔", "软", "乖", "沉静", "神秘", "悄悄", "感慨", "认真", "诚恳"), 0.93),
+    (("兴奋", "激动", "热血", "燃", "惊喜", "惊叹", "雀跃"), 1.10),
+    (("豪迈", "激昂", "铿锵", "慷慨", "磅礴", "豪放", "昂扬", "抑扬顿挫"), 1.03),
+    (("开心", "高兴", "偷笑", "轻快", "俏皮", "调侃", "欢快", "打趣", "得意", "撒娇", "害羞", "活泼", "顽皮", "坏笑", "炫耀", "笑"), 1.06),
+    (("生气", "气鼓鼓", "愤怒", "无语", "吐槽", "嫌弃", "傲娇", "怒", "炸毛", "嘴硬", "急", "嗔怪"), 1.07),
+]
+
+TTS_EMOTION_TAG_RE = re.compile(r"\[([^\[\]]{1,48})\]")
 
 URL_RE = re.compile(r"https?://\S+")
 PAREN_ACTION_RE = re.compile(r"[（(][^）)]{1,24}[）)]|\[[^\]]{1,24}\]")
@@ -131,15 +140,74 @@ def resolve_v1_emotion(tag_or_mood: str | None, fallback: str = "neutral") -> st
     return fb if fb in ("excited", "happy", "relaxed", "neutral", "sleepy", "sad", "angry") else "neutral"
 
 
+def resolve_style_speed(style_tag: str | None, emotion: str = "neutral") -> float:
+    """Resolve fine-grained speech speed from a Chinese style tag or canonical mood."""
+    raw = (style_tag or "").strip()
+    if raw:
+        low = raw.lower()
+        if low in EMOTION_SPEED_MAP:
+            return EMOTION_SPEED_MAP[low]
+        for kws, speed in _STYLE_SPEED_GROUPS:
+            if any(k in raw for k in kws):
+                return speed
+        return 1.0
+    return EMOTION_SPEED_MAP.get((emotion or "neutral").strip().lower(), 1.0)
+
+
 def resolve_v3_context_text(style_tag: str | None, emotion: str = "neutral") -> str:
     """Build a natural-language Chinese context_texts instruction for Doubao V3 / Seed-ICL 2.0."""
     tag = (style_tag or "").strip()
     if tag and tag.lower() not in EMOTION_CONTEXT_MAP:
-        if any(k in tag for k in ("语气", "口吻", "声线", "风格")):
-            return tag
-        return f"用「{tag}」的语气自然说出来"
+        if len(tag) >= 10 or any(k in tag for k in ("语气", "口吻", "声线", "风格")):
+            if any(k in tag for k in ("自然", "呼吸", "停顿", "播音")):
+                return tag
+            return f"{tag}，注意自然呼吸与停顿，不要播音腔"
+        v1 = resolve_v1_emotion(tag, fallback="neutral")
+        if any(k in tag for k in ("豪迈", "激昂", "铿锵", "慷慨", "磅礴", "豪放", "昂扬", "抑扬顿挫")):
+            return f"用「{tag}」的语气演绎，抑扬顿挫、重音饱满、句间气口自然停顿"
+        if v1 in ("sleepy", "relaxed") or any(k in tag for k in ("轻柔", "温柔", "放缓", "放慢", "轻声", "低语", "耳语", "呢喃")):
+            return f"用「{tag}」的语气说出来，语速舒缓、气息轻柔、尾音放软，不要播音腔"
+        if v1 == "sad":
+            return f"用「{tag}」的语气说出来，轻声略慢带一点呼吸停顿、柔和克制"
+        if v1 == "angry":
+            return f"用「{tag}」的语气说出来，语势干脆带点吐槽感，像熟人斗嘴"
+        if v1 in ("happy", "excited"):
+            return f"用「{tag}」的语气自然说出来，语调灵动带笑意、像熟人自然聊天"
+        return f"用「{tag}」的语气自然说出来，语调自然有呼吸感，不要播音腔"
     key = (tag or emotion or "neutral").strip().lower()
     return EMOTION_CONTEXT_MAP.get(key, "")
+
+
+def build_v3_context_text(
+    tags: list[str],
+    emotion: str = "neutral",
+    intent: str = "answer_voice",
+    segment_index: int = 0,
+    segment_count: int = 1,
+) -> str:
+    """Build a cohesive V3 context_texts instruction across 1..N tags and multi-segment continuation."""
+    dedup_tags: list[str] = []
+    for t in tags:
+        clean_t = (t or "").strip()
+        if clean_t and (not dedup_tags or dedup_tags[-1] != clean_t):
+            dedup_tags.append(clean_t)
+
+    if len(dedup_tags) >= 2:
+        base = (
+            f"整段自然连贯演绎，情绪随句意层层推进：{' → '.join(dedup_tags)}；"
+            "注意呼吸气口、句间停顿与轻重音起伏，像真人自然说话不要播音腔"
+        )
+    elif len(dedup_tags) == 1:
+        base = resolve_v3_context_text(dedup_tags[0], emotion=emotion)
+    else:
+        if intent == "read_quote" and (emotion or "neutral").strip().lower() == "neutral":
+            base = "用自然饱满、有呼吸感与抑扬顿挫的语气朗读，注意句间停顿和轻重音变化，不要机械念稿"
+        else:
+            base = resolve_v3_context_text(None, emotion=emotion)
+
+    if segment_count > 1 and segment_index > 0 and base:
+        base = f"{base}；紧接上一段情绪与语流自然续说，保持一致的声线张力与节奏连贯，不要生硬重新起调"
+    return base
 
 
 def strip_tts_emotion_tags(text: str) -> str:
@@ -179,12 +247,70 @@ def parse_tts_emotion_segments(text: str, default_emotion: str = "neutral") -> l
 
 
 def clean_text_for_tts(text: str) -> str:
-    """Strip Markdown, links, and parenthetical stage directions before voice synthesis."""
-    cleaned = URL_RE.sub("", text)
+    """Strip emotion tags, Markdown, links, and parenthetical stage directions before voice synthesis."""
+    cleaned = strip_tts_emotion_tags(text)
+    cleaned = URL_RE.sub("", cleaned)
     cleaned = PAREN_ACTION_RE.sub("", cleaned)
     cleaned = MD_RE.sub("", cleaned)
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
     return cleaned
+
+
+_MP3_BITRATES_V1_L3 = (0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0)
+_MP3_BITRATES_V2_L3 = (0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0)
+_MP3_SAMPLE_RATES = {
+    3: (44100, 48000, 32000),  # MPEG1
+    2: (22050, 24000, 16000),  # MPEG2
+    0: (11025, 12000, 8000),   # MPEG2.5
+}
+
+
+def estimate_mp3_duration_seconds(data: bytes) -> float | None:
+    """Walk MPEG Layer III frame headers in pure Python to measure actual MP3 duration."""
+    if not data or len(data) < 4:
+        return None
+    pos = 0
+    if data[:3] == b"ID3" and len(data) >= 10:
+        tag_size = (
+            ((data[6] & 0x7F) << 21)
+            | ((data[7] & 0x7F) << 14)
+            | ((data[8] & 0x7F) << 7)
+            | (data[9] & 0x7F)
+        )
+        pos = 10 + tag_size
+
+    total_sec = 0.0
+    frames = 0
+    n = len(data)
+    while pos + 4 <= n:
+        if data[pos] != 0xFF or (data[pos + 1] & 0xE0) != 0xE0:
+            pos += 1
+            continue
+        b1, b2 = data[pos + 1], data[pos + 2]
+        version_id = (b1 >> 3) & 0x03
+        layer = (b1 >> 1) & 0x03
+        bitrate_idx = (b2 >> 4) & 0x0F
+        sr_idx = (b2 >> 2) & 0x03
+        padding = (b2 >> 1) & 0x01
+        if version_id == 1 or layer != 1 or bitrate_idx in (0, 15) or sr_idx == 3:
+            pos += 1
+            continue
+        sr = _MP3_SAMPLE_RATES[version_id][sr_idx]
+        if version_id == 3:
+            bitrate = _MP3_BITRATES_V1_L3[bitrate_idx] * 1000
+            samples_per_frame = 1152
+            frame_len = (144 * bitrate) // sr + padding
+        else:
+            bitrate = _MP3_BITRATES_V2_L3[bitrate_idx] * 1000
+            samples_per_frame = 576
+            frame_len = (72 * bitrate) // sr + padding
+        if frame_len < 4 or pos + frame_len > n:
+            break
+        total_sec += samples_per_frame / sr
+        frames += 1
+        pos += frame_len
+
+    return round(total_sec, 2) if frames > 0 else None
 
 
 def max_chars_for_tts(max_duration_seconds: float, speed: float) -> int:
@@ -286,6 +412,8 @@ class DoubaoTTSService:
         emotion: str = "neutral",
         request_id: str | None = None,
         style_tag: str | None = None,
+        context_text_override: str | None = None,
+        speed_override: float | None = None,
     ) -> dict[str, Any]:
         resolved_tag = (style_tag or "").strip() or None
         if resolved_tag is None:
@@ -293,10 +421,18 @@ class DoubaoTTSService:
             if parsed and parsed[0][0]:
                 resolved_tag = parsed[0][0]
         v1_emotion = resolve_v1_emotion(resolved_tag or emotion, fallback=emotion)
-        context_text = resolve_v3_context_text(resolved_tag, emotion=emotion)
+        context_text = (
+            context_text_override
+            if context_text_override is not None
+            else resolve_v3_context_text(resolved_tag, emotion=emotion)
+        )
         display_fallback = strip_tts_emotion_tags(text) or text
         cleaned = clean_text_for_tts(text)
-        speed = EMOTION_SPEED_MAP.get((resolved_tag or "").lower(), EMOTION_SPEED_MAP.get(v1_emotion, EMOTION_SPEED_MAP.get(emotion, 1.0)))
+        speed = (
+            float(speed_override)
+            if speed_override is not None
+            else resolve_style_speed(resolved_tag, emotion=emotion)
+        )
         est_duration = round(max(1.0, len(cleaned) / (4.2 * speed)), 2)
         recorded_emotion = (resolved_tag or emotion or "neutral")[:32]
 
@@ -370,7 +506,8 @@ class DoubaoTTSService:
                 provider.last_health_ms = int((time.perf_counter() - t0) * 1000)
                 provider.last_checked_at = datetime.now(timezone.utc)
 
-            if actual_duration > self.max_duration_seconds:
+            hard_limit = max(self.max_duration_seconds, 58.0) if self._synthesizer is None else self.max_duration_seconds
+            if actual_duration > hard_limit:
                 delivery.synthesis_status = "fallback_text"
                 delivery.onebot_status = "skipped"
                 delivery.status = "fallback_text"
@@ -432,48 +569,108 @@ class DoubaoTTSService:
             return {**res, "segments": [], "segment_count": 0}
 
         tagged_parts = parse_tts_emotion_segments(text, default_emotion=emotion)
-        speed = EMOTION_SPEED_MAP.get(emotion, 1.0)
-        chunk_max_chars = max_chars_for_tts(self.max_duration_seconds, speed)
-
-        tagged_chunks: list[tuple[str | None, str]] = []
+        clean_parts: list[tuple[str | None, str]] = []
+        last_seen_tag: str | None = None
         for seg_tag, seg_raw in tagged_parts:
             seg_clean = clean_text_for_tts(seg_raw)
             if not seg_clean:
                 continue
-            seg_v1 = resolve_v1_emotion(seg_tag or emotion, fallback=emotion)
-            seg_speed = EMOTION_SPEED_MAP.get(seg_v1, speed)
-            seg_max_chars = max_chars_for_tts(self.max_duration_seconds, seg_speed)
-            for sub in split_text_for_tts(seg_clean, seg_max_chars):
-                tagged_chunks.append((seg_tag, sub))
+            eff_tag = seg_tag or last_seen_tag
+            if seg_tag:
+                last_seen_tag = seg_tag
+            clean_parts.append((eff_tag, seg_clean))
 
-        # If explicit multi-tag splits slightly exceed max_segments, coalesce trailing same-budget chunks cleanly
-        if len(tagged_parts) > 1 and len(tagged_chunks) > self.max_segments:
-            merged: list[tuple[str | None, str]] = []
-            for t_tag, t_txt in tagged_chunks:
-                if len(merged) >= self.max_segments and len(merged[-1][1]) + len(t_txt) <= chunk_max_chars:
-                    merged[-1] = (merged[-1][0], f"{merged[-1][1]} {t_txt}".strip())
-                else:
-                    merged.append((t_tag, t_txt))
-            tagged_chunks = merged
+        all_tags: list[str] = []
+        for p_tag, _ in clean_parts:
+            if p_tag and (not all_tags or all_tags[-1] != p_tag):
+                all_tags.append(p_tag)
 
-        chunks = [c for _, c in tagged_chunks]
-        if len(tagged_chunks) <= 1:
-            single_tag = tagged_chunks[0][0] if tagged_chunks else None
+        total_part_chars = sum(len(p_txt) for _, p_txt in clean_parts) or 1
+        whole_speed = round(
+            sum(resolve_style_speed(p_tag, emotion=emotion) * len(p_txt) for p_tag, p_txt in clean_parts) / total_part_chars,
+            3,
+        ) if clean_parts else resolve_style_speed(None, emotion=emotion)
+        whole_max_chars = max_chars_for_tts(self.max_duration_seconds, whole_speed)
+
+        # Whole-passage-first: keep everything in ONE cohesive synthesis unless exceeding single-voice limit
+        if len(cleaned) <= whole_max_chars:
+            whole_context = build_v3_context_text(
+                all_tags,
+                emotion=emotion,
+                intent=intent,
+                segment_index=0,
+                segment_count=1,
+            )
+            tag_label = "→".join(all_tags)[:32] if all_tags else None
             res = await self.synthesize_and_record(
                 session=session,
                 scene=scene,
                 target_id=target_id,
-                text=text,
+                text=cleaned,
                 intent=intent,
                 emotion=emotion,
                 request_id=request_id,
-                style_tag=single_tag,
+                style_tag=tag_label,
+                context_text_override=whole_context,
+                speed_override=whole_speed,
             )
+            if not res.get("ok"):
+                res["fallback_text"] = display_fallback
             return {
                 **res,
                 "segments": [res] if res.get("ok") else [],
                 "segment_count": 1,
+                "style_tags": all_tags,
             }
+
+        # Over-limit path: split into sentence-aligned pieces using the slowest tag speed, then pack into fewest chunks
+        split_speed = (
+            min(resolve_style_speed(p_tag, emotion=emotion) for p_tag, _ in clean_parts)
+            if clean_parts
+            else whole_speed
+        )
+        split_max_chars = max_chars_for_tts(self.max_duration_seconds, min(whole_speed, split_speed))
+
+        piece_items: list[tuple[str | None, str]] = []
+        for p_tag, p_txt in clean_parts:
+            for sent in SENTENCE_SPLIT_RE.split(p_txt):
+                sent_s = sent.strip()
+                if not sent_s:
+                    continue
+                if len(sent_s) <= split_max_chars:
+                    piece_items.append((p_tag, sent_s))
+                else:
+                    for sub in split_text_for_tts(sent_s, split_max_chars):
+                        piece_items.append((p_tag, sub))
+
+        packed_chunks: list[tuple[str, list[str]]] = []
+        cur_text = ""
+        cur_tags: list[str] = []
+        for p_tag, piece in piece_items:
+            sep = " " if (cur_text and not cur_text.endswith(("。", "！", "？", "!", "?", "；", ";", "，", ","))) else ""
+            candidate = f"{cur_text}{sep}{piece}" if cur_text else piece
+            if len(candidate) <= split_max_chars:
+                cur_text = candidate
+                if p_tag and (not cur_tags or cur_tags[-1] != p_tag):
+                    cur_tags.append(p_tag)
+            else:
+                if cur_text:
+                    packed_chunks.append((cur_text, cur_tags))
+                cur_text = piece
+                cur_tags = [p_tag] if p_tag else []
+        if cur_text:
+            packed_chunks.append((cur_text, cur_tags))
+
+        # Inherit previous chunk's trailing tag if a later chunk had no inline tag
+        prev_tail_tag: str | None = None
+        for idx, (c_txt, c_tags) in enumerate(packed_chunks):
+            if not c_tags and prev_tail_tag:
+                packed_chunks[idx] = (c_txt, [prev_tail_tag])
+            elif c_tags:
+                prev_tail_tag = c_tags[-1]
+
+        chunks = [c_txt for c_txt, _ in packed_chunks]
+        speed = whole_speed
 
         if len(chunks) > self.max_segments:
             est_total = round(max(1.0, len(cleaned) / (4.2 * speed)), 2)
@@ -543,7 +740,17 @@ class DoubaoTTSService:
                 }
 
         segments: list[dict[str, Any]] = []
-        for seg_tag, chunk in tagged_chunks:
+        total_segs = len(packed_chunks)
+        for idx, (chunk, chunk_tags) in enumerate(packed_chunks):
+            seg_context = build_v3_context_text(
+                chunk_tags,
+                emotion=emotion,
+                intent=intent,
+                segment_index=idx,
+                segment_count=total_segs,
+            )
+            seg_speed = resolve_style_speed(chunk_tags[0] if chunk_tags else None, emotion=emotion)
+            seg_label = "→".join(chunk_tags)[:32] if chunk_tags else None
             seg_res = await self.synthesize_and_record(
                 session=session,
                 scene=scene,
@@ -552,7 +759,9 @@ class DoubaoTTSService:
                 intent=intent,
                 emotion=emotion,
                 request_id=request_id,
-                style_tag=seg_tag,
+                style_tag=seg_label,
+                context_text_override=seg_context,
+                speed_override=seg_speed,
             )
             if not seg_res.get("ok"):
                 for prev in segments:
@@ -581,6 +790,7 @@ class DoubaoTTSService:
             "synthesis_status": "synthesized",
             "segments": segments,
             "segment_count": len(segments),
+            "style_tags": all_tags,
         }
 
     async def mark_onebot_receipt(
@@ -615,7 +825,8 @@ class DoubaoTTSService:
                 "X-Api-Resource-Id": resource_id,
                 "X-Api-Request-Id": str(uuid.uuid4()),
             }
-            eff_speed = float(extra["speed_ratio"]) if extra.get("speed_ratio") is not None else float(speed)
+            base_speed = float(extra["speed_ratio"]) if extra.get("speed_ratio") is not None else 1.0
+            eff_speed = base_speed if extra.get("lock_speed_ratio") else max(0.75, min(1.25, base_speed * float(speed)))
             req_params: dict[str, Any] = {
                 "text": cleaned_text,
                 "speaker": provider.model_name,
@@ -658,7 +869,9 @@ class DoubaoTTSService:
                             audio.extend(base64.b64decode(chunk["data"], validate=True))
             if not audio:
                 raise RuntimeError("Volcengine V3 TTS returned no audio")
-            return bytes(audio), len(cleaned_text) / (4.2 * speed)
+            raw_audio = bytes(audio)
+            measured_dur = estimate_mp3_duration_seconds(raw_audio)
+            return raw_audio, (measured_dur or round(max(1.0, len(cleaned_text) / (4.2 * eff_speed)), 2))
 
         payload = {
             "app": {

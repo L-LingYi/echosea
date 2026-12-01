@@ -345,7 +345,9 @@ class CompanionPipeline:
             )
 
         seg_list = tts_res.get("segments") or ([tts_res] if tts_res.get("style_tag") else [])
-        style_tags = [str(seg.get("style_tag")) for seg in seg_list if seg.get("style_tag")]
+        style_tags = [str(t) for t in (tts_res.get("style_tags") or []) if t] or [
+            str(seg.get("style_tag")) for seg in seg_list if seg.get("style_tag")
+        ]
         tts_meta: dict[str, Any] = {
             "intent": intent,
             "segment_count": tts_res.get("segment_count", 1),

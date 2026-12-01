@@ -9,7 +9,11 @@ import pytest
 from app.core.prompt_builder import build_prompt_messages
 from app.core.tts_service import (
     DoubaoTTSService,
+    build_v3_context_text,
+    clean_text_for_tts,
+    estimate_mp3_duration_seconds,
     parse_tts_emotion_segments,
+    resolve_style_speed,
     resolve_v1_emotion,
     resolve_v3_context_text,
     strip_tts_emotion_tags,
@@ -65,7 +69,7 @@ def test_v221_prompt_builder_voice_protocol_includes_emotion_tag_guidance():
     msgs = build_prompt_messages(persona=persona, memory_ctx=mem, envelope=env, decision=dec)
     dynamic_sys = msgs[-2]["content"]
     assert "<tts>" in dynamic_sys
-    assert "语气标签" in dynamic_sys
+    assert "导演标签" in dynamic_sys
 
 
 @pytest.mark.asyncio
@@ -74,7 +78,7 @@ async def test_v221_multi_emotion_segments_preserve_per_segment_context_and_clea
 
     async def fake_synth(cleaned_text: str, voice_cfg: dict, speed: float):
         captured.append((cleaned_text, dict(voice_cfg), speed))
-        return b"FAKE_MP3_" + cleaned_text.encode("utf-8"), 1.8
+        return b"FAKE_MP3_" + cleaned_text.encode("utf-8"), 3.6
 
     tts = DoubaoTTSService(master_key="k" * 32, synthesizer=fake_synth, max_segments=3)
     res = await tts.synthesize_segments_and_record(
@@ -87,21 +91,18 @@ async def test_v221_multi_emotion_segments_preserve_per_segment_context_and_clea
         request_id="req_v221_1",
     )
     assert res["ok"] is True
-    assert res["segment_count"] == 2
-    assert len(captured) == 2
-    assert captured[0][0] == "行吧行吧，"
-    assert captured[0][1]["style_tag"] == "装委屈"
-    assert captured[0][1]["emotion"] == "sad"
+    # Whole-first synthesis: short multi-tag passage stays ONE cohesive audio segment
+    assert res["segment_count"] == 1
+    assert res["style_tags"] == ["装委屈", "俏皮"]
+    assert len(captured) == 1
+    assert captured[0][0] == "行吧行吧，下回可不许这样了"
     assert "装委屈" in captured[0][1]["context_text"]
-    assert captured[1][0] == "下回可不许这样了"
-    assert captured[1][1]["style_tag"] == "俏皮"
-    assert captured[1][1]["emotion"] == "happy"
-    assert "俏皮" in captured[1][1]["context_text"]
+    assert "俏皮" in captured[0][1]["context_text"]
 
-    # Verify DB TTSDelivery records the parsed tag cleanly
+    # Verify DB TTSDelivery records the fused tag cleanly without raw brackets
     row0 = await db_session.get(TTSDelivery, res["segments"][0]["delivery_id"])
     assert row0 is not None
-    assert row0.emotion == "装委屈"
+    assert "装委屈" in row0.emotion
     assert "[" not in row0.cleaned_text
 
     # Fallback text must strip raw [tags]
@@ -184,3 +185,121 @@ async def test_v221_doubao_v3_payload_serializes_additions_context_texts_and_mod
     assert additions["model_type"] == 4
     assert additions["context_texts"] == ["用「轻快偷笑」的语气自然说出来"]
     assert "[" not in req_params["text"]
+
+
+@pytest.mark.asyncio
+async def test_v222_over_limit_splits_minimally_with_continuity_and_speed_fix(db_session, monkeypatch):
+    # 1. Gentle/slow tags must NOT inherit happy 1.08x speed
+    assert resolve_style_speed("轻柔", emotion="happy") < 1.0
+    assert resolve_style_speed("放缓", emotion="happy") < 1.0
+    assert resolve_style_speed("豪迈激昂", emotion="relaxed") >= 1.0
+
+    # 2. Long rich bracket tag (<=48 chars) is parsed and stripped completely
+    long_tag_text = "[开头轻柔娓娓道来，中段放缓带笑意，尾句温柔坚定]今晚月色真美。"
+    assert clean_text_for_tts(long_tag_text) == "今晚月色真美。"
+    assert parse_tts_emotion_segments(long_tag_text)[0][0] == "开头轻柔娓娓道来，中段放缓带笑意，尾句温柔坚定"
+
+    # 3. read_quote neutral still gets expressive reading context
+    assert "抑扬顿挫" in build_v3_context_text([], emotion="neutral", intent="read_quote")
+
+    # 4. Over-limit multi-tag passage splits ONLY to fit max_duration_seconds and adds continuity on chunk 2
+    captured: list[tuple[str, dict, float]] = []
+
+    async def fake_synth(cleaned_text: str, voice_cfg: dict, speed: float):
+        captured.append((cleaned_text, dict(voice_cfg), speed))
+        return b"MP3", 12.0
+
+    tts = DoubaoTTSService(master_key="k" * 32, max_duration_seconds=15.0, max_segments=3, synthesizer=fake_synth)
+    long_passage = (
+        "[轻柔]第一句比较长，用来测试整段超出单条语音时长上限时的自动切分效果。"
+        "[放缓]第二句接着说，应该会被自然合并到同一段或者顺延到下一段继续。"
+        "[温柔]第三句收尾，确保整体情绪连贯不生硬。"
+    )
+    res = await tts.synthesize_segments_and_record(
+        session=db_session,
+        scene="group",
+        target_id=486135657,
+        text=long_passage,
+        intent="answer_voice",
+        emotion="happy",
+        request_id="req_v222_split",
+    )
+    assert res["ok"] is True
+    assert res["segment_count"] == 2
+    assert len(captured) == 2
+    assert "紧接上一段" in captured[1][1]["context_text"]
+
+    # 5. V3 speech_rate multiplies extra_config.speed_ratio with emotion speed unless lock_speed_ratio=True
+    master_key = "test-master-key-32-bytes-minimum!!"
+    provider = ModelProvider(
+        slot="tts",
+        role="primary",
+        name="volcengine/daidai-2",
+        protocol="doubao_tts",
+        base_url="https://openspeech.bytedance.com/api/v3/tts/unidirectional",
+        model_name="S_vJW5YO3l2",
+        api_key_enc=encrypt_secret("secret-key", master_key),
+        extra_config={"cluster": "seed-icl-2.0", "speed_ratio": 1.0},
+        is_enabled=True,
+    )
+    sent_payloads: list[dict] = []
+
+    class DummyStreamResp:
+        def raise_for_status(self):
+            return None
+
+        async def aiter_lines(self):
+            yield json.dumps({"code": 0, "data": base64.b64encode(b"MP3CHUNK").decode("ascii")})
+            yield json.dumps({"code": 20000000})
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+    class DummyClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def stream(self, method, url, headers=None, json=None):
+            sent_payloads.append(json)
+            return DummyStreamResp()
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+    monkeypatch.setattr("app.core.tts_service.httpx.AsyncClient", DummyClient)
+    await DoubaoTTSService._call_doubao_api(
+        provider=provider,
+        api_key="secret-key",
+        cleaned_text="测试语速倍率",
+        emotion="sad",
+        speed=0.90,
+        context_text="轻声慢语",
+    )
+    assert sent_payloads[0]["req_params"]["audio_params"]["speech_rate"] == -10
+
+    # 6. Pure-Python MP3 duration measurement
+    assert estimate_mp3_duration_seconds(b"not-an-mp3") is None
+    # MPEG1 Layer III, 128kbps (idx=9), 44100Hz (idx=0), no padding -> 417 bytes/frame (~0.02612s)
+    frame_hdr = bytes([0xFF, 0xFB, 0x90, 0x00])
+    fake_mp3 = (frame_hdr + b"\x00" * (417 - 4)) * 38
+    dur = estimate_mp3_duration_seconds(fake_mp3)
+    assert dur is not None and 0.95 <= dur <= 1.05
+
+    # 7. Mixed slow+fast over-limit text must not hit exceeded_max_duration
+    mixed_res = await tts.synthesize_segments_and_record(
+        session=db_session,
+        scene="group",
+        target_id=486135657,
+        text="[放缓]第一句慢慢说，内容稍微长一点点用来测试混合语速下的分段上限校验。[开心]第二句欢快地接上，确保总长度超过十五秒后会拆成两段且不会误触发时长拦截。",
+        intent="answer_voice",
+        emotion="happy",
+        request_id="req_v222_mixed",
+    )
+    assert mixed_res["ok"] is True
+    assert mixed_res["segment_count"] >= 2
