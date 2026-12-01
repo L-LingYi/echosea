@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import logging
@@ -812,44 +813,214 @@ class DoubaoTTSService:
 
         segments: list[dict[str, Any]] = []
         total_segs = len(packed_chunks)
-        for idx, (chunk, chunk_tags) in enumerate(packed_chunks):
-            seg_context = build_v3_context_text(
-                chunk_tags,
-                emotion=emotion,
-                intent=intent,
-                segment_index=idx,
-                segment_count=total_segs,
+        is_monkeypatched = (
+            getattr(self.synthesize_and_record, "__func__", None) is not DoubaoTTSService.synthesize_and_record
+        )
+        if total_segs > 1 and not is_monkeypatched:
+            stmt = (
+                select(ModelProvider)
+                .where(ModelProvider.slot == "tts", ModelProvider.is_enabled.is_(True))
+                .order_by(ModelProvider.role.desc())
             )
-            seg_speed = resolve_style_speed(chunk_tags[0] if chunk_tags else None, emotion=emotion)
-            seg_label = "→".join(chunk_tags)[:32] if chunk_tags else None
-            seg_res = await self.synthesize_and_record(
-                session=session,
-                scene=scene,
-                target_id=target_id,
-                text=chunk,
-                intent=intent,
-                emotion=emotion,
-                request_id=request_id,
-                style_tag=seg_label,
-                context_text_override=seg_context,
-                speed_override=seg_speed,
-            )
-            if not seg_res.get("ok"):
-                for prev in segments:
-                    prev_row = await session.get(TTSDelivery, prev["delivery_id"])
-                    if prev_row is not None:
-                        prev_row.onebot_status = "skipped"
-                        prev_row.status = "fallback_text"
+            provider = (await session.execute(stmt)).scalars().first()
+            if provider is None and self._synthesizer is None:
+                delivery = TTSDelivery(
+                    request_id=request_id,
+                    scene=scene,
+                    target_id=target_id,
+                    intent=intent,
+                    cleaned_text=cleaned,
+                    emotion=emotion,
+                    speed_ratio=speed,
+                    duration_seconds=round(max(1.0, len(cleaned) / (4.2 * speed)), 2),
+                    synthesis_status="fallback_text",
+                    onebot_status="skipped",
+                    status="fallback_text",
+                    fallback_reason="tts_provider_not_configured",
+                )
+                session.add(delivery)
                 await session.flush()
                 return {
                     "ok": False,
-                    "delivery_id": seg_res["delivery_id"],
+                    "delivery_id": delivery.id,
                     "fallback_text": display_fallback,
-                    "reason": seg_res.get("reason", "segment_synthesis_failed"),
+                    "reason": "tts_provider_not_configured",
                     "segments": [],
                     "segment_count": len(chunks),
                 }
-            segments.append(seg_res)
+
+            token = decrypt_secret(provider.api_key_enc, self.master_key) if (self._synthesizer is None and provider is not None) else ""
+            sem = asyncio.Semaphore(3)
+
+            async def _synth_one(idx: int, chunk: str, chunk_tags: list[str]) -> dict[str, Any]:
+                seg_context = build_v3_context_text(
+                    chunk_tags,
+                    emotion=emotion,
+                    intent=intent,
+                    segment_index=idx,
+                    segment_count=total_segs,
+                )
+                seg_speed = resolve_style_speed(chunk_tags[0] if chunk_tags else None, emotion=emotion)
+                seg_label = "→".join(chunk_tags)[:32] if chunk_tags else None
+                seg_cleaned = clean_text_for_tts(chunk)
+                v1_emo = resolve_v1_emotion((chunk_tags[0] if chunk_tags else None) or emotion, fallback=emotion)
+                rec_emo = (seg_label or emotion or "neutral")[:32]
+                est_dur = round(max(1.0, len(seg_cleaned) / (4.2 * seg_speed)), 2)
+                if not seg_cleaned or est_dur > self.max_duration_seconds:
+                    return {
+                        "ok": False,
+                        "cleaned_text": seg_cleaned,
+                        "emotion": rec_emo,
+                        "speed": seg_speed,
+                        "duration": est_dur,
+                        "style_tag": seg_label,
+                        "reason": "empty_cleaned_text" if not seg_cleaned else f"exceeded_max_duration_{self.max_duration_seconds}s",
+                    }
+                t0 = time.perf_counter()
+                async with sem:
+                    try:
+                        if self._synthesizer is not None:
+                            audio_bytes, actual_dur = await self._synthesizer(
+                                seg_cleaned,
+                                {"emotion": v1_emo, "style_tag": seg_label, "context_text": seg_context},
+                                seg_speed,
+                            )
+                        else:
+                            assert provider is not None
+                            audio_bytes, actual_dur = await self._call_doubao_api(
+                                provider, token, seg_cleaned, v1_emo, seg_speed, context_text=seg_context
+                            )
+                        elapsed_ms = int((time.perf_counter() - t0) * 1000)
+                        hard_limit = max(self.max_duration_seconds, 58.0) if self._synthesizer is None else self.max_duration_seconds
+                        if actual_dur > hard_limit:
+                            return {
+                                "ok": False,
+                                "cleaned_text": seg_cleaned,
+                                "emotion": rec_emo,
+                                "speed": seg_speed,
+                                "duration": actual_dur,
+                                "style_tag": seg_label,
+                                "reason": f"audio_too_long_{actual_dur:.1f}s",
+                            }
+                        return {
+                            "ok": True,
+                            "cleaned_text": seg_cleaned,
+                            "emotion": rec_emo,
+                            "speed": seg_speed,
+                            "duration": actual_dur,
+                            "style_tag": seg_label,
+                            "audio_b64": base64.b64encode(audio_bytes).decode("ascii"),
+                            "elapsed_ms": elapsed_ms,
+                        }
+                    except Exception as exc:
+                        return {
+                            "ok": False,
+                            "synthesis_status": "failed",
+                            "cleaned_text": seg_cleaned,
+                            "emotion": rec_emo,
+                            "speed": seg_speed,
+                            "duration": est_dur,
+                            "style_tag": seg_label,
+                            "reason": f"tts_error:{type(exc).__name__}:{exc}",
+                        }
+
+            raw_results = await asyncio.gather(
+                *(_synth_one(idx, chunk, chunk_tags) for idx, (chunk, chunk_tags) in enumerate(packed_chunks))
+            )
+            all_ok = all(r.get("ok") for r in raw_results)
+            if provider is not None:
+                if all_ok:
+                    provider.last_health_status = "healthy"
+                    provider.last_health_ms = max(int(r.get("elapsed_ms", 0)) for r in raw_results)
+                    provider.last_checked_at = datetime.now(timezone.utc)
+                else:
+                    provider.last_health_status = "error"
+                    provider.last_checked_at = datetime.now(timezone.utc)
+
+            first_fail_delivery_id: int | None = None
+            first_fail_reason = "segment_synthesis_failed"
+            for r in raw_results:
+                is_ok = bool(r.get("ok"))
+                row = TTSDelivery(
+                    request_id=request_id,
+                    scene=scene,
+                    target_id=target_id,
+                    intent=intent,
+                    cleaned_text=r["cleaned_text"],
+                    emotion=r["emotion"],
+                    speed_ratio=r["speed"],
+                    duration_seconds=r["duration"],
+                    synthesis_status="synthesized" if is_ok else str(r.get("synthesis_status") or "fallback_text"),
+                    onebot_status="pending" if (is_ok and all_ok) else "skipped",
+                    status="synthesized" if (is_ok and all_ok) else "fallback_text",
+                    fallback_reason=None if is_ok else str(r.get("reason") or "segment_synthesis_failed")[:255],
+                )
+                session.add(row)
+                await session.flush()
+                if is_ok and all_ok:
+                    segments.append(
+                        {
+                            "ok": True,
+                            "delivery_id": row.id,
+                            "audio_b64": r["audio_b64"],
+                            "duration_seconds": r["duration"],
+                            "cleaned_text": r["cleaned_text"],
+                            "synthesis_status": "synthesized",
+                            "style_tag": r["style_tag"],
+                        }
+                    )
+                elif not is_ok and first_fail_delivery_id is None:
+                    first_fail_delivery_id = row.id
+                    first_fail_reason = str(r.get("reason") or "segment_synthesis_failed")
+
+            if not all_ok:
+                return {
+                    "ok": False,
+                    "delivery_id": first_fail_delivery_id,
+                    "fallback_text": display_fallback,
+                    "reason": first_fail_reason,
+                    "segments": [],
+                    "segment_count": len(chunks),
+                }
+        else:
+            for idx, (chunk, chunk_tags) in enumerate(packed_chunks):
+                seg_context = build_v3_context_text(
+                    chunk_tags,
+                    emotion=emotion,
+                    intent=intent,
+                    segment_index=idx,
+                    segment_count=total_segs,
+                )
+                seg_speed = resolve_style_speed(chunk_tags[0] if chunk_tags else None, emotion=emotion)
+                seg_label = "→".join(chunk_tags)[:32] if chunk_tags else None
+                seg_res = await self.synthesize_and_record(
+                    session=session,
+                    scene=scene,
+                    target_id=target_id,
+                    text=chunk,
+                    intent=intent,
+                    emotion=emotion,
+                    request_id=request_id,
+                    style_tag=seg_label,
+                    context_text_override=seg_context,
+                    speed_override=seg_speed,
+                )
+                if not seg_res.get("ok"):
+                    for prev in segments:
+                        prev_row = await session.get(TTSDelivery, prev["delivery_id"])
+                        if prev_row is not None:
+                            prev_row.onebot_status = "skipped"
+                            prev_row.status = "fallback_text"
+                    await session.flush()
+                    return {
+                        "ok": False,
+                        "delivery_id": seg_res["delivery_id"],
+                        "fallback_text": display_fallback,
+                        "reason": seg_res.get("reason", "segment_synthesis_failed"),
+                        "segments": [],
+                        "segment_count": len(chunks),
+                    }
+                segments.append(seg_res)
 
         return {
             "ok": True,

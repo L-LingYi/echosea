@@ -369,7 +369,7 @@ class PipelineTrace(Base):
 
     __tablename__ = "pipeline_traces"
     __table_args__ = (
-        Index("ix_pipeline_traces_req", "request_id", "created_at"),
+        Index("idx_pipeline_traces_req_id", "request_id", "created_at"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)

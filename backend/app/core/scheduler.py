@@ -6,11 +6,11 @@ import logging
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import resolve_timezone
-from app.models.db import SystemConfig
+from app.models.db import PipelineTrace, SelfLifeState, SystemConfig
 
 logger = logging.getLogger(__name__)
 
@@ -32,6 +32,7 @@ class CoreScheduler:
         proactive_service: Any | None = None,
         timezone_name: str = "Asia/Shanghai",
         schedule_interval_seconds: int = 900,
+        trace_retention_days: int = 30,
     ) -> None:
         self.life_schedule = life_schedule
         self.web_perception = web_perception
@@ -42,6 +43,7 @@ class CoreScheduler:
         self.proactive_service = proactive_service
         self.timezone_name = timezone_name
         self.schedule_interval_seconds = schedule_interval_seconds
+        self.trace_retention_days = max(1, int(trace_retention_days))
 
     async def _load_state(self, session: AsyncSession) -> tuple[SystemConfig, dict[str, Any]]:
         stmt = select(SystemConfig).where(
@@ -144,6 +146,31 @@ class CoreScheduler:
                         executed.append(f"proactive:{sent_f + sent_c}")
                 except Exception as exc:
                     logger.warning("CoreScheduler proactive outreach failed [%s]: %s", type(exc).__name__, exc)
+
+        # 7. Daily Retention Cleanup (after 04:30 local time, once per day)
+        if hhmm >= (4, 30) and state.get("last_retention_cleanup_date") != today_str and self.trace_retention_days > 0:
+            try:
+                cutoff = utc_now - timedelta(days=self.trace_retention_days)
+                res_traces = await session.execute(
+                    delete(PipelineTrace).where(PipelineTrace.created_at < cutoff)
+                )
+                res_life = await session.execute(
+                    delete(SelfLifeState).where(SelfLifeState.recorded_at < cutoff)
+                )
+                pruned_traces = int(res_traces.rowcount or 0)
+                pruned_life = int(res_life.rowcount or 0)
+                state["last_retention_cleanup_date"] = today_str
+                state["last_retention_pruned"] = {"pipeline_traces": pruned_traces, "self_life_states": pruned_life}
+                executed.append("retention_cleanup")
+                if pruned_traces or pruned_life:
+                    logger.info(
+                        "CoreScheduler retention_cleanup pruned pipeline_traces=%d self_life_states=%d (cutoff=%dd)",
+                        pruned_traces,
+                        pruned_life,
+                        self.trace_retention_days,
+                    )
+            except Exception as exc:
+                logger.warning("CoreScheduler retention_cleanup failed [%s]: %s", type(exc).__name__, exc)
 
         if state != (cfg_row.config_json or {}):
             cfg_row.config_json = state

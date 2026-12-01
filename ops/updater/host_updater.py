@@ -65,6 +65,7 @@ SAFE_COMPOSE_CORE_KEYS = frozenset({
     "labels",
 })
 MAX_DIFF_BYTES = 32768
+ROLLBACK_IMAGE_KEEP_COUNT = max(1, int(os.environ.get("UPDATER_KEEP_ROLLBACK_IMAGES", "2")))
 LOCK = threading.Lock()
 CHECK_CACHE_TTL_SECONDS = 30.0
 _CHECK_CACHE: dict[str, Any] = {"ts": 0.0, "data": None}
@@ -648,6 +649,36 @@ def callback(job: dict) -> None:
         logger.warning("Callback unavailable for %s. Stored result can be retrieved by Core.", job["job_uid"])
 
 
+def prune_old_rollback_images(keep: int = ROLLBACK_IMAGE_KEEP_COUNT, current_rollback: str = "") -> int:
+    """Prune old companion-updater-rollback:* tags (keeping newest `keep` plus current_rollback) and dangling layers."""
+    removed = 0
+    try:
+        out = run("docker", "images", "--format", "{{.Repository}}:{{.Tag}}", "companion-updater-rollback")
+    except RuntimeError:
+        return 0
+    tags = [line.strip() for line in out.splitlines() if line.strip() and not line.strip().endswith(":<none>")]
+    keep_set = set(tags[:max(1, keep)])
+    if current_rollback:
+        keep_set.add(current_rollback)
+    for tag in tags:
+        if tag in keep_set:
+            continue
+        try:
+            run("docker", "rmi", tag)
+            removed += 1
+        except RuntimeError:
+            pass
+    try:
+        run("docker", "image", "prune", "-f")
+    except RuntimeError:
+        pass
+    try:
+        run("docker", "builder", "prune", "-f", "--keep-storage", "512MB")
+    except RuntimeError:
+        pass
+    return removed
+
+
 def restore(job: dict) -> None:
     previous = job["from_commit"]
     git("reset", "--keep", previous)
@@ -721,6 +752,9 @@ def upgrade(job: dict, target: str, confirm_token: str = "") -> None:
             raise ValueError("新提交的 /healthz 未通过")
 
         notes = list(inspection.get("safe_notes") or [])
+        pruned_imgs = prune_old_rollback_images(current_rollback=rollback_image)
+        if pruned_imgs > 0:
+            notes.append(f"已自动清理 {pruned_imgs} 个旧回滚镜像")
         if staged_updater is not None:
             replaced, self_msg = apply_updater_self_update(staged_updater)
             notes.append(self_msg)
