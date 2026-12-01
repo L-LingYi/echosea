@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import random
 import time
 import uuid
@@ -103,6 +104,7 @@ ENGAGEMENT_FEEDBACK_CUES = (
 )
 
 logger = logging.getLogger(__name__)
+_TTS_TAG_BLOCK_RE = re.compile(r"<tts\s*>([\s\S]+?)</tts\s*>", re.IGNORECASE)
 
 __all__ = [
     "CompanionPipeline",
@@ -318,6 +320,7 @@ class CompanionPipeline:
         text: str,
         intent: str,
         emotion: str = "neutral",
+        trigger: str = "rule",
     ) -> tuple[dict[str, Any], list[tuple[str, str | None]], Any | None]:
         """Synthesize 1..N voice segments and deliver via OneBot with per-segment receipts and trace metadata."""
         assert self.tts_service is not None
@@ -350,6 +353,7 @@ class CompanionPipeline:
         ]
         tts_meta: dict[str, Any] = {
             "intent": intent,
+            "trigger": trigger,
             "segment_count": tts_res.get("segment_count", 1),
             "duration_seconds": tts_res.get("duration_seconds"),
             "style_tags": style_tags,
@@ -1705,6 +1709,12 @@ class CompanionPipeline:
 
         # 9. Extract Sticker Tags + Zero-Cost Fake-Execution Anti-Hallucination Guard + Anti-AI Sanitization + Output Safety Guardrail
         text_without_tags, sticker_tags = extract_sticker_tags(completion.content)
+        llm_requested_voice = False
+        if voice_intent == "default" and decision.action == "direct_pass" and self.tts_service is not None:
+            m_tts = _TTS_TAG_BLOCK_RE.search(text_without_tags or "")
+            if m_tts and m_tts.group(1).strip():
+                llm_requested_voice = True
+                text_without_tags = m_tts.group(1).strip()
         cleaned = sanitize_anti_ai_flavor(text_without_tags, list(persona.banned_phrases or []))
         if not executed_social_write_actions:
             fake_hit = detect_fake_action_claim(cleaned)
@@ -1756,6 +1766,7 @@ class CompanionPipeline:
         )
         if guard_block_reason:
             sticker_tags = []
+            llm_requested_voice = False
             await self._trace(
                 session,
                 request_id,
@@ -1779,8 +1790,8 @@ class CompanionPipeline:
         ):
             self._schedule_background_image_caption(prefetched_vision_items, overwrite_fallback=True)
 
-        # 10. Voice synthesis if requested ('answer_voice')
-        if voice_intent == "answer_voice" and self.tts_service is not None:
+        # 10. Voice synthesis if requested ('answer_voice' or Main Brain semantic opt-in on direct_pass)
+        if (voice_intent == "answer_voice" or llm_requested_voice) and self.tts_service is not None:
             snap_label = str((mood_snapshot or {}).get("label") or "").strip()
             mood = snap_label if (snap_label and snap_label != "relaxed") else memory_ctx["l5_self_state"].get("mood", "neutral")
             tts_res, sent_items, last_out = await self._synthesize_and_deliver_voice(
@@ -1792,6 +1803,7 @@ class CompanionPipeline:
                 text=cleaned,
                 intent="answer_voice",
                 emotion=mood,
+                trigger="llm_semantic" if llm_requested_voice else "rule",
             )
             if sent_items:
                 return {
@@ -1808,7 +1820,7 @@ class CompanionPipeline:
                 }
 
         # 11. Natural Bubble Splitting + Casual Punctuation Cleanup + Smart Buried-Only Quoting
-        if voice_intent == "answer_voice":
+        if voice_intent == "answer_voice" or llm_requested_voice:
             cleaned = strip_tts_emotion_tags(cleaned) or cleaned
         should_quote = False
         if envelope.scene == "group" and envelope.group_id is not None:

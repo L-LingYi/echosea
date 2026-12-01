@@ -77,32 +77,98 @@ MD_RE = re.compile(r"[*_`#~>]+")
 SENTENCE_SPLIT_RE = re.compile(r"(?<=[。！？!?；;\n])")
 CLAUSE_SPLIT_RE = re.compile(r"(?<=[，,、：:—…\s])")
 
-FORCE_TEXT_KEYWORDS = ("别发语音", "不要发语音", "用文字", "打字说", "别用语音")
-READ_QUOTE_KEYWORDS = ("用语音", "读一下", "读一遍", "念一下", "念一遍", "朗读", "朗诵")
+FORCE_TEXT_KEYWORDS = (
+    "别发语音",
+    "不要发语音",
+    "不用发语音",
+    "别用语音",
+    "不要用语音",
+    "用文字",
+    "打字说",
+    "发文字",
+    "文字回复",
+    "不方便听",
+    "听不了语音",
+)
+READ_QUOTE_KEYWORDS = (
+    "用语音",
+    "发语音",
+    "语音",
+    "读一下",
+    "读一遍",
+    "读一读",
+    "念一下",
+    "念一遍",
+    "念一念",
+    "朗读",
+    "朗诵",
+    "念出来",
+    "读出来",
+    "配音",
+)
 ANSWER_VOICE_KEYWORDS = (
     "用语音",
     "发语音",
+    "发条语音",
+    "发个语音",
+    "来条语音",
+    "来个语音",
+    "来段语音",
+    "整段语音",
+    "说段语音",
     "语音说",
     "语音回复",
+    "语音回",
+    "语音回答",
     "语音读",
     "语音念",
     "语音背",
-    "发条语音",
-    "来段语音",
-    "说段语音",
-    "读一下",
-    "读一遍",
-    "再读一遍",
-    "念一下",
-    "念一遍",
-    "再念一遍",
+    "语音讲",
+    "语音唱",
+    "换语音",
+    "切语音",
+    "转语音",
+    "开麦",
+    "用声音",
+    "听听你的声音",
+    "想听你声音",
+    "想听你的声音",
+    "听你声音",
+    "听声音",
+    "声音听听",
     "朗读",
     "朗诵",
+    "配音",
     "念出来",
     "读出来",
     "背给我听",
     "念给我听",
     "读给我听",
+    "讲给我听",
+    "说给我听",
+    "说来听听",
+    "讲来听听",
+)
+
+_VOICE_NOISE_COMPOUNDS_RE = re.compile(
+    r"怀念|想念|思念|观念|概念|纪念|信念|悬念|留念|念头|念叨|念书|念旧|一念|执念|杂念|悼念|默念|心念|残念|碎碎念"
+    r"|阅读|解读|读懂|读取|读书|读研|读博|读大学|读高中|读初中|读小学|读心|读条|读档|已读|未读|必读|导读|精读|泛读|速读|误读|复读机|复读|默读|拜读"
+)
+_PAST_NARRATIVE_RE = re.compile(
+    r"(?:我|刚|刚才|刚刚|已经|之前|昨天|今天|以前|书里|网上|文章里).{0,4}(?:念|读)(?:了|完|过|到)|(?:念|读)了(?:一?[遍下段首句]|半天|很久)"
+)
+_READ_QUOTE_IMPERATIVE_RE = re.compile(
+    r"(?:给我|帮我|替我|来|再|快|赶紧|用.{0,10})?(?:念|读)(?:一下|一遍|一念|一读|一段|一句|几句|两句|出来|给我听|听听|念|读|啊|呀|吧|嘛|咯)"
+    r"|^(?:念|读)[啊呀吧嘛咯呢]?$"
+)
+_VOICE_REQUEST_RE = re.compile(
+    r"(?:发|来|整|录)(?:一?[条段个句声])?语音"
+    r"|(?:想听|听听|听)(?:你|一下你|听你).{0,6}(?:说|讲|念|读|背|唱|叫|喊|哄|夸|骂|吐槽|声音|嗓音|声线)"
+)
+_RECITE_IMPERATIVE_RE = re.compile(
+    r"(?:给我|帮我|替我|来|再|快|赶紧|用.{0,10})?(?:念|读)(?:一下|一遍|一念|一读|一段|一首|一句|几句|两句|个|首|段|出来|给我听|听听|念|读|啊|呀|吧|嘛|咯)"
+    r"|(?:给我|帮我|替我|快|赶紧)(?:念|读)(?![书研博懂取条档心旧叨头])"
+    r"|(?:^|[，,。！!？?\s])(?:念|读)[啊呀吧嘛咯呢](?:$|[，,。！!？?\s])"
 )
 
 
@@ -111,9 +177,14 @@ def detect_voice_intent(text: str, has_reply_quote: bool = False) -> str:
     t = text.strip()
     if any(k in t for k in FORCE_TEXT_KEYWORDS):
         return "force_text"
-    if has_reply_quote and any(k in t for k in READ_QUOTE_KEYWORDS):
+    scrubbed = _PAST_NARRATIVE_RE.sub("", _VOICE_NOISE_COMPOUNDS_RE.sub("", t))
+    if has_reply_quote and (any(k in t for k in READ_QUOTE_KEYWORDS) or _READ_QUOTE_IMPERATIVE_RE.search(scrubbed)):
         return "read_quote"
-    if any(k in t for k in ANSWER_VOICE_KEYWORDS):
+    if (
+        any(k in t for k in ANSWER_VOICE_KEYWORDS)
+        or _VOICE_REQUEST_RE.search(t)
+        or _RECITE_IMPERATIVE_RE.search(scrubbed)
+    ):
         return "answer_voice"
     return "default"
 

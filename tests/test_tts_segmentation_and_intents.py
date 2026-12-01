@@ -57,6 +57,29 @@ def test_detect_voice_intent_relaxed_and_precedence():
     # Negative cases (avoid false positives)
     assert detect_voice_intent("我刚读了一遍文档") == "default"
     assert detect_voice_intent("今天天气真好") == "default"
+    assert detect_voice_intent("好想念你啊") == "default"
+    assert detect_voice_intent("这是个好概念啊") == "default"
+    assert detect_voice_intent("别念叨了") == "default"
+    assert detect_voice_intent("你读书真多") == "default"
+    assert detect_voice_intent("已读不回") == "default"
+    assert detect_voice_intent("复读机啊") == "default"
+    assert detect_voice_intent("书里读到的") == "default"
+
+    # Natural colloquial voice/recite/listen triggers
+    assert detect_voice_intent("念啊") == "answer_voice"
+    assert detect_voice_intent("小呆呆念啊") == "answer_voice"
+    assert detect_voice_intent("给我念一段小王子") == "answer_voice"
+    assert detect_voice_intent("帮我念首诗") == "answer_voice"
+    assert detect_voice_intent("念念这句") == "answer_voice"
+    assert detect_voice_intent("读两句听听") == "answer_voice"
+    assert detect_voice_intent("想听你的声音") == "answer_voice"
+    assert detect_voice_intent("想听你说话") == "answer_voice"
+    assert detect_voice_intent("说来听听") == "answer_voice"
+    assert detect_voice_intent("发个语音") == "answer_voice"
+    assert detect_voice_intent("开麦") == "answer_voice"
+    assert detect_voice_intent("念啊", has_reply_quote=True) == "read_quote"
+    assert detect_voice_intent("帮我念念", has_reply_quote=True) == "read_quote"
+    assert detect_voice_intent("不方便听，念一下也不行") == "force_text"
 
 
 def test_max_chars_and_split_text_for_tts():
@@ -351,3 +374,108 @@ async def test_brain_pipeline_multi_segment_voice_and_trace_fallback(db_session,
     assert tts_trace_fb.error_type is not None
     assert tts_trace_fb.error_type.startswith("exceeded_max_segments_3(")
     assert "exceeded_max_segments_3(" in str(tts_trace_fb.meta_json.get("fallback_reason", ""))
+
+
+@pytest.mark.asyncio
+async def test_main_brain_semantic_tts_trigger_and_force_text_guard(db_session, monkeypatch):
+    monkeypatch.setattr("app.core.brain_service.asyncio.sleep", AsyncMock())
+    store = StateStore(force_memory=True)
+    adapter = SnowLumaAdapter(bot_qq=999999)
+    send_voice_calls: list[str] = []
+    send_msg_calls: list[str] = []
+
+    async def fake_send_voice(session, scene, target_id, audio_b64):
+        send_voice_calls.append(audio_b64)
+        return SimpleNamespace(
+            status="sent",
+            onebot_status="accepted",
+            onebot_echo="echo_sem",
+            onebot_message_id="9101",
+            request_id=None,
+        )
+
+    async def fake_send_msg(session, scene, target_id, text, reply_to_msg_id=None):
+        send_msg_calls.append(text)
+        return SimpleNamespace(
+            id=len(send_msg_calls),
+            status="sent",
+            onebot_status="accepted",
+            onebot_echo="echo_txt",
+            onebot_message_id="9102",
+            request_id=None,
+        )
+
+    adapter.send_voice = fake_send_voice  # type: ignore[method-assign]
+    adapter.send_message = fake_send_msg  # type: ignore[method-assign]
+
+    async def ok_synth(text, opts, speed):
+        return f"MP3:{text}".encode("utf-8"), 3.2
+
+    tts = DoubaoTTSService(master_key="k", max_duration_seconds=45.0, max_segments=3, synthesizer=ok_synth)
+    model_hub = ModelHubService(master_key="k" * 32, alert_service=AlertService(master_key="k" * 32))
+    model_hub.is_budget_fuse_active = AsyncMock(return_value=False)  # type: ignore[method-assign]
+    model_hub.chat_complete = AsyncMock()  # type: ignore[method-assign]
+    model_hub.embed_text = AsyncMock(return_value=None)  # type: ignore[method-assign]
+
+    pipeline = CompanionPipeline(
+        store=store,
+        adapter=adapter,
+        gatekeeper=GatekeeperService(store=store),
+        identity_service=IdentityService(),
+        memory_service=MemoryService(),
+        model_hub=model_hub,
+        event_bus=PluginEventBus(),
+        tts_service=tts,
+    )
+
+    # 1. direct_pass + voice_intent=="default" ("哄哄我呗") + Main Brain outputs <tts>...</tts> -> semantic voice!
+    model_hub.chat_complete.return_value = SimpleNamespace(
+        content="<tts>[温柔哄人]乖啦，早点休息哦</tts>",
+        provider_name="mock-brain",
+        used_fallback=False,
+        tool_calls=[],
+        model_name="mock",
+        latency_ms=10,
+        prompt_tokens=10,
+        completion_tokens=10,
+    )
+    env_sem = MessageEnvelope(
+        message_id="msg_sem_1",
+        scene="group",
+        group_id=486135657,
+        sender_qq=2003,
+        sender_nickname="群友C",
+        raw_text="哄哄我呗",
+        mentioned_qqs=[999999],
+        self_qq=999999,
+    )
+    res_sem = await pipeline.process_envelope(db_session, env_sem)
+    assert res_sem["handled"] == "voice_answer"
+    assert len(send_voice_calls) == 1
+    tts_trace = (
+        await db_session.execute(
+            select(PipelineTrace).where(
+                PipelineTrace.request_id == res_sem["request_id"],
+                PipelineTrace.stage == "tts",
+            )
+        )
+    ).scalar_one()
+    assert tts_trace.meta_json.get("trigger") == "llm_semantic"
+
+    # 2. force_text ("别发语音，哄哄我") -> MUST NOT send voice even if LLM outputs <tts>
+    send_voice_calls.clear()
+    send_msg_calls.clear()
+    env_ft = MessageEnvelope(
+        message_id="msg_sem_2",
+        scene="group",
+        group_id=486135657,
+        sender_qq=2003,
+        sender_nickname="群友C",
+        raw_text="别发语音，哄哄我",
+        mentioned_qqs=[999999],
+        self_qq=999999,
+    )
+    res_ft = await pipeline.process_envelope(db_session, env_ft)
+    assert res_ft["handled"] != "voice_answer"
+    assert len(send_voice_calls) == 0
+    assert len(send_msg_calls) >= 1
