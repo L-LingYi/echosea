@@ -162,8 +162,9 @@ class CompanionPipeline(BrainDeliveryMixin, BrainMediaMixin, BrainFeedbackMixin)
         mood_service: MoodDriftService | None = None,
         safety_guard: SafetyGuardService | None = None,
         social_action_service: SocialActionService | None = None,
-        main_brain_temperature: float = 0.78,
-        main_brain_frequency_penalty: float = 0.05,
+        main_brain_temperature: float = 0.82,
+        main_brain_frequency_penalty: float = 0.35,
+        main_brain_presence_penalty: float = 0.20,
         link_preview_enabled: bool = True,
         natural_first_bubble_delay_max_seconds: float = 0.0,
     ) -> None:
@@ -190,6 +191,8 @@ class CompanionPipeline(BrainDeliveryMixin, BrainMediaMixin, BrainFeedbackMixin)
         )
         self.main_brain_temperature = float(main_brain_temperature)
         self.main_brain_frequency_penalty = float(main_brain_frequency_penalty)
+        self.main_brain_presence_penalty = float(main_brain_presence_penalty)
+        self._soft_entry_recent_ts: dict[int, list[float]] = {}
         self.link_preview_enabled = bool(link_preview_enabled)
         self.natural_first_bubble_delay_max_seconds = max(0.0, float(natural_first_bubble_delay_max_seconds))
         self.search_orchestrator = SearchOrchestrator(model_hub=model_hub, web_perception=web_perception)
@@ -821,6 +824,20 @@ class CompanionPipeline(BrainDeliveryMixin, BrainMediaMixin, BrainFeedbackMixin)
                             pass
             return {"handled": decision.action, "request_id": request_id, "decision": decision.model_dump()}
 
+        # 4.9 HUMA/Stephanie2-inspired soft_entry burst fatigue throttle (max 2 soft_entries per 60s per group)
+        if decision.action == "soft_entry" and envelope.scene == "group" and envelope.group_id is not None:
+            now_ts = time.monotonic()
+            recent_se = [t for t in self._soft_entry_recent_ts.get(envelope.group_id, []) if now_ts - t <= 60.0]
+            if len(recent_se) >= 2:
+                self._soft_entry_recent_ts[envelope.group_id] = recent_se
+                await self._trace(
+                    session, request_id, envelope.scene, envelope.group_id, "gatekeeper", "soft_entry_throttled",
+                    meta={"recent_60s": len(recent_se)},
+                )
+                return {"handled": "soft_entry_throttled", "request_id": request_id, "decision": decision.model_dump()}
+            recent_se.append(now_ts)
+            self._soft_entry_recent_ts[envelope.group_id] = recent_se
+
         # 5. Anti-risk rate limiting
         target_id = envelope.group_id if envelope.scene == "group" else envelope.sender_qq
         if envelope.scene == "group" and envelope.group_id:
@@ -1078,6 +1095,7 @@ class CompanionPipeline(BrainDeliveryMixin, BrainMediaMixin, BrainFeedbackMixin)
                 messages=messages,
                 temperature=self.main_brain_temperature,
                 frequency_penalty=self.main_brain_frequency_penalty,
+                presence_penalty=self.main_brain_presence_penalty,
                 max_tokens=600 if decision.action == "direct_pass" else (320 if image_blocks else 220),
                 source="production",
                 request_id=request_id,
@@ -1173,6 +1191,7 @@ class CompanionPipeline(BrainDeliveryMixin, BrainMediaMixin, BrainFeedbackMixin)
                         messages=tool_messages,
                         temperature=self.main_brain_temperature,
                         frequency_penalty=self.main_brain_frequency_penalty,
+                        presence_penalty=self.main_brain_presence_penalty,
                         max_tokens=400,
                         source="production",
                         request_id=request_id,

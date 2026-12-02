@@ -133,28 +133,30 @@ def sanitize_anti_ai_flavor(text: str, banned_phrases: list[str] | None = None) 
     return cleaned or "emmm"
 
 
+_CLICHE_OPENERS = ("行吧", "行行行", "诶不是", "不是，", "你这", "这不", "好家伙", "笑死")
+_RHETORICAL_TAILS = ("？", "?", "是吧", "吧", "满意没", "罢休啊", "属于是")
+
+
 def detect_recent_bot_cliche_streak(l1_working: list[dict[str, Any]], bot_name: str = "") -> str | None:
-    """Application-level Pseudo-DRY check over recent 5 bot replies.
-    Triggers a one-turn tone-shift instruction if 2 consecutive bot replies start with '你这/咋' or end with rhetorical '?'.
-    """
+    """HUMA-inspired strategy cooldown & Anti-Slop check over recent 5 bot replies."""
     bot_replies = [
         str(m.get("text") or "").strip()
         for m in (l1_working or [])
-        if m.get("is_bot") or (bot_name and m.get("sender") == bot_name)
+        if (m.get("is_bot") or (bot_name and m.get("sender") == bot_name))
+        and not str(m.get("text") or "").strip().startswith("[")
     ][-5:]
-    if len(bot_replies) < 2:
+    if not bot_replies:
         return None
 
     def _is_snark_pattern(txt: str) -> bool:
         return ("你这" in txt) or txt.startswith(("咋，", "咋 "))
 
-    def _ends_with_question(txt: str) -> bool:
-        stripped = txt.rstrip(" \t\n\"'”’）)")
-        return stripped.endswith(("？", "?"))
+    def _is_rhetorical(txt: str) -> bool:
+        stripped = txt.rstrip(" \t\n\"'”’）)。！!")
+        return stripped.endswith(_RHETORICAL_TAILS)
 
-    last_two = bot_replies[-2:]
-    has_snark_streak = all(_is_snark_pattern(t) for t in last_two)
-    has_question_streak = all(_ends_with_question(t) for t in last_two)
+    def _is_two_clause_punchline(txt: str) -> bool:
+        return (6 <= len(txt) <= 36) and (("，" in txt) or ("," in txt))
 
     def _has_high_bigram_overlap(a: str, b: str) -> bool:
         ca = re.sub(r"[\s\W_]+", "", a)
@@ -166,13 +168,30 @@ def detect_recent_bot_cliche_streak(l1_working: list[dict[str, Any]], bot_name: 
         inter = len(sa & sb)
         return inter >= 3 and (inter / max(1, min(len(sa), len(sb)))) >= 0.20
 
-    has_repeat_streak = _has_high_bigram_overlap(last_two[0], last_two[1])
-    if has_snark_streak or has_question_streak or has_repeat_streak:
-        return (
-            "【本轮换腔提醒】你刚才的句式有点重复或连着反问了，这一轮换个全新的简短说法，不要复用刚才的梗或反问句尾。"
-        )
-    return None
+    hints: list[str] = []
+    recent_four = bot_replies[-4:]
+    used_tics = [op for op in _CLICHE_OPENERS if any(op in r for r in recent_four)]
+    if used_tics:
+        hints.append(f"禁止再使用「{'/'.join(used_tics[:4])}」")
 
+    if len(bot_replies) >= 2:
+        last_two = bot_replies[-2:]
+        has_snark_streak = all(_is_snark_pattern(t) for t in last_two)
+        has_rhetorical_streak = all(_is_rhetorical(t) for t in last_two) or sum(
+            1 for t in bot_replies[-3:] if _is_rhetorical(t)
+        ) >= 2
+        has_repeat_streak = _has_high_bigram_overlap(last_two[0], last_two[1])
+        has_two_clause_streak = all(_is_two_clause_punchline(t) for t in last_two)
+        if has_snark_streak or has_rhetorical_streak or has_repeat_streak:
+            hints.append("禁止反问句尾、禁止用「你这…」或复用刚才的梗")
+        if has_two_clause_streak:
+            hints.append("本轮强制用单句 2-10 字直给，不要写「前半句，后半句」二段式点评")
+    elif _is_rhetorical(bot_replies[-1]):
+        hints.append("上一轮刚反问过，本轮用平实陈述句或极短词接话，不要再反问")
+
+    if hints:
+        return "【本轮策略冷却】" + "；".join(hints) + "。"
+    return None
 
 def split_natural_bubbles(text: str, max_bubbles: int = 3) -> list[str]:
     """Defense 3: Split long replies into natural QQ bubbles while strictly protecting quoted text."""
@@ -462,12 +481,10 @@ def build_prompt_messages(
         dynamic_parts.append(
             "【输出协议】本轮是语音回答，整条只输出一对 <tts>...</tts>。"
             + scene_voice_tip
-            + "在 <tts> 开头（或情绪明显转折处）写 1–2 个具体有画面感的中文语气/情绪导演标签，例如："
-            "<tts>[憋着笑打趣、尾音微扬]诶不是，你今天嘴怎么这么甜啊……说吧，又想求我帮什么忙？</tts>、"
-            "<tts>[先小声装委屈，后半句突然轻快偷笑]哼，这几天都不理我……行吧行吧，看在你主动找我的份上就原谅你啦！</tts>。"
-            "写日常语音要像真人按住手机说话：善用自然起手词（诶、唔、行吧、哈哈）和气口停顿标点（，、……、！、？），禁止书面长句和播音朗读腔；"
-            "系统会自动剥离方括号标签转为语音情感指令并整段连贯合成，仅在超过单条语音时长上限时才自动分段发送。"
-            "日常语音尽量精简（建议 120 字以内，听感 6–20 秒最抓人）；仅当对方明确要求朗诵/背诵古诗文或长段内容时再完整口播（总长控制在 400 字以内）。"
+            + "仅在 <tts> 开头写 1 个 2–6 字的单一稳定情绪标签（如 [轻快]、[无奈]、[偷笑]、[小声]、[平淡]），"
+            "严禁写「先…再…→…」多段转折脚本，严禁带「语气：」前缀。"
+            "直接开口说正文，严禁习惯性以「行吧/行行行/诶不是」开头，严禁滥用省略号「……」和破折号「——」，禁止播音腔和舞台剧腔。"
+            "日常语音简短口语化（建议 15–80 字）；仅当对方明确要求朗诵/背诵古诗文或指定长文时再完整念出（总长 400 字以内）。"
         )
     elif voice_intent == "force_text":
         dynamic_parts.append("【输出协议】对方明确要求用文字回复，直接写聊天正文，严禁输出 <tts> 语音标签。")
@@ -482,10 +499,15 @@ def build_prompt_messages(
 
     if enable_appraisal:
         dynamic_parts.append(
-            "【隐藏内心评估（可选但强烈建议）】在正式回复正文最前面，先用一行极简标签记录你此刻的真实内心判断（系统发群前会自动剥离，群友绝对看不到）："
-            "<appraisal>dp:+0.15|da:+0.10|dd:0.0|tone:warm|cause:简短因果|thought:一句话真实心声</appraisal>，"
-            "其中 dp/da/dd 为本次互动引起的愉悦/唤醒/支配微调（-0.4到+0.4），tone 可选 warm/playful/pout/care/boundary/neutral，标签后直接紧接回复正文。"
+            "【隐藏内心评估（后置）】先按直觉直接写完聊天正文，再在正文最末尾另起一行补一个极简隐藏标签（发群前会自动剥离）："
+            "<appraisal>dp:+0.15|da:+0.10|dd:0.0|tone:warm|cause:简短因果|thought:一句话心声</appraisal>，"
+            "切勿把评估写在正文前面影响说话语气。"
         )
+
+    dynamic_parts.append(
+        "【真人群聊底线】像真人群友随手打字一样自然回话：不需要每句都抖机灵、做比喻或反问；"
+        "没好梗就顺口回 2–10 字大白话（甚至「？」「草」「离谱」「真假的」），严禁每轮都套「先观察，后反问吐槽」的二段式模板。"
+    )
 
     messages.append({"role": "system", "content": "\n\n".join(dynamic_parts)})
     raw_user_text = (envelope.raw_text or "").strip()

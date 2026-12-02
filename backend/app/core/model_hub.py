@@ -221,6 +221,7 @@ class ModelHubService:
         tool_choice: str | dict[str, Any] | None = None,
         session_scope: str | None = None,
         frequency_penalty: float | None = None,
+        presence_penalty: float | None = None,
     ) -> dict[str, Any]:
         """Call injected test/custom http_caller while preserving 5-arg backwards compatibility."""
         try:
@@ -236,6 +237,8 @@ class ModelHubService:
                 extra["session_scope"] = session_scope
             if (accepts_kwargs or "frequency_penalty" in params) and frequency_penalty is not None:
                 extra["frequency_penalty"] = frequency_penalty
+            if (accepts_kwargs or "presence_penalty" in params) and presence_penalty is not None:
+                extra["presence_penalty"] = presence_penalty
             return await caller(provider, api_key, messages, temperature, max_tokens, **extra)
         except (ValueError, TypeError):
             return await caller(provider, api_key, messages, temperature, max_tokens)
@@ -254,6 +257,7 @@ class ModelHubService:
         tool_choice: str | dict[str, Any] | None = None,
         disable_thinking: bool = False,
         frequency_penalty: float | None = None,
+        presence_penalty: float | None = None,
     ) -> ChatCompletionResult:
         """Invoke primary provider for slot; seamlessly failover & skip cooling primaries until recovery."""
         stmt = (
@@ -283,6 +287,7 @@ class ModelHubService:
                             tool_choice=tool_choice,
                             session_scope=session_scope,
                             frequency_penalty=frequency_penalty,
+                            presence_penalty=presence_penalty,
                         )
                 else:
                     try:
@@ -297,9 +302,10 @@ class ModelHubService:
                             tool_choice=tool_choice,
                             disable_thinking=disable_thinking,
                             frequency_penalty=frequency_penalty,
+                            presence_penalty=presence_penalty,
                         )
                     except httpx.HTTPStatusError as exc:
-                        if (tools or frequency_penalty is not None) and exc.response is not None and exc.response.status_code in (400, 422):
+                        if (tools or frequency_penalty is not None or presence_penalty is not None) and exc.response is not None and exc.response.status_code in (400, 422):
                             logger.warning(
                                 "Provider '%s' rejected optional payload (HTTP %s); retrying cleanly",
                                 provider.name,
@@ -862,6 +868,7 @@ class ModelHubService:
         tools: list[dict[str, Any]] | None = None,
         tool_choice: str | dict[str, Any] | None = None,
         frequency_penalty: float | None = None,
+        presence_penalty: float | None = None,
     ) -> dict[str, Any]:
         url = f"{provider.base_url.rstrip('/')}/chat/completions"
         extra = provider.extra_config or {}
@@ -878,6 +885,8 @@ class ModelHubService:
         }
         if frequency_penalty is not None:
             payload["frequency_penalty"] = float(frequency_penalty)
+        if presence_penalty is not None:
+            payload["presence_penalty"] = float(presence_penalty)
         if tools:
             payload["tools"] = tools
             payload["tool_choice"] = tool_choice or "auto"

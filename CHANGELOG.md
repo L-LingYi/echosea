@@ -1,5 +1,15 @@
 # 更新日志（Changelog）
 
+## v2.3.2 (2026-12-02)
+- **去 AI 味与去口癖重构（Prompt 与生成顺序）**：
+  - **后置 `<appraisal>` 与末尾风格锚点（`prompt_builder.py`）**：将 `<appraisal>` 隐式认知评估移至聊天正文最末尾，切断结构化剖析对第一口语气的旁白腔污染；在动态系统提示最末尾增加“真人群聊底线”约束，允许 2–10 字直给与极短词回复。
+  - **清理语音示范口癖与多段戏精标签**：移除语音提示词中写死的 `诶不是`、`行吧行吧`、`憋着笑打趣` 示范句，限制 TTS 情绪标签为单个 2–6 字稳定情绪词，禁止多段转折脚本与滥用 `……`/`——`。
+  - **策略轮转与口癖冷却（`detect_recent_bot_cliche_streak`）**：扩展检测近 4 轮高频口癖起手（`行吧/行行行/诶不是/你这`）、反问句尾（含 `？`/`是吧`/`吧`/`满意没`）及连续二段式逗号点评，命中时强制下一轮切换单句直给。
+- **采样参数与群聊连发节奏优化**：
+  - `config.py` / `model_hub.py` / `brain_service.py` / `main.py` 调优默认采样参数（`main_brain_temperature=0.82`、`main_brain_frequency_penalty=0.35`），新增并透传 `main_brain_presence_penalty=0.20`；群聊防抖窗口 `debounce_window_seconds` 调整至 `3.5s`。
+  - 为群聊 `soft_entry` 增加 60 秒短窗疲劳节流（单群 60 秒内最多触发 2 次，超过自动静默跳过，`direct_pass` 不受影响），消除连发表情包时的机械秒回连击。
+- **默认人设与表达库清理**：更新 `persona.json`（`echosea_v2_3_2`）与 `expression_service.py` 默认种子，精简表演腔形容词，重写为长短错落的真实群聊 Few-shot 并扩充高频口癖禁用词。
+
 ## v2.3.1 (2026-12-02)
 - **豆包语音合成 3.0 适配与测活**：`tts_service.py` 默认 V3 `X-Api-Resource-Id: seed-tts-3.0`（保留 `S_` 复刻音色自动回退 `seed-icl-2.0` 及 `model_type: 4` 作用域隔离），支持 `pitch_rate` 与 V3 单/双 Key 鉴权；`model_hub.py` 补齐 TTS 槽位真实测活。
 - **TTS 全局串行默认化与 WebUI 热生效并发配置**：新增 `TTS_MAX_CONCURRENCY`（默认 `1`），改用实例级全局信号量同时约束多段与跨会话合成；模型控制中心 TTS 槽位开放「最大并发数」与「模型版本 (`X-Api-Resource-Id`)」配置并支持热生效。

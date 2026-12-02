@@ -29,7 +29,7 @@ class Settings(BaseSettings):
 
     # Core App
     app_name: str = "EchoSea（回声海）"
-    app_version: str = "2.3.1"
+    app_version: str = "2.3.2"
     app_timezone: str = Field(default="Asia/Shanghai", validation_alias=AliasChoices("app_timezone", "tz"))
     environment: str = "production"
     log_level: str = "INFO"
@@ -57,7 +57,7 @@ class Settings(BaseSettings):
     admin_qq: int = 0
 
     # Runtime Guardrails
-    debounce_window_seconds: float = 2.2
+    debounce_window_seconds: float = 3.5
     debounce_max_wait_seconds: float = 6.0
     bubble_delay_min_seconds: float = 0.8
     bubble_delay_max_seconds: float = 1.8
@@ -91,8 +91,9 @@ class Settings(BaseSettings):
     link_preview_enabled: bool = True
     natural_first_bubble_delay_max_seconds: float = 1.4
     web_search_timeout_seconds: float = 8.0
-    main_brain_temperature: float = 0.78
-    main_brain_frequency_penalty: float = 0.05
+    main_brain_temperature: float = 0.82
+    main_brain_frequency_penalty: float = 0.35
+    main_brain_presence_penalty: float = 0.20
     tts_daily_char_limit: int = 5000
     tts_max_duration_seconds: float = 45.0
     tts_max_segments: int = 3

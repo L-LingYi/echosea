@@ -267,6 +267,7 @@ def create_app(
             social_action_service=social_action_service,
             main_brain_temperature=settings.main_brain_temperature,
             main_brain_frequency_penalty=settings.main_brain_frequency_penalty,
+        main_brain_presence_penalty=settings.main_brain_presence_penalty,
             link_preview_enabled=settings.link_preview_enabled,
             natural_first_bubble_delay_max_seconds=settings.natural_first_bubble_delay_max_seconds,
         )
