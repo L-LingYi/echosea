@@ -1,5 +1,9 @@
 # 更新日志（Changelog）
 
+## v2.3.4 (2026-12-02)
+- **WebUI Token 消耗趋势图自适应排版修复（`web/src/pages/monitor/OverviewPage.tsx`）**：移除柱条硬编码 `min-w-[36px]` 与横向滚动条，按数据点数量动态调整间距与柱宽上限（少量数据时自动加宽加间距，24 小时 / 30 天 / 90 天视图在常规浏览器宽度下均可一次性完整展示，无需左右拖动），同步优化紧凑数据下的横轴与顶部数值防重叠显示。
+- **GitHub 仓库文档与实机展示优化**：新增 `docs/screenshots/` 脱敏控制台实机截图（运行观测概览、模型总控中心、意识海记忆管理），完善 `README.md` 顶部状态徽章与功能预览区块。
+
 ## v2.3.3 (2026-12-02)
 - **真实群聊表达闭环（`expression_service.py`、`reflection_service.py`）**：
   - 夜间反思新增 `_harvest_real_group_expressions`，严格排除机器人自身发言防自我污染，自动从本群 90 秒内的高互动真人短回复中抽取自然接话存入 `expression_bank`（`source="group_learned"`，每次最多 3 条、总量封顶 60 条）；检索时优先加权真实学习样本并记录 `usage_count`。

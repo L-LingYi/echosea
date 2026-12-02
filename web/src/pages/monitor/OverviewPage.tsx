@@ -402,24 +402,50 @@ export function OverviewPage() {
         {!series.length ? (
           <EmptyState icon={<Activity className="h-6 w-6" />} title="暂无消耗趋势数据" />
         ) : (
-          <div className="flex items-stretch gap-1.5 overflow-x-auto pt-2 pb-2">
+          <div
+            className={cn(
+              'flex w-full items-stretch pt-2 pb-1',
+              series.length <= 7
+                ? 'gap-3'
+                : series.length <= 14
+                  ? 'gap-2'
+                  : series.length <= 31
+                    ? 'gap-1'
+                    : 'gap-[2px]',
+            )}
+          >
             {series.map((pt, idx) => {
               const pct = pt.tokens > 0 ? Math.max(6, Math.round((pt.tokens / maxTok) * 100)) : 3;
               const isSelected = hoverIdx === idx;
-              const showTop = pt.tokens > 0 && (isSelected || pt.tokens === maxTok || series.length <= 12);
-              const showLabel = series.length <= 14 || idx % 4 === 0 || idx === series.length - 1;
+              const isDense = series.length > 24;
+              const labelStep =
+                series.length <= 12 ? 1 : series.length <= 24 ? 3 : series.length <= 35 ? 5 : 15;
+              const showTop =
+                pt.tokens > 0 &&
+                (isSelected || (!isDense && pt.tokens === maxTok) || series.length <= 12);
+              const showLabel =
+                labelStep === 1 || idx === 0 || idx === series.length - 1 || idx % labelStep === 0;
               return (
                 <button
                   key={`${pt.label}-${idx}`}
                   type="button"
                   onMouseEnter={() => setHoverIdx(idx)}
                   onClick={() => setHoverIdx(idx)}
-                  className="flex min-w-[36px] flex-1 flex-col items-center justify-end gap-1.5 cursor-pointer group"
+                  className="flex min-w-0 flex-1 flex-col items-center justify-end gap-1.5 cursor-pointer group"
                 >
-                  <span className="flex h-4 shrink-0 items-center justify-center whitespace-nowrap font-mono text-[10px] leading-4 text-[var(--text-muted)]">
-                    {showTop ? formatCompactNum(pt.tokens) : '\u00A0'}
-                  </span>
-                  <div className="flex h-28 w-full shrink-0 items-end justify-center rounded bg-black/5 dark:bg-white/5 px-0.5">
+                  <div className="relative flex h-4 w-full shrink-0 items-center justify-center">
+                    {showTop && (
+                      <span className="pointer-events-none absolute left-1/2 -translate-x-1/2 whitespace-nowrap font-mono text-[10px] leading-4 text-[var(--text-muted)]">
+                        {formatCompactNum(pt.tokens)}
+                      </span>
+                    )}
+                  </div>
+                  <div
+                    className={cn(
+                      'flex h-28 w-full shrink-0 items-end justify-center rounded bg-black/5 dark:bg-white/5',
+                      series.length <= 14 ? 'max-w-[52px] px-0.5' : 'px-0',
+                    )}
+                  >
                     <div
                       className={cn(
                         'w-full rounded-t transition-all',
@@ -432,9 +458,13 @@ export function OverviewPage() {
                       style={{ height: `${pct}%` }}
                     />
                   </div>
-                  <span className="flex h-5 w-full shrink-0 items-center justify-center whitespace-nowrap border-t border-[var(--border-subtle)] pt-1 font-mono text-[10px] leading-4 text-[var(--text-muted)]">
-                    {showLabel ? pt.label : '\u00A0'}
-                  </span>
+                  <div className="relative flex h-5 w-full shrink-0 items-center justify-center border-t border-[var(--border-subtle)] pt-1">
+                    {showLabel && (
+                      <span className="pointer-events-none absolute left-1/2 -translate-x-1/2 whitespace-nowrap font-mono text-[10px] leading-4 text-[var(--text-muted)]">
+                        {pt.label}
+                      </span>
+                    )}
+                  </div>
                 </button>
               );
             })}

@@ -1,8 +1,33 @@
 # EchoSea（回声海）
 
-> 版本：`v2.3.3` ｜ 面向 Linux / Docker 云端 24 小时运行的独立拟人陪伴系统，原生适配 **SnowLuma（OneBot v11）** 网关。
+[![Version](https://img.shields.io/badge/version-v2.3.4-0F766E?style=flat-square)](CHANGELOG.md)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11+-3776AB?style=flat-square)](requirements.txt)
+[![OneBot v11](https://img.shields.io/badge/OneBot-v11%20%7C%20SnowLuma-0284C7?style=flat-square)](#snowluma-网关对接)
+[![Docker Compose](https://img.shields.io/badge/deploy-Docker%20Compose-2496ED?style=flat-square)](#快速部署linux--docker)
 
-EchoSea 围绕「群聊优先、兼顾私聊」的真实社交节奏设计，内置三层归属门卫、五层半隔离记忆、多模态看图与表情包图库、豆包 TTS 语音合成、作息状态机与全链路运维控制台。
+> 面向 Linux / Docker 云端 24 小时运行的独立拟人陪伴系统，原生适配 **SnowLuma（OneBot v11）** 网关，单核 2G 内存即可稳定运行（核心服务实测常驻内存约 85 MiB）。
+
+EchoSea 围绕「群聊优先、兼顾私聊」的真实社交节奏设计，内置三层归属门卫、五层半隔离记忆与双层 PAD 情感核心、真实群聊表达自学习、多模态看图与表情包图库、豆包 TTS 3.0 语音管线以及全链路 WebUI 运维控制台。
+
+---
+
+## 控制台实机预览
+
+### 运行观测概览与自适应 Token 趋势图
+> 实时聚合 Token 消耗与 Prompt Cache 命中率、TTFT 延迟、门卫分层放行比例与无滚动条全宽趋势柱状图。
+
+![EchoSea 运行观测概览](docs/screenshots/overview.png)
+
+### 模型总控中心（6 大能力槽位与主备自愈）
+> 支持主脑、门卫、夜间反思、向量检索、豆包 TTS 3.0 与联网搜索分槽位路由，支持模型自动拉取与一键测活。
+
+![EchoSea 模型总控中心](docs/screenshots/models.png)
+
+### 意识海与五层半隔离记忆管理
+> 展示 L5 自我情绪基线与 L4 熟人画像，支持群聊/私聊半隔离边界控制与一键忘却连根清理。
+
+![EchoSea 意识海与熟人记忆](docs/screenshots/memory-sea.png)
 
 ---
 
