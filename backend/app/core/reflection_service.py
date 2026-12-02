@@ -36,6 +36,7 @@ from app.core.profile_schema import (
 from app.models.db import (
     ChatMessage,
     EvolutionSuggestion,
+    ExpressionExample,
     GroupExpression,
     MemoryEpisode,
     OutboxDelivery,
@@ -742,7 +743,64 @@ class ReflectionService:
                 ex.usage_count += count
                 if ex.meaning == "离线反思自动发现（待审核）" and slang_meanings.get((gid, phrase)):
                     ex.meaning = slang_meanings[(gid, phrase)]
+                if (
+                    ex.status == "pending"
+                    and int(ex.usage_count or 0) >= 3
+                    and ex.meaning
+                    and ex.meaning != "离线反思自动发现（待审核）"
+                    and 2 <= len(ex.phrase or "") <= 16
+                ):
+                    ex.status = "approved"
+        await self._harvest_real_group_expressions(session, msgs)
         return slang_discovered
+
+    async def _harvest_real_group_expressions(
+        self,
+        session: AsyncSession,
+        msgs: list[ChatMessage],
+        max_new: int = 3,
+        max_total_bank: int = 60,
+    ) -> int:
+        """Distill short, natural real-human group replies into expression_bank (strictly excluding bot replies)."""
+        existing_rows = list(
+            (await session.execute(select(ExpressionExample).where(ExpressionExample.is_enabled.is_(True)))).scalars().all()
+        )
+        if len(existing_rows) >= max_total_bank:
+            return 0
+        existing_replies = {(r.style_reply or "").strip() for r in existing_rows}
+        group_msgs = [
+            m for m in msgs
+            if m.scene == "group" and not m.is_recalled and m.gatekeeper_decision != "bot_reply" and (m.raw_text or "").strip()
+        ]
+        added = 0
+        for prev, curr in zip(group_msgs, group_msgs[1:]):
+            if added >= max_new:
+                break
+            if prev.group_id != curr.group_id or prev.sender_qq == curr.sender_qq:
+                continue
+            if prev.created_at and curr.created_at and (curr.created_at - prev.created_at).total_seconds() > 90:
+                continue
+            q_txt = (prev.raw_text or "").strip()
+            a_txt = (curr.raw_text or "").strip()
+            if not (6 <= len(q_txt) <= 45 and 2 <= len(a_txt) <= 16):
+                continue
+            if any(tok in q_txt or tok in a_txt for tok in ("http://", "https://", "[CQ:", "用语音", "发语音", "读一段")):
+                continue
+            if a_txt in existing_replies:
+                continue
+            existing_replies.add(a_txt)
+            session.add(
+                ExpressionExample(
+                    situation=f"群友说「{q_txt[:36]}」时自然接话",
+                    style_reply=a_txt,
+                    tone_tag="casual",
+                    scene="group",
+                    source="group_learned",
+                    is_enabled=True,
+                )
+            )
+            added += 1
+        return added
 
     async def _extract_episodes(
         self,

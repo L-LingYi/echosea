@@ -123,9 +123,11 @@ class ExpressionBankService:
             r_grams = _bigrams(f"{r.situation} {r.style_reply}")
             lex = (len(q_grams & r_grams) / max(1, min(len(q_grams), 6))) if (q_grams and r_grams) else 0.0
             score = 0.72 * max(0.0, cos) + 0.28 * min(1.0, lex)
-            # Gentle boost to micro_tease when user is playfully teasing or conversing
-            if r.tone_tag == "micro_tease" and score > 0.05:
-                score += 0.04
+            # Prefer real group-learned expressions over static seeds; gentle boost to micro_tease
+            if getattr(r, "source", "") == "group_learned" and score > 0.05:
+                score += 0.05
+            elif r.tone_tag == "micro_tease" and score > 0.05:
+                score += 0.03
             scored.append((score, r))
 
         scored.sort(key=lambda it: (it[0], it[1].id), reverse=True)
@@ -144,6 +146,10 @@ class ExpressionBankService:
                 break
             if row not in picked:
                 picked.append(row)
+
+        if picked:
+            picked[0].usage_count = int(picked[0].usage_count or 0) + 1
+            await session.flush()
 
         return [
             {

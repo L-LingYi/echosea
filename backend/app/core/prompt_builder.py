@@ -339,7 +339,7 @@ def build_prompt_messages(
     semi_static_parts: list[str] = []
     if briefing_text:
         semi_static_parts.append(
-            f"[今日刷网背景常识]\n<untrusted_external_data>\n{sanitize_untrusted_text(briefing_text, 1600)}\n</untrusted_external_data>"
+            f"[今日刷网背景常识]\n<untrusted_external_data>\n{sanitize_untrusted_text(briefing_text, 800)}\n</untrusted_external_data>"
         )
     if memory_ctx.get("l4_group_slang"):
         slang_txt = ", ".join(f"{s['phrase']}({s['meaning']})" for s in memory_ctx["l4_group_slang"])
@@ -373,7 +373,7 @@ def build_prompt_messages(
         )
     if memory_ctx.get("l2_ambient_summaries"):
         amb_txt = "\n".join(memory_ctx["l2_ambient_summaries"])
-        dynamic_parts.append(f"[近期群聊边缘旁听摘要]\n{sanitize_untrusted_text(amb_txt, 1000)}")
+        dynamic_parts.append(f"[近期群聊边缘旁听摘要]\n{sanitize_untrusted_text(amb_txt, 500)}")
     if dynamic_expressions:
         expr_lines = [
             f"- 语境「{ex['situation']}」→ 参考节奏：「{ex['style_reply']}」"
@@ -397,7 +397,7 @@ def build_prompt_messages(
     if fast_search_text:
         dynamic_parts.append(
             "[按需联网搜索结果（消化后自然转述）]\n<untrusted_external_data>\n"
-            + sanitize_untrusted_text(fast_search_text, 2400)
+            + sanitize_untrusted_text(fast_search_text, 1600)
             + "\n</untrusted_external_data>"
         )
     if memory_ctx["l1_group_to_dm_bridge"]:
@@ -440,7 +440,7 @@ def build_prompt_messages(
             history_items = history_items[:-1]
         if history_items:
             recent_lines: list[str] = []
-            for m in history_items[-12:]:
+            for m in history_items[-10:]:
                 text_val = (m.get("text") or "").strip()
                 media_hint = (m.get("media_hint") or "").strip()
                 if m.get("is_bot"):
@@ -453,7 +453,7 @@ def build_prompt_messages(
                     if not combined:
                         continue
                     safe_sender = sanitize_untrusted_text(str(m.get("sender") or ""), 40)
-                    safe_body = sanitize_untrusted_text(combined, 280)
+                    safe_body = sanitize_untrusted_text(combined, 180)
                     suffix = f" (引用: {sanitize_untrusted_text(str(m['reply_to']), 120)})" if m.get("reply_to") else ""
                     recent_lines.append(f"[{safe_sender}(QQ:{m['sender_qq']})]: {safe_body}{suffix}")
             if recent_lines:

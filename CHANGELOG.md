@@ -1,5 +1,11 @@
 # 更新日志（Changelog）
 
+## v2.3.3 (2026-12-02)
+- **真实群聊表达闭环（`expression_service.py`、`reflection_service.py`）**：
+  - 夜间反思新增 `_harvest_real_group_expressions`，严格排除机器人自身发言防自我污染，自动从本群 90 秒内的高互动真人短回复中抽取自然接话存入 `expression_bank`（`source="group_learned"`，每次最多 3 条、总量封顶 60 条）；检索时优先加权真实学习样本并记录 `usage_count`。
+  - 群黑话 `GroupExpression` 累计出现 ≥ 3 次且已有模型释义时自动从 `pending` 晋升为 `approved`，打通离线反思到线上生效的闭环。
+- **上下文硬预算瘦身（`prompt_builder.py`）**：收紧 `briefing_text`（1600→800）、`l2_ambient_summaries`（1000→500）、`l1_working`（近 12→10 条，单条 280→180 字）和 `fast_search_text`（2400→1600）字符上限，降低单轮输入 Token 膨胀并提升 Prompt Cache 命中率。
+
 ## v2.3.2 (2026-12-02)
 - **去 AI 味与去口癖重构（Prompt 与生成顺序）**：
   - **后置 `<appraisal>` 与末尾风格锚点（`prompt_builder.py`）**：将 `<appraisal>` 隐式认知评估移至聊天正文最末尾，切断结构化剖析对第一口语气的旁白腔污染；在动态系统提示最末尾增加“真人群聊底线”约束，允许 2–10 字直给与极短词回复。
