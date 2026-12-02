@@ -75,16 +75,16 @@ export function SlideOverSheet({
   return (
     <DialogPrimitive.Root open={open} onOpenChange={onOpenChange}>
       <DialogPrimitive.Portal>
-        <DialogPrimitive.Overlay className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs" />
+        <DialogPrimitive.Overlay className="fixed inset-0 z-[60] bg-black/50 backdrop-blur-xs" />
         <DialogPrimitive.Content
           className={cn(
-            'data-guardrail fixed z-50 flex flex-col border-[var(--border-strong)] shadow-2xl overflow-hidden',
+            'data-guardrail fixed z-[70] flex flex-col border-[var(--border-strong)] shadow-2xl overflow-hidden',
             'bottom-0 left-0 right-0 max-h-[90vh] rounded-t-2xl border-t pb-safe',
             'md:top-0 md:bottom-0 md:right-0 md:left-auto md:max-h-screen md:w-full md:rounded-none md:border-t-0 md:border-l',
             widthClass,
           )}
         >
-          <div className="flex items-start justify-between gap-3 border-b border-[var(--border-subtle)] px-5 py-4">
+          <div className="flex shrink-0 items-start justify-between gap-3 border-b border-[var(--border-subtle)] px-5 py-4">
             <div className="min-w-0">
               <DialogPrimitive.Title className="text-base font-semibold text-[var(--text-primary)]">
                 {title}
@@ -96,7 +96,13 @@ export function SlideOverSheet({
               )}
             </div>
             <DialogPrimitive.Close asChild>
-              <Button size="icon" variant="ghost" aria-label="关闭抽屉">
+              <Button
+                size="icon"
+                variant="ghost"
+                aria-label="关闭抽屉"
+                className="shrink-0"
+                onClick={() => onOpenChange(false)}
+              >
                 <X className="h-4 w-4" />
               </Button>
             </DialogPrimitive.Close>

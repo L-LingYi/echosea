@@ -338,10 +338,13 @@ export function AppearanceDrawer({
           </div>
         </section>
 
-        <div className="flex justify-end border-t border-[var(--border-subtle)] pt-4">
+        <div className="flex items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-4">
           <Button variant="outline" size="sm" onClick={() => { resetAppearance(); toast.success('已恢复默认外观设置'); }}>
             <RotateCcw className="h-3.5 w-3.5" />
             恢复默认设置
+          </Button>
+          <Button variant="primary" size="sm" onClick={() => onOpenChange(false)}>
+            完成
           </Button>
         </div>
       </div>

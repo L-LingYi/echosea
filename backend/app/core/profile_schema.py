@@ -276,13 +276,27 @@ def observe_recent_state(
     return True
 
 
+def _soft_trim_clause(text: str, soft_len: int) -> str:
+    """Trim a verbose clause cleanly at punctuation boundaries instead of mid-word."""
+    t = (text or "").strip()
+    if len(t) <= soft_len:
+        return t
+    for sep in ("，", "、", "；", ",", ";", " "):
+        idx = t.rfind(sep, 0, soft_len + 1)
+        if idx >= max(6, soft_len // 2):
+            return t[:idx].rstrip("，、；,; ")
+    return t[: max(1, soft_len - 1)].rstrip("，、；,; ") + "…"
+
+
 def format_acquaintance_brief(
     acquaintance_card: dict[str, Any] | None,
     scene: str,
-    max_chars: int = 100,
+    max_chars: int = 220,
     now_utc: datetime | None = None,
+    soft_limit: bool = True,
 ) -> str:
-    """Render a compact <= 100-char 4D speaker summary for Prompt injection.
+    """Render a priority-budgeted 4D speaker summary for Prompt injection.
+    Uses soft-limit smart compaction so verbose boundaries never crowd out identity, traits, or recent states.
     Strictly enforces public-only isolation when scene == 'group'.
     """
     if not acquaintance_card:
@@ -298,20 +312,17 @@ def format_acquaintance_brief(
         priv = normalize_profile(acquaintance_card["private_profile"], relationship_level=lvl, now_utc=now)
         profiles.append(priv)
 
+    # Tier 1: Core identity (never dropped)
     parts: list[str] = [tier_label]
-
-    styles = [p["relationship"]["interaction_style"] for p in profiles if p["relationship"]["interaction_style"]]
-    if styles:
-        parts.append(styles[-1])
-
     addrs = [p["relationship"]["preferred_address"] for p in profiles if p["relationship"]["preferred_address"]]
     if addrs:
         parts.append(f"习惯叫:{addrs[-1]}")
 
-    boundaries = list(dict.fromkeys(b for p in profiles for b in p["relationship"]["boundaries"]))
-    if boundaries:
-        parts.append(f"雷区:{'/'.join(boundaries[:2])}")
+    styles = [p["relationship"]["interaction_style"] for p in profiles if p["relationship"]["interaction_style"]]
+    if styles:
+        parts.append(_soft_trim_clause(styles[-1], 34))
 
+    # Tier 2: High-signal traits & recent state
     traits = list(
         dict.fromkeys(
             x
@@ -320,18 +331,37 @@ def format_acquaintance_brief(
             for x in p["stable_traits"][cat]
         )
     )
+    if len(traits) < 3:
+        for p in profiles:
+            for clue in p.get("candidate_clues") or []:
+                val = str(clue.get("value") or "").strip()
+                if val and len(val) <= 24 and val not in traits:
+                    traits.append(val)
+                if len(traits) >= 4:
+                    break
     if traits:
         parts.append(f"特点:{'/'.join(traits[:4])}")
 
     states = list(dict.fromkeys(s["text"] for p in profiles for s in p["recent_states"]))
     if states:
-        parts.append(f"近况:{states[-1]}")
+        parts.append(f"近况:{_soft_trim_clause(states[-1], 36)}")
+
+    # Tier 3: Boundaries (compact cleanly if approaching soft budget)
+    boundaries = list(dict.fromkeys(b for p in profiles for b in p["relationship"]["boundaries"]))
+    if boundaries:
+        cur_len = len("；".join(parts))
+        full_b = f"雷区:{'/'.join(boundaries[:2])}"
+        if cur_len + len(full_b) + 1 <= max_chars:
+            parts.append(full_b)
+        else:
+            compact_b = "/".join(_soft_trim_clause(b, 20) for b in boundaries[:2])
+            parts.append(f"雷区:{compact_b}")
 
     summary = "；".join(parts)
-    if len(summary) > max_chars:
-        summary = summary[: max(1, max_chars - 1)] + "…"
+    hard_cap = max(max_chars + 60, int(max_chars * 1.35)) if soft_limit else max_chars
+    if len(summary) > hard_cap:
+        summary = _soft_trim_clause(summary, hard_cap)
     return summary
-
 
 def format_relationship_tone_hint(tier_key: str, scene: str) -> str:
     """Scale warmth, partiality, and micro-tease intensity by relationship tier and chat scene."""

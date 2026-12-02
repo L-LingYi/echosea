@@ -968,7 +968,7 @@ class CompanionPipeline(BrainDeliveryMixin, BrainMediaMixin, BrainFeedbackMixin)
             ).scalars().all()
             gid_str = str(envelope.group_id) if envelope.group_id else ""
             for ident in recent_idents:
-                if ident.qq_id in (bot_qq, envelope.sender_qq) or ident.qq_id in ident_rows:
+                if ident.qq_id == bot_qq or ident.qq_id in ident_rows:
                     continue
                 cards = ident.group_cards if isinstance(ident.group_cards, dict) else {}
                 pub = normalize_profile(ident.public_profile or {}, relationship_level=ident.relationship_level)
@@ -1001,9 +1001,11 @@ class CompanionPipeline(BrainDeliveryMixin, BrainMediaMixin, BrainFeedbackMixin)
                         "private_profile": ident.private_profile if envelope.scene == "private" else {},
                     },
                     envelope.scene,
-                    max_chars=90,
+                    max_chars=180,
                 )
                 extra_bits: list[str] = []
+                if q == envelope.sender_qq:
+                    extra_bits.append("即当前发言人本人")
                 if ident.nickname and disp and ident.nickname.strip() != disp:
                     extra_bits.append(f"昵称:{ident.nickname.strip()}")
                 if brief:

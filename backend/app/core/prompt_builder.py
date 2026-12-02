@@ -351,13 +351,13 @@ def build_prompt_messages(
     l4_card = memory_ctx.get("l4_acquaintance") or {}
     rel_level = int(l4_card.get("relationship_level") or 0)
     tier_key, _ = relationship_tier(rel_level)
-    speaker_brief = format_acquaintance_brief(l4_card, envelope.scene, max_chars=100)
+    speaker_brief = format_acquaintance_brief(l4_card, envelope.scene, max_chars=220)
     tone_guide = format_relationship_tone_hint(tier_key, envelope.scene)
 
     l5 = memory_ctx["l5_self_state"]
     dynamic_parts = [
         f"[当前场景] {'群聊' if envelope.scene == 'group' else '私聊'}（精力:{l5['energy_level']}，仅作节奏参考，绝不嘴上宣布睡觉/困了）",
-        f"[当前发言人画像] {sanitize_untrusted_text(speaker_brief, 140)}（自然聊，不要硬缝旧事）\n[熟度分寸指引] {tone_guide}",
+        f"[当前发言人画像] {sanitize_untrusted_text(speaker_brief, 280)}（自然聊，不要硬缝旧事）\n[熟度分寸指引] {tone_guide}",
     ]
     if group_air_hint:
         dynamic_parts.append(f"[群聊氛围感知] {group_air_hint}")
@@ -464,8 +464,12 @@ def build_prompt_messages(
         dynamic_parts.append(f"[本条消息提及/关联的群友档案] {safe_mentions}")
 
     safe_disp = sanitize_untrusted_text(envelope.display_name, 50)
+    pub_rel = (l4_card.get("public_profile") or {}).get("relationship") or {}
+    sender_alias = str(pub_rel.get("preferred_address") or "").strip()
+    alias_tag = f"、群里常叫「{sanitize_untrusted_text(sender_alias, 20)}」" if sender_alias and sender_alias != safe_disp else ""
     dynamic_parts.append(
-        f"[发言人归属锚点] 下面即将回复的这条消息由「{safe_disp}」(QQ:{envelope.sender_qq})发出，请准确对应说话对象。"
+        f"[发言人归属锚点] 下面即将回复的这条消息由「{safe_disp}」(QQ:{envelope.sender_qq}{alias_tag})发出，请准确对应说话对象；"
+        f"如对方提到不在档案里的群友外号/称呼，直接问是谁或坦白对不上号，绝不凭上下文瞎猜认错人。"
     )
 
     if decision.action == "soft_entry":
