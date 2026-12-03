@@ -29,7 +29,7 @@ def test_v1_4_1_readme_version_and_frontend_dark_mode_and_guides():
     app = create_app(settings_override=settings, force_memory_store=True)
 
     with TestClient(app) as client:
-        assert client.get("/healthz").json()["version"] == "2.3.7"
+        assert client.get("/healthz").json()["version"] == "2.3.8"
         html = client.get("/").text
         assert "echosea_appearance_v1" in html
         assert "/static/assets/" in html

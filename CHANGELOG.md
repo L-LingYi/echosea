@@ -1,5 +1,11 @@
 # 更新日志（Changelog）
 
+## v2.3.8 (2026-12-03)
+
+- **启动入口门卫默认阈值对齐 (`config.py`, `.env.example`)**: 同步 `Settings` 中的 `soft_entry_threshold`（`0.66`）、`group_topic_warmth_seconds`（`300.0`）与 `group_topic_warmth_floor`（`0.55`），修复 `main.py` 透传旧配置默认值导致新校准在重启后被覆盖的问题。
+- **TTS 纯标点过滤兼容日语假名 (`tts_service.py`)**: 将 `clean_text_for_tts` 的可朗读字符判定改为 Unicode `isalnum()`，修复「ありがとう」「おはよう」等纯平/片假名日语被误判为空内容的问题，同时继续拦截纯标点、省略号与纯表情。
+- **回归测试与文档同步 (`tests/test_v2_3_8_fixes.py`, `README.md`)**: 新增启动装配门卫阈值一致性与多语种 TTS 过滤回归测试，并同步 `README.md` 版本徽标至 `v2.3.8`。
+
 ## v2.3.7 (2026-12-03)
 
 - **表达库清洗与抓取防脏过滤 (`expression_service.py`, `reflection_service.py`)**: 重写旧版 `expression_bank` 种子语料去除「呀/嘛/咯/好家伙/笑死」等 AI 套话回灌；给 `_harvest_real_group_expressions` 增加短水词、重复叠字及测试问句过滤。

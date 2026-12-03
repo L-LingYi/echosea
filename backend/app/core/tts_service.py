@@ -486,7 +486,7 @@ def clean_text_for_tts(text: str) -> str:
     cleaned = PAREN_ACTION_RE.sub("", cleaned)
     cleaned = MD_RE.sub("", cleaned)
     cleaned = re.sub(r"[ \t]+", " ", cleaned).strip()
-    if not re.search(r"[\u4e00-\u9fffA-Za-z0-9]", cleaned):
+    if not any(ch.isalnum() for ch in cleaned):
         return ""
     return cleaned
 
