@@ -1,6 +1,6 @@
 # EchoSea（回声海）
 
-[![Version](https://img.shields.io/badge/version-v2.3.8-0F766E?style=flat-square)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-v2.3.9-0F766E?style=flat-square)](CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-3776AB?style=flat-square)](requirements.txt)
 [![OneBot v11](https://img.shields.io/badge/OneBot-v11%20%7C%20SnowLuma-0284C7?style=flat-square)](#snowluma-网关对接)

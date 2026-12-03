@@ -905,11 +905,7 @@ class CompanionPipeline(BrainDeliveryMixin, BrainMediaMixin, BrainFeedbackMixin)
             or (envelope.quoted_text or "").strip()
             or (envelope.expanded_reply_text or "").strip()
         )
-        mood_snapshot = await self.mood_service.observe_interaction(
-            envelope.raw_text or "",
-            addressed_to_bot=(decision.action == "direct_pass"),
-            user_qq=envelope.sender_qq,
-        )
+        pre_mood = await self.mood_service.get_snapshot(user_qq=envelope.sender_qq)
         query_embedding = await self.model_hub.embed_text(session, recall_query)
         memory_ctx = await self.memory_service.assemble_context(
             session=session,
@@ -918,7 +914,15 @@ class CompanionPipeline(BrainDeliveryMixin, BrainMediaMixin, BrainFeedbackMixin)
             group_id=envelope.group_id,
             query_text=recall_query,
             query_embedding=query_embedding,
-            current_valence=float((mood_snapshot or {}).get("valence", 0.0)),
+            current_valence=float((pre_mood or {}).get("valence", 0.0)),
+        )
+        l5_state = memory_ctx.get("l5_self_state") or {}
+        mood_snapshot = await self.mood_service.observe_interaction(
+            envelope.raw_text or "",
+            addressed_to_bot=(decision.action == "direct_pass"),
+            user_qq=envelope.sender_qq,
+            baseline_mood=str(l5_state.get("mood") or "relaxed"),
+            baseline_energy=int(l5_state.get("energy_level") or 80),
         )
         briefing_text = ""
         if self.web_perception is not None:

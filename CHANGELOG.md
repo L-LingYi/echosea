@@ -1,5 +1,12 @@
 # 更新日志（Changelog）
 
+## v2.3.9 (2026-12-03)
+
+- **三速异步状态模拟引擎 (`mood_service.py`)**: 在原有双速 PAD 情绪状态机基础上扩展慢速关系层与生活节律模拟——新增 `simulate_tick()` 纯数学后台节律推进（0 token、毫秒级同步作息情绪底色与 `social_battery` 社交电量自然回充），以及 14 天半衰期有界 EMA 关系信任（`trust` / `trust_tier`）与 48 小时自动过期的小约定提醒（`pending_expectation`）；所有状态统一翻译为自然中文心境提示注入 Prompt，杜绝原始浮点数污染。
+- **后台调度器连续模拟接入 (`scheduler.py`, `main.py`)**: 将 `mood_service` 接入 `CoreScheduler.run_tick()`，每 15 分钟随 `life_schedule` 同步自动推进一次全局氛围与社交电量模拟，保证热路径随时抽取最新预模拟状态。
+- **主链路低延迟快照与真实作息对齐 (`brain_service.py`, `prompt_builder.py`)**: 主回复热路径先以零写入 `get_snapshot()` 读取预模拟情绪效价驱动情景记忆召回，再结合真实 `l5_self_state`（作息情绪与精力）刷新即时交互状态；`<appraisal>` 评估块向后兼容可选 `dt`/`trust` 与 `expect` 字段解析。
+- **回归测试与文档同步 (`tests/test_v2_3_9_async_state_sim.py`, `README.md`)**: 新增后台节律模拟、社交电量耗尽/回充、慢层信任 EMA 防抖与有界衰减、`<appraisal>` 扩展字段及调度器联动测试，并同步 `README.md` 版本徽标至 `v2.3.9`。
+
 ## v2.3.8 (2026-12-03)
 
 - **启动入口门卫默认阈值对齐 (`config.py`, `.env.example`)**: 同步 `Settings` 中的 `soft_entry_threshold`（`0.66`）、`group_topic_warmth_seconds`（`300.0`）与 `group_topic_warmth_floor`（`0.55`），修复 `main.py` 透传旧配置默认值导致新校准在重启后被覆盖的问题。

@@ -58,18 +58,22 @@ def _parse_appraisal_payload(raw_inner: str) -> dict[str, Any]:
                     "tone": str(obj.get("tone") or "").strip()[:24],
                     "cause": str(obj.get("cause") or "").strip()[:80],
                     "thought": str(obj.get("thought") or "").strip()[:80],
+                    "dt": float(obj.get("dt", obj.get("trust", 0.0)) or 0.0),
+                    "expect": str(obj.get("expect") or "").strip()[:60],
                 }
         except Exception:
             pass
 
-    parsed: dict[str, Any] = {"dp": 0.0, "da": 0.0, "dd": 0.0, "tone": "", "cause": "", "thought": ""}
+    parsed: dict[str, Any] = {"dp": 0.0, "da": 0.0, "dd": 0.0, "dt": 0.0, "tone": "", "cause": "", "thought": "", "expect": ""}
     key_map = {
         "dp": "dp", "p": "dp", "valence": "dp", "愉悦": "dp",
         "da": "da", "a": "da", "arousal": "da", "唤醒": "da",
         "dd": "dd", "d": "dd", "dominance": "dd", "支配": "dd",
+        "dt": "dt", "trust": "dt", "信任": "dt",
         "tone": "tone", "基调": "tone", "情绪": "tone",
         "cause": "cause", "原因": "cause", "事件": "cause",
         "thought": "thought", "心声": "thought", "想法": "thought",
+        "expect": "expect", "期待": "expect", "约定": "expect",
     }
     for part in re.split(r"[|｜;；\n]+", inner):
         seg = part.strip()
@@ -83,7 +87,7 @@ def _parse_appraisal_payload(raw_inner: str) -> dict[str, Any]:
         raw_k = m.group(1).strip().lower()
         raw_v = m.group(2).strip()
         canon = key_map.get(raw_k)
-        if canon in ("dp", "da", "dd"):
+        if canon in ("dp", "da", "dd", "dt"):
             num_m = re.search(r"[+-]?\d+(?:\.\d+)?", raw_v)
             if num_m:
                 try:
@@ -96,6 +100,8 @@ def _parse_appraisal_payload(raw_inner: str) -> dict[str, Any]:
             parsed["cause"] = raw_v[:80]
         elif canon == "thought":
             parsed["thought"] = raw_v[:80]
+        elif canon == "expect":
+            parsed["expect"] = raw_v[:60]
     return parsed
 
 

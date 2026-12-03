@@ -329,6 +329,7 @@ def create_app(
             alert_service=alert_service,
             update_service=update_service,
             proactive_service=proactive_service,
+            mood_service=mood_service,
             timezone_name=settings.app_timezone,
         )
         app.state.core_scheduler = core_scheduler

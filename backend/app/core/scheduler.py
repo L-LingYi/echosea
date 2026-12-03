@@ -30,6 +30,7 @@ class CoreScheduler:
         alert_service: Any | None = None,
         update_service: Any | None = None,
         proactive_service: Any | None = None,
+        mood_service: Any | None = None,
         timezone_name: str = "Asia/Shanghai",
         schedule_interval_seconds: int = 900,
         trace_retention_days: int = 30,
@@ -41,6 +42,7 @@ class CoreScheduler:
         self.alert_service = alert_service
         self.update_service = update_service
         self.proactive_service = proactive_service
+        self.mood_service = mood_service
         self.timezone_name = timezone_name
         self.schedule_interval_seconds = schedule_interval_seconds
         self.trace_retention_days = max(1, int(trace_retention_days))
@@ -83,9 +85,18 @@ class CoreScheduler:
                 sync_due = True
         if sync_due and self.life_schedule is not None:
             try:
-                await self.life_schedule.sync_current_state(session, local_hour=local_dt.hour)
+                life_state = await self.life_schedule.sync_current_state(session, local_hour=local_dt.hour)
                 state["last_schedule_sync_at"] = utc_now.isoformat()
                 executed.append("life_schedule")
+                if self.mood_service is not None and hasattr(self.mood_service, "simulate_tick"):
+                    await self.mood_service.simulate_tick(
+                        baseline_mood=str(getattr(life_state, "mood", None) or "relaxed"),
+                        baseline_energy=int(getattr(life_state, "energy_level", None) or 80),
+                        activity=str(getattr(life_state, "current_activity", None) or ""),
+                        local_hour=local_dt.hour,
+                        now_ts=utc_now.timestamp(),
+                    )
+                    executed.append("mood_simulation")
             except Exception as exc:
                 logger.warning("CoreScheduler life_schedule sync failed [%s]: %s", type(exc).__name__, exc)
 
