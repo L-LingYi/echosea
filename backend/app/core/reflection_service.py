@@ -110,8 +110,8 @@ HIGH_PRIVACY_L2_CUES = (
 )
 
 # Threshold guardrail bounds
-THRESHOLD_MIN = 0.62
-THRESHOLD_MAX = 0.78
+THRESHOLD_MIN = 0.58
+THRESHOLD_MAX = 0.70
 THRESHOLD_STEP = 0.02
 
 OPENER_RE = re.compile(r"^[，,。！!？?\s~～]*([A-Za-z0-9]+|[\u4e00-\u9fff]{1,2})")
@@ -285,7 +285,7 @@ class ReflectionService:
             if cfg.get("last_threshold_tuned_date") == today_str:
                 continue
 
-            cur_thr = float(cfg.get("soft_entry_threshold", 0.78))
+            cur_thr = float(cfg.get("soft_entry_threshold", 0.66))
             delta = 0.0
             if success_rate >= 0.55 and reject_rate <= 0.05:
                 delta = -THRESHOLD_STEP

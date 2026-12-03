@@ -486,6 +486,8 @@ def clean_text_for_tts(text: str) -> str:
     cleaned = PAREN_ACTION_RE.sub("", cleaned)
     cleaned = MD_RE.sub("", cleaned)
     cleaned = re.sub(r"[ \t]+", " ", cleaned).strip()
+    if not re.search(r"[\u4e00-\u9fffA-Za-z0-9]", cleaned):
+        return ""
     return cleaned
 
 _MP3_BITRATES_V1_L3 = (0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0)

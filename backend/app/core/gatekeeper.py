@@ -98,13 +98,13 @@ class GatekeeperService:
     def __init__(
         self,
         store: StateStore,
-        soft_entry_threshold: float = 0.78,
+        soft_entry_threshold: float = 0.66,
         max_consecutive_turns: int = 4,
         attention_hot_seconds: float = 60.0,
         attention_decay_seconds: float = 240.0,
         max_attention_turns: int | None = None,
-        group_topic_warmth_seconds: float = 180.0,
-        group_topic_warmth_floor: float = 0.65,
+        group_topic_warmth_seconds: float = 300.0,
+        group_topic_warmth_floor: float = 0.55,
     ) -> None:
         self.store = store
         self.soft_entry_threshold = soft_entry_threshold
@@ -480,7 +480,7 @@ class GatekeeperService:
         if in_attention_window and consecutive_turns >= tighten_start:
             # Progressive tightening instead of hard cutoff: filters weak filler while keeping clear follow-ups alive
             extra_turns = consecutive_turns - tighten_start + 1
-            eff_thr = min(0.92, round(eff_thr + 0.08 * extra_turns, 3))
+            eff_thr = min(0.84, round(eff_thr + 0.04 * extra_turns, 3))
 
         tags: list[str] = []
         if attention_age_seconds is not None:
