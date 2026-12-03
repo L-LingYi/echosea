@@ -19,5 +19,4 @@ logs/
 .vscode/
 web/node_modules/
 web/.vite/
-
-
+.test_env/

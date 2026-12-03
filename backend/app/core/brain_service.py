@@ -824,11 +824,11 @@ class CompanionPipeline(BrainDeliveryMixin, BrainMediaMixin, BrainFeedbackMixin)
                             pass
             return {"handled": decision.action, "request_id": request_id, "decision": decision.model_dump()}
 
-        # 4.9 HUMA/Stephanie2-inspired soft_entry burst fatigue throttle (max 2 soft_entries per 60s per group)
+        # 4.9 HUMA/Stephanie2-inspired soft_entry burst fatigue throttle (max 4 soft_entries per 60s per group)
         if decision.action == "soft_entry" and envelope.scene == "group" and envelope.group_id is not None:
             now_ts = time.monotonic()
             recent_se = [t for t in self._soft_entry_recent_ts.get(envelope.group_id, []) if now_ts - t <= 60.0]
-            if len(recent_se) >= 2:
+            if len(recent_se) >= 4:
                 self._soft_entry_recent_ts[envelope.group_id] = recent_se
                 await self._trace(
                     session, request_id, envelope.scene, envelope.group_id, "gatekeeper", "soft_entry_throttled",

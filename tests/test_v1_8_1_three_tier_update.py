@@ -115,7 +115,7 @@ def test_tier2_inspect_and_totp_or_password_confirm_token(tmp_path):
         assert "查看 Diff 并确认" in bundle_js
         assert "auto_update_enabled" in bundle_js
         assert "/api/system/update/confirm-token" in bundle_js
-        assert client.get("/healthz").json()["version"] == "2.3.0"
+        assert client.get("/healthz").json()["version"] == "2.3.7"
 
         tok_login = client.post("/api/auth/login", json={"username": "admin", "password": "ConfirmPass2026!"}).json()["access_token"]
         headers = {"Authorization": f"Bearer {tok_login}"}

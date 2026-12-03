@@ -10,7 +10,7 @@ from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import resolve_timezone
-from app.models.db import PipelineTrace, SelfLifeState, SystemConfig
+from app.models.db import OutboxDelivery, PipelineTrace, SelfLifeState, SystemConfig, UsageMetric
 
 logger = logging.getLogger(__name__)
 
@@ -157,10 +157,20 @@ class CoreScheduler:
                 res_life = await session.execute(
                     delete(SelfLifeState).where(SelfLifeState.recorded_at < cutoff)
                 )
+                long_cutoff = utc_now - timedelta(days=max(90, self.trace_retention_days * 3))
+                res_usage = await session.execute(delete(UsageMetric).where(UsageMetric.created_at < long_cutoff))
+                res_outbox = await session.execute(delete(OutboxDelivery).where(OutboxDelivery.created_at < long_cutoff))
                 pruned_traces = int(res_traces.rowcount or 0)
                 pruned_life = int(res_life.rowcount or 0)
+                pruned_usage = int(res_usage.rowcount or 0)
+                pruned_outbox = int(res_outbox.rowcount or 0)
                 state["last_retention_cleanup_date"] = today_str
-                state["last_retention_pruned"] = {"pipeline_traces": pruned_traces, "self_life_states": pruned_life}
+                state["last_retention_pruned"] = {
+                    "pipeline_traces": pruned_traces,
+                    "self_life_states": pruned_life,
+                    "usage_metrics": pruned_usage,
+                    "outbox_deliveries": pruned_outbox,
+                }
                 executed.append("retention_cleanup")
                 if pruned_traces or pruned_life:
                     logger.info(

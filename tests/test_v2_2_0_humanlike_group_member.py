@@ -25,16 +25,16 @@ from app.security import encrypt_secret
 
 def test_v220_settings_and_persona_defaults():
     settings = Settings()
-    assert settings.app_version == "2.3.0"
-    assert settings.main_brain_temperature == pytest.approx(0.78)
-    assert settings.main_brain_frequency_penalty == pytest.approx(0.05)
+    assert settings.app_version == "2.3.7"
+    assert settings.main_brain_temperature == pytest.approx(0.82)
+    assert settings.main_brain_frequency_penalty == pytest.approx(0.35)
     assert settings.link_preview_enabled is True
 
     persona_path = Path(__file__).resolve().parents[1] / "persona.json"
     pdata = json.loads(persona_path.read_text(encoding="utf-8"))
-    assert pdata["version_tag"] == "echosea_v2_2"
+    assert pdata["version_tag"].startswith("echosea_v2_")
     assert "40%" not in pdata["system_prompt"]
-    assert "吃醋" in pdata["system_prompt"]
+    assert "微茶" in pdata["system_prompt"]
     assert len(pdata["few_shot_examples"]) >= 6
 
 

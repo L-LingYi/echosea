@@ -1,5 +1,12 @@
 # 更新日志（Changelog）
 
+## v2.3.7 (2026-12-03)
+
+- **表达库清洗与抓取防脏过滤 (`expression_service.py`, `reflection_service.py`)**: 重写旧版 `expression_bank` 种子语料去除「呀/嘛/咯/好家伙/笑死」等 AI 套话回灌；给 `_harvest_real_group_expressions` 增加短水词、重复叠字及测试问句过滤。
+- **多人热聊防断联 (`brain_service.py`)**: 将 60 秒全群 `soft_entry` 突发节流上限从 2 次放宽至 4 次，避免 2–3 位群友连续起哄接茬时突然静音。
+- **进化队列与长周期表维护 (`reflection_service.py`, `scheduler.py`)**: 降低 `group_expressions` 自动晋升门槛至 `usage_count >= 2`，自动过期 14 天以上积压的 `pending` 进化建议；为 `usage_metrics` 与 `outbox_deliveries` 增加 90 天保留期清理。
+- **TTS 音频模块解耦 (`tts_audio.py`, `tts_service.py`)**: 将纯 Python MP3 帧解析与静音点无损切分拆出至独立模块 `tts_audio.py`，保持 `tts_service.py` 完全向后兼容。
+
 ## v2.3.6 (2026-12-03)
 
 - **人设回血与去 AI 腔 (`persona.json`, `prompt_builder.py`)**: 恢复小呆呆标志性的微茶示弱、轻撩拉扯与偏心护短设定（群聊推拉点到即止、私聊/高熟度更黏人直球）；开放恋爱/人机恋与情感观点话题，禁止以「没谈过/超纲了」敷衍拒答，支持纸上谈兵拆 2–3 条自然气泡回复；解锁 `profile_schema.py` 群聊熟度指引中的微茶反撩权限，修复 `split_natural_bubbles` 中文句号后无空格不拆气泡的 Bug，禁用「硬撑」「嗓子要留着」「对待服务员」「吵架别翻旧账」等 AI 科普/拟人套话，并鼓励锐评模式在真实画像基础上增加幽默脑补。

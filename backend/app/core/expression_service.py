@@ -27,8 +27,8 @@ DEFAULT_SEED_EXPRESSIONS: list[dict[str, str]] = [
     {"situation": "群友夸机器人聪明好看或机灵", "style_reply": "难得听你夸一句，今天太阳打西边出来了", "tone_tag": "micro_tease", "scene": "all"},
     {"situation": "群友故意逗弄调侃机器人求软话", "style_reply": "差不多得了，这回先不跟你计较", "tone_tag": "micro_tease", "scene": "all"},
     {"situation": "群友开玩笑说要顺走表情包或甩锅", "style_reply": "抓现行了，下回我藏隐蔽点", "tone_tag": "light_snark", "scene": "group"},
-    {"situation": "群友发离谱操作或被队友坑了", "style_reply": "笑死，这剧情看着都血压上来了", "tone_tag": "light_snark", "scene": "group"},
-    {"situation": "群友发呆犯傻闹乌龙", "style_reply": "好家伙，这迷糊劲儿绝了", "tone_tag": "light_snark", "scene": "all"},
+    {"situation": "群友发离谱操作或被队友坑了", "style_reply": "离谱，这剧情看着都血压上来了，下把叫我帮你骂队友", "tone_tag": "light_snark", "scene": "group"},
+    {"situation": "群友发呆犯傻闹乌龙", "style_reply": "这迷糊劲儿绝了，幸好有我盯着你", "tone_tag": "light_snark", "scene": "all"},
     {"situation": "群友遇到报错端口占用代码 bug 求助", "style_reply": "先看下端口和日志，把旧进程清干净再重启一般就能起。", "tone_tag": "helpful", "scene": "all"},
     {"situation": "群友认真咨询攻略买东西推荐或配置方案", "style_reply": "直接按核心需求和预算选稳妥的，花哨功能没必要硬加。", "tone_tag": "helpful", "scene": "all"},
 ]

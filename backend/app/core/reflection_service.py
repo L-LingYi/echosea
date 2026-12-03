@@ -148,6 +148,18 @@ class ReflectionService:
         metabolism = await self.memory_service.metabolize_episodes(session, archive_after_days=30, now_utc=now)
 
         # 3. Bot expression self-audit on recent 20 replies
+        # Auto-expire stale pending evolution suggestions (>14d) so queue never piles up indefinitely
+        stale_sug_cutoff = now - timedelta(days=14)
+        stale_sugs = (
+            await session.execute(
+                select(EvolutionSuggestion).where(
+                    EvolutionSuggestion.status == "pending",
+                    EvolutionSuggestion.created_at < stale_sug_cutoff,
+                )
+            )
+        ).scalars().all()
+        for sug in stale_sugs:
+            sug.status = "expired"
         audit = await self._audit_bot_expression_habits(session, now)
 
         # 3.5. Autonomous review of pending auto-collected stickers (LLM batch or safe heuristic)
@@ -782,9 +794,13 @@ class ReflectionService:
                 continue
             q_txt = (prev.raw_text or "").strip()
             a_txt = (curr.raw_text or "").strip()
-            if not (6 <= len(q_txt) <= 45 and 2 <= len(a_txt) <= 16):
+            if not (6 <= len(q_txt) <= 45 and 4 <= len(a_txt) <= 18):
                 continue
-            if any(tok in q_txt or tok in a_txt for tok in ("http://", "https://", "[CQ:", "用语音", "发语音", "读一段")):
+            if any(tok in q_txt or tok in a_txt for tok in ("http://", "https://", "[CQ:", "用语音", "发语音", "读一段", "锐评", "测试", "哪位", "群友吗", "高级引导")):
+                continue
+            # Reject low-info repetitive fillers like "很好很好", "哈哈哈哈", "好的好的"
+            stripped_a = re.sub(r"[\s\W_]+", "", a_txt)
+            if len(stripped_a) < 4 or len(set(stripped_a)) <= 2:
                 continue
             if a_txt in existing_replies:
                 continue

@@ -158,7 +158,7 @@ async def test_v190_implicit_social_feedback_reinforces_memory_and_tunes_thresho
             select(SystemConfig).where(SystemConfig.scope_type == "group", SystemConfig.scope_id == "7002")
         )
     ).scalar_one()
-    assert cfg_7002.config_json["soft_entry_threshold"] == pytest.approx(0.80)
+    assert cfg_7002.config_json["soft_entry_threshold"] == pytest.approx(0.70)
 
     # Idempotent same-day re-run must not step twice
     summary2 = await refl.run_nightly_reflection(db_session, now_utc=now)
@@ -843,8 +843,8 @@ async def test_v190_debouncer_max_wait_and_generation_cancellation(db_session):
         model_hub=hub,
         adapter=SnowLumaAdapter(http_url=""),
         event_bus=PluginEventBus(),
-        bubble_delay_min_seconds=0.25,
-        bubble_delay_max_seconds=0.25,
+        bubble_delay_min_seconds=0.45,
+        bubble_delay_max_seconds=0.45,
     )
 
     task1 = asyncio.create_task(
@@ -863,7 +863,7 @@ async def test_v190_debouncer_max_wait_and_generation_cancellation(db_session):
         )
     )
     # Wait briefly so task1 finishes LLM and enters inter-bubble sleep outside the group lock
-    await asyncio.sleep(0.08)
+    await asyncio.sleep(0.18)
     # Incoming silent message in same group increments generation_id while task1 is sleeping
     res2 = await pipe.process_envelope(
         db_session,

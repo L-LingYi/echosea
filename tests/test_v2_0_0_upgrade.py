@@ -191,12 +191,12 @@ def test_v2_0_persona_pseudo_dry_and_sampling_fallback():
         ],
         bot_name="小呆呆",
     )
-    assert hint is not None and "换腔" in hint
+    assert hint is not None and "策略冷却" in hint
 
     no_hint = detect_recent_bot_cliche_streak(
         [
             {"is_bot": True, "text": "那你先哄我两句嘛"},
-            {"is_bot": True, "text": "行吧看你表现"},
+            {"is_bot": True, "text": "没问题看你表现"},
         ]
     )
     assert no_hint is None
@@ -406,14 +406,14 @@ def test_v2_0_diagnostics_bundle_and_real_slice_ab_replay():
     )
     app = create_app(settings_override=settings, force_memory_store=True)
     with TestClient(app) as client:
-        assert client.get("/healthz").json()["version"] == "2.3.0"
+        assert client.get("/healthz").json()["version"] == "2.3.7"
         tok = client.post("/api/auth/login", json={"username": "admin", "password": "V200TestPassword!"}).json()["access_token"]
         headers = {"Authorization": f"Bearer {tok}"}
 
         bundle_res = client.get("/api/ops/diagnostics/bundle", headers=headers)
         assert bundle_res.status_code == 200
         b = bundle_res.json()
-        assert b["version"] == "2.3.0"
+        assert b["version"] == "2.3.7"
         assert "latency_by_stage" in b
         assert "memory_stats" in b
         assert "briefing_source_distribution" in b

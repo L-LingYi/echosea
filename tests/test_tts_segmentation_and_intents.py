@@ -238,8 +238,8 @@ async def test_prompt_builder_includes_voice_length_guidance(db_session):
         decision=GatekeeperDecision(action="direct_pass", target="group_open", score=1.0, reason="explicit"),
     )
     sys_texts = "\n".join(m["content"] for m in msgs if m["role"] == "system")
-    assert "120 字以内" in sys_texts
-    assert "自动分段发送" in sys_texts
+    assert "15–80 字" in sys_texts
+    assert "完整念出" in sys_texts
 
 
 @pytest.mark.asyncio

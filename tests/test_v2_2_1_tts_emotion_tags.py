@@ -69,7 +69,7 @@ def test_v221_prompt_builder_voice_protocol_includes_emotion_tag_guidance():
     msgs = build_prompt_messages(persona=persona, memory_ctx=mem, envelope=env, decision=dec)
     dynamic_sys = msgs[-2]["content"]
     assert "<tts>" in dynamic_sys
-    assert "导演标签" in dynamic_sys
+    assert "情绪标签" in dynamic_sys
 
 
 @pytest.mark.asyncio
