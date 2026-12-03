@@ -8,6 +8,7 @@ import asyncio
 import base64
 import json
 import logging
+import math
 import re
 import time
 import uuid
@@ -544,6 +545,134 @@ def estimate_mp3_duration_seconds(data: bytes) -> float | None:
     return round(total_sec, 2) if frames > 0 else None
 
 
+def _parse_mp3_frames(data: bytes) -> list[tuple[int, int, float, float]]:
+    """Return list of (start_offset, end_offset, duration_sec, activity_score) for each MPEG Layer III frame."""
+    if not data or len(data) < 4:
+        return []
+    pos = 0
+    if data[:3] == b"ID3" and len(data) >= 10:
+        tag_size = (
+            ((data[6] & 0x7F) << 21)
+            | ((data[7] & 0x7F) << 14)
+            | ((data[8] & 0x7F) << 7)
+            | (data[9] & 0x7F)
+        )
+        pos = 10 + tag_size
+
+    frames: list[tuple[int, int, float, float]] = []
+    n = len(data)
+    while pos + 4 <= n:
+        if data[pos] != 0xFF or (data[pos + 1] & 0xE0) != 0xE0:
+            pos += 1
+            continue
+        b1, b2 = data[pos + 1], data[pos + 2]
+        version_id = (b1 >> 3) & 0x03
+        layer = (b1 >> 1) & 0x03
+        bitrate_idx = (b2 >> 4) & 0x0F
+        sr_idx = (b2 >> 2) & 0x03
+        padding = (b2 >> 1) & 0x01
+        if version_id == 1 or layer != 1 or bitrate_idx in (0, 15) or sr_idx == 3:
+            pos += 1
+            continue
+        sr = _MP3_SAMPLE_RATES[version_id][sr_idx]
+        if version_id == 3:
+            bitrate = _MP3_BITRATES_V1_L3[bitrate_idx] * 1000
+            samples_per_frame = 1152
+            frame_len = (144 * bitrate) // sr + padding
+        else:
+            bitrate = _MP3_BITRATES_V2_L3[bitrate_idx] * 1000
+            samples_per_frame = 576
+            frame_len = (72 * bitrate) // sr + padding
+        if frame_len < 4 or pos + frame_len > n:
+            break
+        payload = data[pos + 4 : pos + frame_len]
+        if not frames and (b"Xing" in payload[:48] or b"Info" in payload[:48]):
+            pos += frame_len
+            continue
+        body = payload[12:] if len(payload) > 16 else payload
+        if body:
+            active_bytes = sum(1 for byte in body if byte not in (0, 255))
+            activity = (active_bytes / len(body)) + (len(set(body)) / 256.0)
+        else:
+            activity = 0.0
+        frames.append((pos, pos + frame_len, samples_per_frame / sr, activity))
+        pos += frame_len
+    return frames
+
+
+def split_mp3_audio_by_silence(
+    data: bytes,
+    max_chunk_seconds: float = 48.0,
+    min_chunk_seconds: float = 12.0,
+) -> list[tuple[bytes, float]] | None:
+    """Losslessly split an MP3 stream into balanced <= max_chunk_seconds chunks at the quietest pause frames."""
+    frames = _parse_mp3_frames(data)
+    if len(frames) < 4:
+        return None
+    total_sec = sum(f[2] for f in frames)
+    if total_sec <= max_chunk_seconds:
+        return [(data[frames[0][0] : frames[-1][1]], round(total_sec, 2))]
+
+    num_chunks = max(2, math.ceil(total_sec / max_chunk_seconds))
+    cum_t: list[float] = []
+    acc = 0.0
+    for f in frames:
+        acc += f[2]
+        cum_t.append(acc)
+    n_f = len(frames)
+    smooth_act = [
+        sum(frames[j][3] for j in range(max(0, i - 2), min(n_f, i + 3))) / (min(n_f, i + 3) - max(0, i - 2))
+        for i in range(n_f)
+    ]
+
+    cut_indices: list[int] = [0]
+    prev_idx = 0
+    prev_t = 0.0
+    for k in range(1, num_chunks):
+        rem_chunks = num_chunks - k
+        ideal_t = prev_t + (total_sec - prev_t) / (rem_chunks + 1)
+        lo_t = max(prev_t + min_chunk_seconds, ideal_t - 12.0)
+        hi_t = min(prev_t + max_chunk_seconds, total_sec - rem_chunks * min_chunk_seconds, ideal_t + 8.0)
+        if hi_t < lo_t:
+            hi_t = min(prev_t + max_chunk_seconds, total_sec - 1.0)
+            lo_t = min(lo_t, hi_t)
+
+        best_idx: int | None = None
+        best_score = float("inf")
+        for idx in range(prev_idx + 1, n_f - 1):
+            t = cum_t[idx]
+            if t < lo_t:
+                continue
+            if t > hi_t:
+                break
+            score = smooth_act[idx] + abs(t - ideal_t) * 0.015
+            if score < best_score:
+                best_score = score
+                best_idx = idx
+
+        if best_idx is None:
+            best_idx = prev_idx + 1
+            for idx in range(prev_idx + 1, n_f - 1):
+                if cum_t[idx] <= prev_t + max_chunk_seconds:
+                    best_idx = idx
+                else:
+                    break
+        cut_indices.append(best_idx + 1)
+        prev_idx = best_idx + 1
+        prev_t = cum_t[best_idx]
+    cut_indices.append(n_f)
+
+    chunks: list[tuple[bytes, float]] = []
+    for a, b in zip(cut_indices[:-1], cut_indices[1:]):
+        if a >= b:
+            continue
+        seg_bytes = data[frames[a][0] : frames[b - 1][1]]
+        seg_dur = round(sum(f[2] for f in frames[a:b]), 2)
+        if seg_bytes and seg_dur > 0:
+            chunks.append((seg_bytes, seg_dur))
+    return chunks if len(chunks) >= 2 else None
+
+
 def max_chars_for_tts(max_duration_seconds: float, speed: float, chars_per_sec: float = 3.2) -> int:
     """Compute a safe character budget whose real spoken duration stays comfortably below max_duration_seconds."""
     safe_speed = max(0.1, float(speed))
@@ -678,6 +807,8 @@ class DoubaoTTSService:
         style_tag: str | None = None,
         context_text_override: str | None = None,
         speed_override: float | None = None,
+        bypass_est_limit: bool = False,
+        return_raw_on_too_long: bool = False,
     ) -> dict[str, Any]:
         resolved_tag = (style_tag or "").strip() or None
         if resolved_tag is None:
@@ -722,7 +853,7 @@ class DoubaoTTSService:
         session.add(delivery)
         await session.flush()
 
-        if not cleaned or est_duration > self.max_duration_seconds:
+        if not cleaned or (not bypass_est_limit and est_duration > self.max_duration_seconds):
             delivery.synthesis_status = "fallback_text"
             delivery.onebot_status = "skipped"
             delivery.status = "fallback_text"
@@ -781,6 +912,20 @@ class DoubaoTTSService:
 
             hard_limit = max(self.max_duration_seconds, 58.0) if self._synthesizer is None else self.max_duration_seconds
             if actual_duration > hard_limit:
+                if return_raw_on_too_long:
+                    return {
+                        "ok": False,
+                        "delivery_id": delivery.id,
+                        "audio_bytes": audio_bytes,
+                        "duration_seconds": actual_duration,
+                        "cleaned_text": cleaned,
+                        "style_tag": resolved_tag,
+                        "context_text": context_text,
+                        "emotion": recorded_emotion,
+                        "speed": speed,
+                        "fallback_text": display_fallback,
+                        "reason": f"audio_too_long_{actual_duration:.1f}s",
+                    }
                 delivery.synthesis_status = "fallback_text"
                 delivery.onebot_status = "skipped"
                 delivery.status = "fallback_text"
@@ -866,9 +1011,11 @@ class DoubaoTTSService:
         whole_max_chars = max_chars_for_tts(self.max_duration_seconds, whole_speed)
 
         forced_split_max: int | None = None
-        # Whole-passage-first: keep everything in ONE cohesive synthesis unless exceeding single-voice limit
+        # Whole-passage-first: submit up to 300 chars in ONE cohesive Doubao V3 call for best prosody;
+        # if actual MP3 exceeds QQ limit, losslessly split at quiet inter-sentence pauses instead of re-synthesizing.
         whole_inline_cues = extract_inline_voice_cues(text)
-        if len(cleaned) <= whole_max_chars:
+        whole_passage_budget = max(whole_max_chars, 300) if self._synthesizer is None else whole_max_chars
+        if len(cleaned) <= whole_passage_budget:
             whole_context = build_v3_context_text(
                 all_tags,
                 emotion=emotion,
@@ -890,18 +1037,86 @@ class DoubaoTTSService:
                 style_tag=tag_label,
                 context_text_override=whole_context,
                 speed_override=whole_speed,
+                bypass_est_limit=(self._synthesizer is None),
+                return_raw_on_too_long=True,
             )
             reason_str = str(res.get("reason") or "")
-            if res.get("ok") or not reason_str.startswith("audio_too_long_") or len(cleaned) < 40:
-                if not res.get("ok"):
-                    res["fallback_text"] = display_fallback
-                return {
-                    **res,
-                    "segments": [res] if res.get("ok") else [],
-                    "segment_count": 1,
-                    "style_tags": all_tags,
-                }
-            logger.info("TTS whole passage hit %s for %d chars; auto-splitting into segments", reason_str, len(cleaned))
+            if res.get("ok"):
+                return {**res, "segments": [res], "segment_count": 1, "style_tags": all_tags}
+            if reason_str.startswith("audio_too_long_") and res.get("audio_bytes"):
+                audio_chunks = split_mp3_audio_by_silence(
+                    res["audio_bytes"],
+                    max_chunk_seconds=min(48.0, float(self.max_duration_seconds) + 3.0),
+                )
+                if audio_chunks and len(audio_chunks) <= max(self.max_segments, 4):
+                    first_row = await session.get(TTSDelivery, res["delivery_id"])
+                    seg_outputs: list[dict[str, Any]] = []
+                    total_dur = 0.0
+                    for idx, (chunk_bytes, chunk_dur) in enumerate(audio_chunks):
+                        total_dur += chunk_dur
+                        if idx == 0 and first_row is not None:
+                            first_row.duration_seconds = chunk_dur
+                            first_row.synthesis_status = "synthesized"
+                            first_row.onebot_status = "pending"
+                            first_row.status = "synthesized"
+                            first_row.fallback_reason = None
+                            row_id = first_row.id
+                        else:
+                            row = TTSDelivery(
+                                request_id=request_id,
+                                scene=scene,
+                                target_id=target_id,
+                                intent=intent,
+                                cleaned_text=f"({idx + 1}/{len(audio_chunks)})",
+                                emotion=str(res.get("emotion") or emotion)[:32],
+                                speed_ratio=float(res.get("speed") or whole_speed),
+                                duration_seconds=chunk_dur,
+                                synthesis_status="synthesized",
+                                onebot_status="pending",
+                                status="synthesized",
+                            )
+                            session.add(row)
+                            await session.flush()
+                            row_id = row.id
+                        seg_outputs.append({
+                            "ok": True,
+                            "delivery_id": row_id,
+                            "audio_b64": base64.b64encode(chunk_bytes).decode("ascii"),
+                            "duration_seconds": chunk_dur,
+                            "cleaned_text": cleaned if idx == 0 else "",
+                            "synthesis_status": "synthesized",
+                            "style_tag": tag_label,
+                            "context_text": whole_context,
+                        })
+                    await session.flush()
+                    logger.info(
+                        "TTS whole passage (%ss, %d chars) losslessly split into %d MP3 segments at silence boundaries",
+                        res.get("duration_seconds"), len(cleaned), len(seg_outputs),
+                    )
+                    return {
+                        "ok": True,
+                        "delivery_id": seg_outputs[0]["delivery_id"],
+                        "segments": seg_outputs,
+                        "segment_count": len(seg_outputs),
+                        "duration_seconds": round(total_dur, 2),
+                        "cleaned_text": cleaned,
+                        "synthesis_status": "synthesized",
+                        "style_tag": tag_label,
+                        "style_tags": all_tags,
+                        "split_mode": "audio_silence",
+                    }
+                first_row = await session.get(TTSDelivery, res["delivery_id"])
+                if first_row is not None:
+                    first_row.synthesis_status = "fallback_text"
+                    first_row.onebot_status = "skipped"
+                    first_row.status = "fallback_text"
+                    first_row.fallback_reason = reason_str
+                    await session.flush()
+            if not reason_str.startswith("audio_too_long_") or len(cleaned) < 40:
+                res.pop("audio_bytes", None)
+                res["fallback_text"] = display_fallback
+                return {**res, "segments": [], "segment_count": 1, "style_tags": all_tags}
+            logger.info("TTS whole passage hit %s for %d chars; falling back to text-split segments", reason_str, len(cleaned))
             forced_split_max = max(30, len(cleaned) // 2 + 8)
 
         # Over-limit path: split into sentence-aligned pieces using the slowest tag speed, then pack into fewest chunks
