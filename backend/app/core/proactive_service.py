@@ -28,9 +28,9 @@ from app.models.schemas import MessageEnvelope
 logger = logging.getLogger(__name__)
 
 PROMISE_EVENT_RE = re.compile(
-    r"(今晚|明早|明天|下午|周末|一会儿|等会|晚上)"
+    r"(今晚|明早|明天|下午|周末|一会儿|等会|晚上|最近|待会|改天)"
     r"[^，。！？\n]{0,14}"
-    r"(面试|考试|开飞机|开黑|体检|出差|答辩|相亲|聚餐|出发|上号|汇报|手术|比赛)"
+    r"(面试|考试|开飞机|开黑|体检|出差|答辩|相亲|聚餐|出发|上号|汇报|手术|比赛|想玩|约会|加班|熬夜|睡觉|看电影|买|吃火锅|旅游|复诊)"
 )
 
 
@@ -226,7 +226,7 @@ class ProactiveOutreachService:
         self,
         session: AsyncSession,
         now_utc: datetime | None = None,
-        min_silence_seconds: float = 21600.0,
+        min_silence_seconds: float = 14400.0,
     ) -> int:
         """Send at most 1/day casual topic bubble in a long-silent group if today's briefing matches group interests."""
         if not self.enabled:
@@ -283,25 +283,38 @@ class ProactiveOutreachService:
                 if len(str(p).strip()) >= 2:
                     topic_tokens.add(str(p).strip().lower())
 
-            if not topic_tokens:
-                continue
-
             best_item: dict[str, Any] | None = None
             best_score = 0.0
-            for item in briefing.source_items:
-                title = str(item.get("title") or "").lower()
-                hits = sum(1 for tok in topic_tokens if tok in title)
-                if hits > 0:
-                    score = min(1.0, 0.45 + 0.25 * (hits - 1))
-                    if score > best_score:
-                        best_score = score
-                        best_item = item
+            if topic_tokens:
+                for item in briefing.source_items:
+                    title = str(item.get("title") or "").lower()
+                    hits = sum(1 for tok in topic_tokens if tok in title)
+                    if hits > 0:
+                        score = min(1.0, 0.45 + 0.25 * (hits - 1))
+                        if score > best_score:
+                            best_score = score
+                            best_item = item
 
-            if best_item is None or best_score < 0.45:
+            recent_amb_topic = ""
+            if amb_rows:
+                first_topics = [str(t).strip() for t in (amb_rows[0].topics or []) if len(str(t).strip()) >= 2]
+                if first_topics:
+                    recent_amb_topic = first_topics[0]
+
+            if best_item is not None and best_score >= 0.45:
+                title = str(best_item.get("title") or "").strip()
+                prompt_hint = f"新闻标题：{title}"
+                bubble = f"刚刷到个有意思的，{title[:38]}… 你们关注这茬没"
+            elif recent_amb_topic:
+                title = recent_amb_topic
+                prompt_hint = f"群里前阵子聊过的话题：{recent_amb_topic}（自然顺着带一句或问下进展，带点熟络轻撩感）"
+                bubble = f"群里怎么静悄悄的，之前聊的{recent_amb_topic}后来咋样了"
+            elif briefing.source_items:
+                title = str(briefing.source_items[0].get("title") or "").strip()
+                prompt_hint = f"今日热榜新闻：{title}"
+                bubble = f"群里安静半天了，刚刷到「{title[:32]}」，你们都在摸鱼吗"
+            else:
                 continue
-
-            title = str(best_item.get("title") or "").strip()
-            bubble = f"刚刷到个有意思的，{title[:38]}… 你们关注这茬没"
             if self.model_hub is not None:
                 try:
                     comp = await self.model_hub.chat_complete(
@@ -309,7 +322,7 @@ class ProactiveOutreachService:
                         slot="main_brain",
                         messages=[
                             {"role": "system", "content": "你是小呆呆，群里安静半天了，你刚刷到一条和大家兴趣相关的新闻，用 1 句 10-25 字口语化吐槽或搭话扔进群里，不要说早安/大家在干嘛。"},
-                            {"role": "user", "content": f"新闻标题：{title}"},
+                            {"role": "user", "content": prompt_hint},
                         ],
                         temperature=0.95,
                         max_tokens=80,

@@ -960,8 +960,21 @@ class CompanionPipeline(BrainDeliveryMixin, BrainMediaMixin, BrainFeedbackMixin)
             ).scalars().all():
                 ident_rows[row.qq_id] = row
 
+        # If user asks to roast/comment on "他/她/楼上" without explicit @ or reply, resolve the latest other human speaker in L1
+        raw_text_stripped = (envelope.raw_text or "").strip()
+        if (
+            not other_mentioned_qqs
+            and envelope.scene == "group"
+            and re.search(r"(?:锐评|点评|评价|辣评|吐槽|怎么看).{0,6}(?:他|她|楼上|前面|这位|那位)", raw_text_stripped)
+        ):
+            for m in reversed(memory_ctx.get("l1_working") or []):
+                sq = int(m.get("sender_qq") or 0)
+                if sq and sq != bot_qq and sq != envelope.sender_qq:
+                    other_mentioned_qqs.append(sq)
+                    break
+
         # Also resolve group members referenced by custom preferred_address / nickname / group card in raw_text
-        raw_lower = (envelope.raw_text or "").strip().lower()
+        raw_lower = raw_text_stripped.lower()
         if raw_lower and len(other_mentioned_qqs) < 4:
             recent_idents = (
                 await session.execute(select(QQIdentity).order_by(QQIdentity.last_seen_at.desc()).limit(80))
@@ -1008,6 +1021,7 @@ class CompanionPipeline(BrainDeliveryMixin, BrainMediaMixin, BrainFeedbackMixin)
                     extra_bits.append("即当前发言人本人")
                 if ident.nickname and disp and ident.nickname.strip() != disp:
                     extra_bits.append(f"昵称:{ident.nickname.strip()}")
+                extra_bits.append(f"好感/熟度:{ident.relationship_level}")
                 if brief:
                     extra_bits.append(brief)
                 meta_str = f" [{'；'.join(extra_bits)}]" if extra_bits else ""

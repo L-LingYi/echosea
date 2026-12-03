@@ -282,7 +282,8 @@ _READ_QUOTE_IMPERATIVE_RE = re.compile(
 )
 _VOICE_REQUEST_RE = re.compile(
     r"(?:发|来|整|录)(?:一?[条段个句声])?语音"
-    r"|用语言(?:说|讲|念|读|回|唱)"
+    r"|用语言(?:说|讲|念|读|回|唱|自我介绍|介绍|背|聊)"
+    r"|(?:用(?:中文|英文|英语|日语|日文|韩语|粤语|方言))(?:背诵|背一下|背|朗诵|朗读|念|读)"
     r"|(?:想听|听听|听)(?:你|一下你|听你).{0,6}(?:说|讲|念|读|背|唱|叫|喊|哄|夸|骂|吐槽|声音|嗓音|声线)"
 )
 _RECITE_IMPERATIVE_RE = re.compile(
@@ -543,11 +544,12 @@ def estimate_mp3_duration_seconds(data: bytes) -> float | None:
     return round(total_sec, 2) if frames > 0 else None
 
 
-def max_chars_for_tts(max_duration_seconds: float, speed: float) -> int:
-    """Compute the largest character count whose estimated duration never exceeds max_duration_seconds."""
+def max_chars_for_tts(max_duration_seconds: float, speed: float, chars_per_sec: float = 3.2) -> int:
+    """Compute a safe character budget whose real spoken duration stays comfortably below max_duration_seconds."""
     safe_speed = max(0.1, float(speed))
-    limit = max(1, int(max_duration_seconds * 4.2 * safe_speed))
-    while limit > 1 and round(max(1.0, limit / (4.2 * safe_speed)), 2) > max_duration_seconds:
+    cps = max(2.0, float(chars_per_sec))
+    limit = max(1, int(max_duration_seconds * cps * safe_speed))
+    while limit > 1 and round(max(1.0, limit / (cps * safe_speed)), 2) > max_duration_seconds:
         limit -= 1
     return limit
 
@@ -863,6 +865,7 @@ class DoubaoTTSService:
         ) if clean_parts else resolve_style_speed(None, emotion=emotion)
         whole_max_chars = max_chars_for_tts(self.max_duration_seconds, whole_speed)
 
+        forced_split_max: int | None = None
         # Whole-passage-first: keep everything in ONE cohesive synthesis unless exceeding single-voice limit
         whole_inline_cues = extract_inline_voice_cues(text)
         if len(cleaned) <= whole_max_chars:
@@ -888,14 +891,18 @@ class DoubaoTTSService:
                 context_text_override=whole_context,
                 speed_override=whole_speed,
             )
-            if not res.get("ok"):
-                res["fallback_text"] = display_fallback
-            return {
-                **res,
-                "segments": [res] if res.get("ok") else [],
-                "segment_count": 1,
-                "style_tags": all_tags,
-            }
+            reason_str = str(res.get("reason") or "")
+            if res.get("ok") or not reason_str.startswith("audio_too_long_") or len(cleaned) < 40:
+                if not res.get("ok"):
+                    res["fallback_text"] = display_fallback
+                return {
+                    **res,
+                    "segments": [res] if res.get("ok") else [],
+                    "segment_count": 1,
+                    "style_tags": all_tags,
+                }
+            logger.info("TTS whole passage hit %s for %d chars; auto-splitting into segments", reason_str, len(cleaned))
+            forced_split_max = max(30, len(cleaned) // 2 + 8)
 
         # Over-limit path: split into sentence-aligned pieces using the slowest tag speed, then pack into fewest chunks
         split_speed = (
@@ -904,6 +911,8 @@ class DoubaoTTSService:
             else whole_speed
         )
         split_max_chars = max_chars_for_tts(self.max_duration_seconds, min(whole_speed, split_speed))
+        if forced_split_max is not None:
+            split_max_chars = min(split_max_chars, forced_split_max)
 
         piece_items: list[tuple[str | None, str]] = []
         for p_tag, p_txt in clean_parts:
