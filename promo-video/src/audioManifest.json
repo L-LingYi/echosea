@@ -1,0 +1,49 @@
+{
+  "hasAudio": true,
+  "provider": "doubao-seed-tts-3.0",
+  "speaker": "multi_male_ruyayichen_v3_uranus_bigtts",
+  "bgmSource": "procedural-ambient-wav",
+  "bgmFile": "audio/bgm.wav",
+  "scenes": {
+    "intro": {
+      "file": "audio/doubao-scene-1.mp3",
+      "audioDurationSec": 18.03,
+      "durationSec": 19.3
+    },
+    "gatekeeper": {
+      "file": "audio/doubao-scene-2.mp3",
+      "audioDurationSec": 22.18,
+      "durationSec": 23.4
+    },
+    "memory": {
+      "file": "audio/doubao-scene-3.mp3",
+      "audioDurationSec": 27.59,
+      "durationSec": 28.8
+    },
+    "emotion": {
+      "file": "audio/doubao-scene-4.mp3",
+      "audioDurationSec": 24.43,
+      "durationSec": 25.7
+    },
+    "anti_ai": {
+      "file": "audio/doubao-scene-5.mp3",
+      "audioDurationSec": 23.3,
+      "durationSec": 24.6
+    },
+    "multimodal": {
+      "file": "audio/doubao-scene-6.mp3",
+      "audioDurationSec": 22.39,
+      "durationSec": 23.6
+    },
+    "console": {
+      "file": "audio/doubao-scene-7.mp3",
+      "audioDurationSec": 23.23,
+      "durationSec": 24.5
+    },
+    "outro": {
+      "file": "audio/doubao-scene-8.mp3",
+      "audioDurationSec": 19.57,
+      "durationSec": 20.8
+    }
+  }
+}

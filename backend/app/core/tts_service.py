@@ -14,6 +14,7 @@ import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable
+from urllib.parse import quote
 
 import httpx
 from sqlalchemy import func, select
@@ -27,60 +28,82 @@ logger = logging.getLogger(__name__)
 
 DOUBAO_TTS_PRESET_VOICES: list[dict[str, str]] = [
     {
+        "id": "multi_female_tuanzi_v3_uranus_bigtts",
+        "label": "团子 3.0（通用/陪伴 · 推荐）",
+        "resource_id": "doubao-seed-tts-3.0",
+        "base_url": "https://voice.cn-beijing.volces.com/api/v3/text-to-speech",
+        "meta": "doubao-seed-tts-3.0 · 女声",
+    },
+    {
+        "id": "multi_female_wenrouxiaoya_v3_uranus_bigtts",
+        "label": "温柔小雅 3.0（通用/温和）",
+        "resource_id": "doubao-seed-tts-3.0",
+        "base_url": "https://voice.cn-beijing.volces.com/api/v3/text-to-speech",
+        "meta": "doubao-seed-tts-3.0 · 女声",
+    },
+    {
+        "id": "multi_female_zhixingnv_v3_uranus_bigtts",
+        "label": "知性女声 3.0（通用/叙事）",
+        "resource_id": "doubao-seed-tts-3.0",
+        "base_url": "https://voice.cn-beijing.volces.com/api/v3/text-to-speech",
+        "meta": "doubao-seed-tts-3.0 · 女声",
+    },
+    {
+        "id": "multi_female_liuchangnv_v3_uranus_bigtts",
+        "label": "流畅女声 3.0（视频配音）",
+        "resource_id": "doubao-seed-tts-3.0",
+        "base_url": "https://voice.cn-beijing.volces.com/api/v3/text-to-speech",
+        "meta": "doubao-seed-tts-3.0 · 女声",
+    },
+    {
+        "id": "multi_male_ruyayichen_v3_uranus_bigtts",
+        "label": "儒雅逸辰 3.0（视频配音）",
+        "resource_id": "doubao-seed-tts-3.0",
+        "base_url": "https://voice.cn-beijing.volces.com/api/v3/text-to-speech",
+        "meta": "doubao-seed-tts-3.0 · 男声",
+    },
+    {
+        "id": "multi_male_shenyeboke_v3_uranus_bigtts",
+        "label": "深夜播客 3.0（有声/夜聊）",
+        "resource_id": "doubao-seed-tts-3.0",
+        "base_url": "https://voice.cn-beijing.volces.com/api/v3/text-to-speech",
+        "meta": "doubao-seed-tts-3.0 · 男声",
+    },
+    {
+        "id": "multi_male_yangguangqingnian_v3_uranus_bigtts",
+        "label": "阳光青年 3.0（通用/青年）",
+        "resource_id": "doubao-seed-tts-3.0",
+        "base_url": "https://voice.cn-beijing.volces.com/api/v3/text-to-speech",
+        "meta": "doubao-seed-tts-3.0 · 男声",
+    },
+    {
         "id": "zh_female_vv_uranus_bigtts",
-        "label": "Vivi 3.0（多语种/多方言，高表现力情感演绎，推荐）",
-        "resource_id": "seed-tts-3.0",
-        "meta": "seed-tts-3.0 · 女声",
-    },
-    {
-        "id": "zh_female_shuangkuaisisi_uranus_bigtts",
-        "label": "爽快思思（自然聊天气息、活泼亲切）",
-        "resource_id": "seed-tts-3.0",
-        "meta": "seed-tts-3.0 · 女声",
-    },
-    {
-        "id": "zh_female_zhixingnv_uranus_bigtts",
-        "label": "知性女声（温柔沉稳、叙事自然）",
-        "resource_id": "seed-tts-3.0",
-        "meta": "seed-tts-3.0 · 女声",
-    },
-    {
-        "id": "zh_female_sajiaonvyou_moon_bigtts",
-        "label": "撒娇女友（甜美俏皮、陪伴场景）",
-        "resource_id": "seed-tts-3.0",
-        "meta": "seed-tts-3.0 · 女声",
-    },
-    {
-        "id": "zh_female_tianmeixiaoyuan_moon_bigtts",
-        "label": "甜美小源（轻快温柔日常聊天）",
-        "resource_id": "seed-tts-3.0",
-        "meta": "seed-tts-3.0 · 女声",
-    },
-    {
-        "id": "zh_male_yuanboxiaoshu_uranus_bigtts",
-        "label": "渊博小叔（沉稳磁性旁白/聊天）",
-        "resource_id": "seed-tts-3.0",
-        "meta": "seed-tts-3.0 · 男声",
-    },
-    {
-        "id": "zh_male_shenyeboke_uranus_bigtts",
-        "label": "深夜播客（松弛感男声、夜聊氛围）",
-        "resource_id": "seed-tts-3.0",
-        "meta": "seed-tts-3.0 · 男声",
-    },
-    {
-        "id": "zh_male_cixingjieshuonan_uranus_bigtts",
-        "label": "磁性解说男声（张力强、抑扬顿挫）",
-        "resource_id": "seed-tts-3.0",
-        "meta": "seed-tts-3.0 · 男声",
+        "label": "Vivi 2.0（openspeech V3 接口）",
+        "resource_id": "seed-tts-2.0",
+        "base_url": "https://openspeech.bytedance.com/api/v3/tts/unidirectional",
+        "meta": "seed-tts-2.0 · 女声",
     },
     {
         "id": "BV700_V2_streaming",
         "label": "灿灿 V2（经典 V1 接口兼容音色）",
         "resource_id": "volcano_tts",
+        "base_url": "https://openspeech.bytedance.com/api/v1/tts",
         "meta": "volcano_tts · V1",
     },
 ]
+
+
+def build_doubao_tts3_url(base_url: str, voice_id: str) -> str:
+    """Resolve Doubao TTS 3.0 streaming endpoint URL with {voice_id} path segment."""
+    clean_base = (base_url or "https://voice.cn-beijing.volces.com/api/v3/text-to-speech").strip().rstrip("/")
+    enc_voice = quote((voice_id or "").strip(), safe="")
+    if "{voice_id}" in clean_base:
+        return clean_base.replace("{voice_id}", enc_voice)
+    if clean_base.endswith("/streaming"):
+        return clean_base
+    if "/api/v3/text-to-speech" in clean_base:
+        return f"{clean_base}/{enc_voice}/streaming"
+    return f"{clean_base}/api/v3/text-to-speech/{enc_voice}/streaming"
 
 
 def resolve_doubao_v3_resource_id(model_name: str, extra: dict[str, Any] | None) -> str:
@@ -1323,6 +1346,62 @@ class DoubaoTTSService:
         http_client: httpx.AsyncClient | None = None,
     ) -> tuple[bytes, float]:
         extra = provider.extra_config or {}
+        is_tts3 = (
+            "/api/v3/text-to-speech" in provider.base_url
+            or "volces.com" in provider.base_url.lower()
+            or str(extra.get("resource_id") or extra.get("model_id") or "").strip() == "doubao-seed-tts-3.0"
+        )
+        if is_tts3:
+            speaker = (provider.model_name or str(extra.get("voice_type") or "")).strip()
+            url = build_doubao_tts3_url(provider.base_url, speaker)
+            headers = {
+                "Content-Type": "application/json",
+                "X-Api-Key": api_key,
+                "X-Request-Id": str(uuid.uuid4()),
+            }
+            base_speed = float(extra["speed_ratio"]) if extra.get("speed_ratio") is not None else 1.0
+            eff_speed = base_speed if extra.get("lock_speed_ratio") else max(0.5, min(2.0, round(base_speed * float(speed), 3)))
+            ctx_hint = (context_text or "").strip() or str(extra.get("default_context_text") or "").strip()
+            model_id = str(extra.get("model_id") or "doubao-seed-tts-3.0").strip() or "doubao-seed-tts-3.0"
+            payload: dict[str, Any] = {
+                "text": cleaned_text,
+                "model_id": model_id,
+                "output_format": {
+                    "format": str(extra.get("format") or "mp3"),
+                    "sample_rate": int(extra.get("sample_rate") or 24000),
+                    "bit_rate": int(extra.get("bit_rate") or 160000),
+                },
+                "voice_settings": {
+                    "speed": max(0.5, min(2.0, eff_speed)),
+                    "volume": float(extra.get("volume", 1.0)),
+                    "pitch": int(extra.get("pitch", extra.get("pitch_rate", 0))),
+                    "instructions": [ctx_hint] if ctx_hint else [],
+                },
+                "enable_subtitle": False,
+            }
+            audio = bytearray()
+            from contextlib import nullcontext
+            client_ctx = nullcontext(http_client) if http_client is not None else httpx.AsyncClient(timeout=provider.timeout_seconds)
+            async with client_ctx as client:
+                async with client.stream("POST", url, headers=headers, json=payload) as response:
+                    response.raise_for_status()
+                    async for raw_line in response.aiter_lines():
+                        line = raw_line.strip().removeprefix("data:").strip()
+                        if line == "[DONE]":
+                            break
+                        if not line or line.startswith(("event:", ":")):
+                            continue
+                        chunk = json.loads(line)
+                        if chunk.get("event") == "error" or chunk.get("error"):
+                            raise RuntimeError(f"Doubao TTS 3.0 error: {chunk.get('error') or chunk}")
+                        if chunk.get("audio"):
+                            audio.extend(base64.b64decode(chunk["audio"], validate=True))
+            if not audio:
+                raise RuntimeError("Doubao TTS 3.0 returned no audio")
+            raw_audio = bytes(audio)
+            measured_dur = estimate_mp3_duration_seconds(raw_audio)
+            return raw_audio, (measured_dur or round(max(1.0, len(cleaned_text) / (4.2 * eff_speed)), 2))
+
         if "/api/v3/tts/" in provider.base_url:
             speaker = (provider.model_name or str(extra.get("voice_type") or "")).strip()
             resource_id = resolve_doubao_v3_resource_id(speaker, extra)

@@ -1,0 +1,29 @@
+{
+  "name": "echosea-promo-video",
+  "version": "2.0.0",
+  "private": true,
+  "description": "EchoSea 60fps Deep Technical Motion Graphics Promotional Video",
+  "scripts": {
+    "studio": "remotion studio",
+    "generate-audio": "node scripts/generate-audio.mjs",
+    "generate-audio-doubao": "node scripts/generate-audio-doubao.mjs",
+    "render": "remotion render src/index.ts EchoSeaPromo out/echosea-promo.mp4",
+    "render-sample": "remotion render src/index.ts EchoSeaSampleS1 out/echosea-cinema-sample-s1.mp4",
+    "still": "remotion still src/index.ts EchoSeaPromo"
+  },
+  "dependencies": {
+    "@google/genai": "^1.52.0",
+    "@remotion/cli": "^4.0.250",
+    "@remotion/transitions": "^4.0.250",
+    "dotenv": "^16.4.7",
+    "lucide-react": "^0.475.0",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "remotion": "^4.0.250"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "@types/react": "^18.3.12",
+    "typescript": "^5.7.2"
+  }
+}

@@ -321,11 +321,20 @@ async def test_v222_over_limit_splits_minimally_with_continuity_and_speed_fix(db
 async def test_doubao_tts_3_0_headers_and_discover_models(db_session, monkeypatch):
     from app.core.alert_service import AlertService
     from app.core.model_hub import ModelHubService
-    from app.core.tts_service import resolve_doubao_v3_resource_id
+    from app.core.tts_service import build_doubao_tts3_url, resolve_doubao_v3_resource_id
 
     assert resolve_doubao_v3_resource_id("zh_female_vv_uranus_bigtts", {}) == "seed-tts-3.0"
     assert resolve_doubao_v3_resource_id("S_clone_1", {}) == "seed-icl-2.0"
     assert resolve_doubao_v3_resource_id("zh_female_vv_uranus_bigtts", {"resource_id": "seed-tts-2.0"}) == "seed-tts-2.0"
+
+    assert (
+        build_doubao_tts3_url("https://voice.cn-beijing.volces.com/api/v3/text-to-speech", "multi_female_tuanzi_v3_uranus_bigtts")
+        == "https://voice.cn-beijing.volces.com/api/v3/text-to-speech/multi_female_tuanzi_v3_uranus_bigtts/streaming"
+    )
+    assert (
+        build_doubao_tts3_url("https://voice.cn-beijing.volces.com/api/v3/text-to-speech/{voice_id}/streaming", "v3_voice")
+        == "https://voice.cn-beijing.volces.com/api/v3/text-to-speech/v3_voice/streaming"
+    )
 
     master_key = "test-master-key-32-bytes-minimum!!"
     provider = ModelProvider(
@@ -333,23 +342,28 @@ async def test_doubao_tts_3_0_headers_and_discover_models(db_session, monkeypatc
         role="primary",
         name="volcengine/tts-3.0",
         protocol="doubao_tts",
-        base_url="https://openspeech.bytedance.com/api/v3/tts/unidirectional",
-        model_name="zh_female_vv_uranus_bigtts",
+        base_url="https://voice.cn-beijing.volces.com/api/v3/text-to-speech",
+        model_name="multi_female_tuanzi_v3_uranus_bigtts",
         api_key_enc=encrypt_secret("secret-key", master_key),
-        extra_config={"resource_id": "seed-tts-3.0", "pitch_rate": 2},
+        extra_config={"model_id": "doubao-seed-tts-3.0", "resource_id": "doubao-seed-tts-3.0", "pitch": 1},
         is_enabled=True,
     )
 
+    captured_urls: list[str] = []
     captured_headers: list[dict] = []
     captured_payloads: list[dict] = []
+    emit_error_mode = [False]
 
     class DummyStreamResp:
         def raise_for_status(self):
             return None
 
         async def aiter_lines(self):
-            yield json.dumps({"code": 0, "data": base64.b64encode(b"MP3V3").decode("ascii")})
-            yield json.dumps({"code": 20000000})
+            if emit_error_mode[0]:
+                yield json.dumps({"event": "error", "error": {"message": "Unsupported language_code"}})
+                return
+            yield json.dumps({"event": "audio", "audio": base64.b64encode(b"MP3").decode("ascii")})
+            yield json.dumps({"audio": base64.b64encode(b"V3").decode("ascii")})
 
         async def __aenter__(self):
             return self
@@ -365,6 +379,7 @@ async def test_doubao_tts_3_0_headers_and_discover_models(db_session, monkeypatc
             pass
 
         def stream(self, method, url, headers=None, json=None):
+            captured_urls.append(url)
             captured_headers.append(headers or {})
             captured_payloads.append(json or {})
             return DummyStreamResp()
@@ -388,24 +403,42 @@ async def test_doubao_tts_3_0_headers_and_discover_models(db_session, monkeypatc
         context_text="轻快开心",
     )
     assert audio_bytes == b"MP3V3"
-    assert captured_headers[0]["X-Api-Resource-Id"] == "seed-tts-3.0"
+    assert (
+        captured_urls[0]
+        == "https://voice.cn-beijing.volces.com/api/v3/text-to-speech/multi_female_tuanzi_v3_uranus_bigtts/streaming"
+    )
     assert captured_headers[0]["X-Api-Key"] == "secret-key"
-    req_params = captured_payloads[0]["req_params"]
-    assert req_params["audio_params"]["pitch_rate"] == 2
-    additions = json.loads(req_params["additions"])
-    assert "model_type" not in additions
-    assert additions["context_texts"] == ["轻快开心"]
+    assert "X-Request-Id" in captured_headers[0]
+    assert "X-Api-Resource-Id" not in captured_headers[0]
+
+    body = captured_payloads[0]
+    assert body["model_id"] == "doubao-seed-tts-3.0"
+    assert "language_code" not in body
+    assert body["output_format"]["bit_rate"] == 160000
+    assert body["voice_settings"]["instructions"] == ["轻快开心"]
+    assert body["voice_settings"]["pitch"] == 1
+
+    # Verify HTTP 200 JSONL error event raises RuntimeError
+    emit_error_mode[0] = True
+    with pytest.raises(RuntimeError, match="Doubao TTS 3.0 error"):
+        await DoubaoTTSService._call_doubao_api(
+            provider=provider,
+            api_key="secret-key",
+            cleaned_text="test error",
+            emotion="neutral",
+            speed=1.0,
+        )
 
     hub = ModelHubService(master_key=master_key, alert_service=AlertService(master_key=master_key))
     tts_res = await hub.discover_models(
         db_session,
         slot="tts",
         protocol="doubao_tts",
-        base_url="https://openspeech.bytedance.com/api/v3/tts/unidirectional",
+        base_url="https://voice.cn-beijing.volces.com/api/v3/text-to-speech",
     )
     assert tts_res["ok"] is True
     assert tts_res["source"] == "preset"
-    assert any(m["id"] == "zh_female_vv_uranus_bigtts" for m in tts_res["models"])
+    assert any(m["id"] == "multi_female_tuanzi_v3_uranus_bigtts" for m in tts_res["models"])
 
     # OpenAI-compatible /models discovery using DB-stored encrypted key when api_key is omitted
     llm_provider = ModelProvider(

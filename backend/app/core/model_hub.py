@@ -768,7 +768,14 @@ class ModelHubService:
         low_url = url.lower()
         is_volc_tts = (slot == "tts" or protocol == "doubao_tts") and any(
             marker in low_url
-            for marker in ("openspeech.bytedance.com", "bytepluses.com", "volces.com", "/api/v3/tts", "/api/v1/tts")
+            for marker in (
+                "openspeech.bytedance.com",
+                "bytepluses.com",
+                "volces.com",
+                "/api/v3/text-to-speech",
+                "/api/v3/tts",
+                "/api/v1/tts",
+            )
         )
         if is_volc_tts:
             from app.core.tts_service import DOUBAO_TTS_PRESET_VOICES
@@ -776,7 +783,7 @@ class ModelHubService:
             return {
                 "ok": True,
                 "source": "preset",
-                "message": "火山引擎官方 TTS 不提供 /models 枚举接口，已为你列出豆包语音合成 3.0 推荐音色（声音复刻可直接填写 S_ 开头音色 ID）",
+                "message": "豆包语音合成 3.0（doubao-seed-tts-3.0）请使用 https://voice.cn-beijing.volces.com/api/v3/text-to-speech 与 multi_*_v3_uranus_bigtts 音色；下方已列出官方推荐音色（声音复刻可填 S_ 开头音色 ID）",
                 "models": DOUBAO_TTS_PRESET_VOICES,
             }
 

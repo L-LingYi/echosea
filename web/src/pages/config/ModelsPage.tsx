@@ -39,6 +39,7 @@ interface DiscoveredModelItem {
   id: string;
   label?: string;
   resource_id?: string;
+  base_url?: string;
   meta?: string;
 }
 
@@ -91,7 +92,7 @@ export function ModelsPage() {
       api_key: '',
       tts_appid: '',
       tts_voice_type: '',
-      tts_resource_id: 'seed-tts-3.0',
+      tts_resource_id: 'doubao-seed-tts-3.0',
       tts_max_concurrency: 1,
       timeout_seconds: 30,
       rate_limit_rpm: 60,
@@ -112,12 +113,12 @@ export function ModelsPage() {
       role: 'primary',
       protocol: defaultSlot === 'gatekeeper' ? 'openai_compatible' : defaultSlot === 'tts' ? 'doubao_tts' : 'openai_compatible',
       name: '',
-      base_url: defaultSlot === 'tts' ? 'https://openspeech.bytedance.com/api/v3/tts/unidirectional' : 'https://api.openai.com/v1',
-      model_name: defaultSlot === 'tts' ? 'zh_female_vv_uranus_bigtts' : '',
+      base_url: defaultSlot === 'tts' ? 'https://voice.cn-beijing.volces.com/api/v3/text-to-speech' : 'https://api.openai.com/v1',
+      model_name: defaultSlot === 'tts' ? 'multi_female_tuanzi_v3_uranus_bigtts' : '',
       api_key: '',
       tts_appid: '',
       tts_voice_type: '',
-      tts_resource_id: 'seed-tts-3.0',
+      tts_resource_id: 'doubao-seed-tts-3.0',
       tts_max_concurrency: 1,
       timeout_seconds: 30,
       rate_limit_rpm: 60,
@@ -136,25 +137,31 @@ export function ModelsPage() {
     const extra = { ...(p.extra_config || {}) };
     const appid = typeof extra.appid === 'string' ? extra.appid : '';
     const voice = typeof extra.voice_type === 'string' ? extra.voice_type : '';
+    const explicitModelId = typeof extra.model_id === 'string' ? extra.model_id.trim() : '';
     const explicitResId =
       typeof extra.resource_id === 'string' && extra.resource_id.trim()
         ? extra.resource_id.trim()
         : typeof extra.cluster === 'string' && extra.cluster.trim()
           ? extra.cluster.trim()
           : '';
+    const isTts3Url =
+      p.base_url.toLowerCase().includes('volces.com') || p.base_url.includes('/api/v3/text-to-speech');
     const inferredResId =
-      explicitResId ||
-      (p.model_name.startsWith('S_')
-        ? 'seed-icl-2.0'
-        : p.base_url.includes('/api/v1/tts')
-          ? 'volcano_tts'
-          : 'seed-tts-3.0');
+      explicitModelId === 'doubao-seed-tts-3.0' || isTts3Url
+        ? 'doubao-seed-tts-3.0'
+        : explicitResId ||
+          (p.model_name.startsWith('S_')
+            ? 'seed-icl-2.0'
+            : p.base_url.includes('/api/v1/tts')
+              ? 'volcano_tts'
+              : 'seed-tts-2.0');
     const rawConc = Number(extra.max_concurrency);
     const ttsMaxConc = Number.isInteger(rawConc) && rawConc >= 1 && rawConc <= 10 ? rawConc : 1;
     delete extra.appid;
     delete extra.voice_type;
     delete extra.max_concurrency;
     if (p.slot === 'tts') {
+      delete extra.model_id;
       delete extra.resource_id;
       delete extra.cluster;
     }
@@ -188,9 +195,13 @@ export function ModelsPage() {
       if (values.tts_appid?.trim()) extraObj.appid = values.tts_appid.trim();
       if (values.tts_voice_type?.trim()) extraObj.voice_type = values.tts_voice_type.trim();
       if (values.slot === 'tts') {
-        const resId = (values.tts_resource_id || '').trim() || 'seed-tts-3.0';
+        const resId = (values.tts_resource_id || '').trim() || 'doubao-seed-tts-3.0';
         extraObj.resource_id = resId;
-        extraObj.cluster = resId;
+        if (resId === 'doubao-seed-tts-3.0') {
+          extraObj.model_id = 'doubao-seed-tts-3.0';
+        } else {
+          extraObj.cluster = resId;
+        }
         const conc = Math.max(1, Math.min(10, Math.floor(Number(values.tts_max_concurrency) || 1)));
         extraObj.max_concurrency = conc;
       }
@@ -412,9 +423,14 @@ export function ModelsPage() {
                               <>
                                 <Badge variant="accent">
                                   {String(
-                                    p.extra_config?.resource_id ||
+                                    p.extra_config?.model_id ||
+                                      p.extra_config?.resource_id ||
                                       p.extra_config?.cluster ||
-                                      (p.model_name.startsWith('S_') ? 'seed-icl-2.0' : 'seed-tts-3.0'),
+                                      (p.base_url.toLowerCase().includes('volces.com')
+                                        ? 'doubao-seed-tts-3.0'
+                                        : p.model_name.startsWith('S_')
+                                          ? 'seed-icl-2.0'
+                                          : 'seed-tts-2.0'),
                                   )}
                                 </Badge>
                                 <Badge variant="neutral">
@@ -584,8 +600,13 @@ export function ModelsPage() {
                       type="button"
                       onClick={() => {
                         form.setValue('model_name', m.id, { shouldValidate: true });
-                        if (watchSlot === 'tts' && m.resource_id) {
-                          form.setValue('tts_resource_id', m.resource_id);
+                        if (watchSlot === 'tts') {
+                          if (m.resource_id) {
+                            form.setValue('tts_resource_id', m.resource_id);
+                          }
+                          if (m.base_url) {
+                            form.setValue('base_url', m.base_url, { shouldValidate: true });
+                          }
                         }
                       }}
                       className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs hover:bg-black/5 dark:hover:bg-white/10 cursor-pointer transition-colors"
@@ -621,10 +642,10 @@ export function ModelsPage() {
           {watchSlot === 'tts' && (
             <div className="grid grid-cols-2 gap-3 rounded-xl border border-[var(--border-subtle)] p-3">
               <div className="col-span-2">
-                <Field label="模型版本 (X-Api-Resource-Id)">
+                <Field label="模型版本 (model_id / X-Api-Resource-Id)">
                   <NativeSelect {...form.register('tts_resource_id')}>
-                    <option value="seed-tts-3.0">豆包语音合成 3.0（seed-tts-3.0，推荐，80+ 情感/更自然）</option>
-                    <option value="seed-tts-2.0">豆包语音合成 2.0（seed-tts-2.0）</option>
+                    <option value="doubao-seed-tts-3.0">豆包语音合成 3.0（doubao-seed-tts-3.0，推荐，voice.cn-beijing.volces.com）</option>
+                    <option value="seed-tts-2.0">豆包语音合成 2.0（seed-tts-2.0，openspeech.bytedance.com）</option>
                     <option value="seed-icl-2.0">豆包声音复刻 2.0（seed-icl-2.0，S_ 复刻音色）</option>
                     <option value="seed-tts-1.0">豆包语音合成 1.0（seed-tts-1.0）</option>
                     <option value="volcano_tts">经典 V1 接口（volcano_tts）</option>
