@@ -383,3 +383,34 @@ def test_webpage_fetch_toggle_keeps_web_search_enabled(monkeypatch):
         assert "web_search" in seen_tool_names[0]
         assert "fetch_webpage" not in seen_tool_names[0]
 
+
+def test_parse_feed_titles_supports_60s_bilibili_and_standard_feeds():
+    from app.api.perception import HOT_SOURCE_PRESETS
+
+    # 1. 60s 每日读懂世界 (nested data.news as list[str])
+    raw_60s = json.dumps({"code": 200, "data": {"date": "2026-12-04", "news": [" 要闻一 ", "", "要闻二"]}})
+    assert WebPerceptionService._parse_feed_titles(raw_60s) == ["要闻一", "要闻二"]
+
+    # 2. 60s 每日 AI 资讯 (nested data.news as list[dict])
+    raw_ai = json.dumps({"code": 200, "data": {"news": [{"title": "AI动态1", "detail": "..."}, {"title": "AI动态2"}]}})
+    assert WebPerceptionService._parse_feed_titles(raw_ai) == ["AI动态1", "AI动态2"]
+
+    # 3. Bilibili official hotword JSON (top-level list with show_name/keyword)
+    raw_bili_hot = json.dumps({"code": 0, "list": [{"show_name": "B站热搜1", "keyword": "b1"}, {"keyword": "b2"}]})
+    assert WebPerceptionService._parse_feed_titles(raw_bili_hot) == ["B站热搜1", "b2"]
+
+    # 4. Bilibili official popular JSON (nested data.list)
+    raw_bili_pop = json.dumps({"code": 0, "data": {"list": [{"title": "热门视频1"}, {"name": "备选名"}]}})
+    assert WebPerceptionService._parse_feed_titles(raw_bili_pop) == ["热门视频1", "备选名"]
+
+    # 5. Backward-compatible standard JSON and malformed JSON
+    assert WebPerceptionService._parse_feed_titles('{"items": [{"title": "T1"}]}') == ["T1"]
+    assert WebPerceptionService._parse_feed_titles('[{"title": "T2"}]') == ["T2"]
+    assert WebPerceptionService._parse_feed_titles("{bad json") == []
+
+    # 6. HOT_SOURCE_PRESETS covers hot, ai, and github with valid HTTPS URLs
+    cats = {p["category"] for p in HOT_SOURCE_PRESETS}
+    assert {"hot", "ai", "github"}.issubset(cats)
+    assert all(p["name"].strip() and p["feed_url"].startswith("https://") for p in HOT_SOURCE_PRESETS)
+
+

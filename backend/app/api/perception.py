@@ -52,11 +52,20 @@ async def add_hot_source(body: dict[str, Any], _admin=Depends(get_current_admin)
 
 
 HOT_SOURCE_PRESETS = [
-    {"name": "IT之家", "category": "tech", "feed_url": "https://www.ithome.com/rss/"},
-    {"name": "Solidot 奇客", "category": "tech", "feed_url": "https://www.solidot.org/index.rss"},
-    {"name": "少数派", "category": "lifestyle", "feed_url": "https://sspai.com/feed"},
-    {"name": "V2EX 最热", "category": "community", "feed_url": "https://www.v2ex.com/index.xml"},
-    {"name": "机核网", "category": "acg", "feed_url": "https://www.gcores.com/rss"},
+    # 全网综合热搜
+    {"name": "每日 60 秒读懂世界", "category": "hot", "feed_url": "https://60s.viki.moe/v2/60s"},
+    {"name": "全网综合热点 (夸克)", "category": "hot", "feed_url": "https://60s.viki.moe/v2/quark"},
+    {"name": "B站热搜榜", "category": "hot", "feed_url": "https://s.search.bilibili.com/main/hotword"},
+    {"name": "知乎热榜", "category": "hot", "feed_url": "https://newsnow.busiyi.world/api/s?id=zhihu"},
+    {"name": "微博热搜", "category": "hot", "feed_url": "https://newsnow.busiyi.world/api/s?id=weibo"},
+    # AI 热榜 & 前沿资讯
+    {"name": "每日 AI 资讯", "category": "ai", "feed_url": "https://60s.viki.moe/v2/ai-news"},
+    {"name": "量子位 AI", "category": "ai", "feed_url": "https://www.qbitai.com/feed"},
+    {"name": "HuggingFace 每日论文", "category": "ai", "feed_url": "https://huggingface.co/api/daily_papers"},
+    {"name": "Hacker News AI 热门", "category": "ai", "feed_url": "https://hnrss.org/newest?q=AI+OR+LLM&points=50"},
+    {"name": "极客公园", "category": "ai", "feed_url": "https://www.geekpark.net/rss"},
+    # GitHub 热榜
+    {"name": "GitHub Trending 日榜", "category": "github", "feed_url": "https://mshibanami.github.io/GitHubTrendingRSS/daily/all.xml"},
 ]
 
 

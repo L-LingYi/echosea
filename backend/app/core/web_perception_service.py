@@ -532,9 +532,42 @@ class WebPerceptionService:
             return []
         if raw.startswith("{") or raw.startswith("["):
             import json
-            data = json.loads(raw)
-            items = data if isinstance(data, list) else (data.get("items") or data.get("data") or [])
-            return [str(it.get("title", "")).strip() for it in items if isinstance(it, dict) and it.get("title")]
+
+            try:
+                data = json.loads(raw)
+            except ValueError:
+                return []
+
+            items: list[Any] = []
+            if isinstance(data, list):
+                items = data
+            elif isinstance(data, dict):
+                for key in ("items", "list", "news", "data"):
+                    cand = data.get(key)
+                    if isinstance(cand, list):
+                        items = cand
+                        break
+                if not items and isinstance(data.get("data"), dict):
+                    nested = data["data"]
+                    for key in ("items", "list", "news"):
+                        cand = nested.get(key)
+                        if isinstance(cand, list):
+                            items = cand
+                            break
+
+            titles: list[str] = []
+            for it in items:
+                if isinstance(it, str):
+                    t = it.strip()
+                    if t:
+                        titles.append(t)
+                elif isinstance(it, dict):
+                    for field in ("title", "show_name", "keyword", "name"):
+                        val = it.get(field)
+                        if isinstance(val, str) and val.strip():
+                            titles.append(val.strip())
+                            break
+            return titles
 
         clean_xml = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", raw)
         root: ET.Element | None = None
