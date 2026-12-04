@@ -40,7 +40,7 @@ WEB_SEARCH_TOOLS: list[dict[str, Any]] = [
                 "properties": {
                     "query": {
                         "type": "string",
-                        "description": "提炼后的简洁精准搜索关键词（不要直接整段复制聊天原话）",
+                        "description": "提炼后的简洁精准搜索关键词（涉及最新动态/发售日/赛程时可带上当前年份，不要直接整段复制聊天原话）",
                     }
                 },
                 "required": ["query"],
@@ -70,9 +70,15 @@ WEB_SEARCH_TOOLS: list[dict[str, Any]] = [
 class SearchOrchestrator:
     """Executes isolated multi-round web search + webpage fetch sessions without polluting main context."""
 
-    def __init__(self, model_hub: ModelHubService, web_perception: WebPerceptionService | None) -> None:
+    def __init__(
+        self,
+        model_hub: ModelHubService,
+        web_perception: WebPerceptionService | None,
+        timezone_name: str = "Asia/Shanghai",
+    ) -> None:
         self.model_hub = model_hub
         self.web_perception = web_perception
+        self.timezone_name = timezone_name
 
     def active_search_tools(self) -> list[dict[str, Any]] | None:
         if self.web_perception is None:
@@ -193,6 +199,7 @@ class SearchOrchestrator:
                     briefing_text=briefing_text,
                     fast_search_text="\n\n".join(collected_snippets)[:4000],
                     enable_search_tools=False,
+                    timezone_name=self.timezone_name,
                 )
                 current = await self.model_hub.chat_complete(
                     session=session,

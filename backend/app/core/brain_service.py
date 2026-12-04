@@ -167,6 +167,7 @@ class CompanionPipeline(BrainDeliveryMixin, BrainMediaMixin, BrainFeedbackMixin)
         main_brain_presence_penalty: float = 0.20,
         link_preview_enabled: bool = True,
         natural_first_bubble_delay_max_seconds: float = 0.0,
+        timezone_name: str = "Asia/Shanghai",
     ) -> None:
         self.store = store
         self.identity_service = identity_service
@@ -195,7 +196,12 @@ class CompanionPipeline(BrainDeliveryMixin, BrainMediaMixin, BrainFeedbackMixin)
         self._soft_entry_recent_ts: dict[int, list[float]] = {}
         self.link_preview_enabled = bool(link_preview_enabled)
         self.natural_first_bubble_delay_max_seconds = max(0.0, float(natural_first_bubble_delay_max_seconds))
-        self.search_orchestrator = SearchOrchestrator(model_hub=model_hub, web_perception=web_perception)
+        self.timezone_name = timezone_name
+        self.search_orchestrator = SearchOrchestrator(
+            model_hub=model_hub,
+            web_perception=web_perception,
+            timezone_name=timezone_name,
+        )
         self.admin_qq = admin_qq
         self.group_rate_limit_per_min = group_rate_limit_per_min
         self.global_rate_limit_per_min = global_rate_limit_per_min
@@ -1102,6 +1108,7 @@ class CompanionPipeline(BrainDeliveryMixin, BrainMediaMixin, BrainFeedbackMixin)
             link_previews=link_previews,
             group_air_hint=group_air_hint,
             enable_appraisal=(decision.action == "direct_pass" or envelope.scene == "private"),
+            timezone_name=self.timezone_name,
         )
 
         # 8. Invoke Main Brain via Model Control Center (with autonomous Search + Social QQ Tool Calling)

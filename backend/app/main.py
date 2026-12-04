@@ -270,6 +270,7 @@ def create_app(
         main_brain_presence_penalty=settings.main_brain_presence_penalty,
             link_preview_enabled=settings.link_preview_enabled,
             natural_first_bubble_delay_max_seconds=settings.natural_first_bubble_delay_max_seconds,
+            timezone_name=settings.app_timezone,
         )
 
         async def _send_admin_qq(admin_qq: int, text: str) -> bool:

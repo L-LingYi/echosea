@@ -14,6 +14,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import resolve_timezone
+from app.core.prompt_builder import format_current_time_anchor
 from app.models.db import (
     AmbientSummary,
     ChatMessage,
@@ -201,7 +202,7 @@ class ProactiveOutreachService:
                         slot="main_brain",
                         messages=[
                             {"role": "system", "content": "你是小呆呆，用一句 10-25 字自然随口的话回访群友之前提到的事，带点轻松关心和微甜熟络感，不要客服腔。"},
-                            {"role": "user", "content": f"对方昵称：{disp}\n之前内容：{row.context_summary}"},
+                            {"role": "user", "content": f"当前时间：{format_current_time_anchor(local_dt, self.timezone_name)}\n对方昵称：{disp}\n之前内容：{row.context_summary}"},
                         ],
                         temperature=0.95,
                         max_tokens=80,
@@ -322,7 +323,7 @@ class ProactiveOutreachService:
                         slot="main_brain",
                         messages=[
                             {"role": "system", "content": "你是小呆呆，群里安静半天了，你刚刷到一条和大家兴趣相关的新闻，用 1 句 10-25 字口语化吐槽或搭话扔进群里，不要说早安/大家在干嘛。"},
-                            {"role": "user", "content": prompt_hint},
+                            {"role": "user", "content": f"当前时间：{format_current_time_anchor(local_dt, self.timezone_name)}\n{prompt_hint}"},
                         ],
                         temperature=0.95,
                         max_tokens=80,

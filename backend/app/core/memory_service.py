@@ -491,7 +491,14 @@ class MemoryService:
             if l0_rows:
                 ranked_l0 = self._hybrid_rank_episodes(l0_rows, clean_query, query_embedding, None, limit=2)
                 for ep in ranked_l0:
-                    contextual_l0.append({"id": ep.id, "title": ep.title, "content": ep.content[:140]})
+                    contextual_l0.append(
+                        {
+                            "id": ep.id,
+                            "title": ep.title,
+                            "content": ep.content[:140],
+                            "created_at": ep.created_at.isoformat() if ep.created_at else None,
+                        }
+                    )
 
             l1_rows = [ep for ep in ctx_rows if ep.privacy_tier == "L1"]
             if l1_rows and clean_query:
@@ -566,6 +573,7 @@ class MemoryService:
                     "reply_to": m.expanded_reply_text,
                     "is_ambient_only": m.is_ambient_only,
                     "is_bot": (m.gatekeeper_decision == "bot_reply"),
+                    "created_at": m.created_at.isoformat() if m.created_at else None,
                 }
                 for m in l1_msgs
             ],
@@ -583,6 +591,7 @@ class MemoryService:
                     "is_anniversary": ep.is_anniversary,
                     "emotion_valence": float(getattr(ep, "emotion_valence", 0.0) or 0.0),
                     "emotional_salience": float(getattr(ep, "emotional_salience", 0.0) or 0.0),
+                    "created_at": ep.created_at.isoformat() if ep.created_at else None,
                 }
                 for ep in episodes
             ],

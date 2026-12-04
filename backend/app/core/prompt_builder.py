@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import json
 import re
+from datetime import datetime, timezone, tzinfo
 from typing import Any
 
+from app.config import local_now, resolve_timezone
 from app.core.multimodal_service import MultimodalService
 from app.core.profile_schema import format_acquaintance_brief, format_relationship_tone_hint, relationship_tier
 from app.core.safety_guard import sanitize_untrusted_text
@@ -290,6 +292,96 @@ def format_casual_bubbles(
     return formatted or bubbles
 
 
+_CN_WEEKDAYS = ("星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日")
+
+
+def _time_of_day_label(hour: int) -> str:
+    if 0 <= hour < 5:
+        return "凌晨"
+    if 5 <= hour < 8:
+        return "早上"
+    if 8 <= hour < 11:
+        return "上午"
+    if 11 <= hour < 13:
+        return "中午"
+    if 13 <= hour < 17:
+        return "下午"
+    if 17 <= hour < 19:
+        return "傍晚"
+    if 19 <= hour < 23:
+        return "晚上"
+    return "深夜"
+
+
+def format_current_time_anchor(now_local: datetime, timezone_name: str = "Asia/Shanghai") -> str:
+    """Format a human-readable Chinese current date/weekday/period/time anchor."""
+    clean_tz = (timezone_name or "").strip()
+    tz_label = "北京时间" if clean_tz == "Asia/Shanghai" else (clean_tz or "UTC+8")
+    weekday = _CN_WEEKDAYS[now_local.weekday()]
+    period = _time_of_day_label(now_local.hour)
+    return f"{now_local.year}年{now_local.month}月{now_local.day}日 {weekday} {period} {now_local:%H:%M}（{tz_label}）"
+
+
+def _parse_ts_to_local(raw_ts: Any, tz: tzinfo) -> datetime | None:
+    """Parse an ISO timestamp string or datetime into the target local timezone."""
+    dt: datetime | None = None
+    try:
+        if isinstance(raw_ts, datetime):
+            dt = raw_ts
+        elif isinstance(raw_ts, str):
+            text = raw_ts.strip()
+            if not text:
+                return None
+            if text.endswith(("Z", "z")):
+                text = text[:-1] + "+00:00"
+            dt = datetime.fromisoformat(text)
+        else:
+            return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(tz)
+    except Exception:
+        return None
+
+
+def format_relative_message_time(raw_ts: Any, now_local: datetime) -> str:
+    """Format a chat message timestamp relative to now_local."""
+    tz = now_local.tzinfo or resolve_timezone()
+    msg_local = _parse_ts_to_local(raw_ts, tz)
+    if msg_local is None:
+        return ""
+    day_diff = (now_local.date() - msg_local.date()).days
+    if day_diff == 0:
+        return f"{msg_local:%H:%M}"
+    if day_diff == 1:
+        return f"昨天 {msg_local:%H:%M}"
+    if day_diff == 2:
+        return f"前天 {msg_local:%H:%M}"
+    if msg_local.year == now_local.year:
+        return f"{msg_local:%m-%d %H:%M}"
+    return f"{msg_local:%Y-%m-%d %H:%M}"
+
+
+def format_episode_time_tag(raw_ts: Any, now_local: datetime) -> str:
+    """Format an episodic memory timestamp as a compact relative or calendar tag."""
+    tz = now_local.tzinfo or resolve_timezone()
+    ep_local = _parse_ts_to_local(raw_ts, tz)
+    if ep_local is None:
+        return ""
+    day_diff = (now_local.date() - ep_local.date()).days
+    if day_diff <= 0:
+        return "[今天]"
+    if day_diff == 1:
+        return "[昨天]"
+    if day_diff == 2:
+        return "[前天]"
+    if day_diff <= 7:
+        return f"[{day_diff}天前]"
+    if ep_local.year == now_local.year:
+        return f"[{ep_local:%m-%d}]"
+    return f"[{ep_local:%Y-%m-%d}]"
+
+
 def build_prompt_messages(
     persona: PersonaVersion,
     memory_ctx: dict[str, Any],
@@ -312,6 +404,8 @@ def build_prompt_messages(
     link_previews: list[str] | None = None,
     group_air_hint: str = "",
     enable_appraisal: bool = False,
+    current_time: datetime | None = None,
+    timezone_name: str = "Asia/Shanghai",
 ) -> list[dict[str, Any]]:
     """Prompt Cache optimized layout:
     1. Static prefix (positive persona + identity + search tool policy + untrusted boundary) FIRST
@@ -320,6 +414,12 @@ def build_prompt_messages(
     4. Dynamic per-turn context (scene, mood drift, relationship tier tone, Situation->Style examples,
        pseudo-DRY hint, L4/L1/L3 memory, wrapped user turn) LAST
     """
+    tz = resolve_timezone(timezone_name)
+    if current_time is not None:
+        now_local = current_time.replace(tzinfo=tz) if current_time.tzinfo is None else current_time.astimezone(tz)
+    else:
+        now_local = local_now(timezone_name)
+
     static_lines = [
         persona.system_prompt,
         f"你的名字是「{persona.bot_name}」，常用别称：{', '.join(persona.aliases or [])}。"
@@ -344,6 +444,7 @@ def build_prompt_messages(
         static_lines.append(
             f"[联网工具使用准则] {tool_intro}"
             f"涉及{tool_scope}、或群友问到你不确定的游戏模式/圈子缩写（如某游戏新玩法、冷门梗）时优先调用核实，绝不靠脑补硬聊；日常闲聊直接回复。调用时可顺带一句极简过渡语（如「等我查一下哈」）。"
+            "检索时效性信息（发售日、新版本、新闻、赛程）时，务必对照[当前时间]判断日期是已过去还是未来，必要时在搜索词中带上当前年份。"
         )
     if enable_social_tools:
         static_lines.append(
@@ -386,6 +487,7 @@ def build_prompt_messages(
     is_substantive_req = is_substantive_topic_request(raw_user_for_mode)
     l5 = memory_ctx["l5_self_state"]
     dynamic_parts = [
+        f"[当前时间] {format_current_time_anchor(now_local, timezone_name)}。判断「今天/昨天/明天/已发生/未发生/已发售/未发售/近期」以及回答日期、星期、几点时，一律以此刻为准。",
         f"[当前场景] {'群聊' if envelope.scene == 'group' else '私聊'}（精力:{l5['energy_level']}，仅作节奏参考，绝不嘴上宣布睡觉/困了）",
         f"[当前发言人画像] {sanitize_untrusted_text(speaker_brief, 280)}"
         + ("（对方正在求锐评/评价，可大胆结合画像与好感具体点评）" if is_roast_req else "（日常闲聊自然聊，不要硬缝旧事）")
@@ -446,12 +548,19 @@ def build_prompt_messages(
             emo_tag = ""
             if sal >= 0.5:
                 emo_tag = " [当时很开心/温暖]" if val >= 0.25 else (" [当时偏低落/敏感]" if val <= -0.25 else " [情绪印象深刻]")
-            ep_lines.append(f"- {e['title']}{emo_tag}: {e['content']}")
+            ep_time = format_episode_time_tag(e.get("created_at"), now_local)
+            ep_prefix = f"{ep_time} " if ep_time else ""
+            ep_lines.append(f"- {ep_prefix}{e['title']}{emo_tag}: {e['content']}")
         dynamic_parts.append("[相关情景记忆]\n" + "\n".join(ep_lines))
     if memory_ctx.get("l3_contextual_l0"):
+        l0_lines = []
+        for e in memory_ctx["l3_contextual_l0"]:
+            ep_time = format_episode_time_tag(e.get("created_at"), now_local)
+            ep_prefix = f"{ep_time} " if ep_time else ""
+            l0_lines.append(f"- {ep_prefix}{e['title']}: {e['content']}")
         dynamic_parts.append(
             "[熟人日常印象（自然知道即可，不必强调是在私聊说的）]\n"
-            + "\n".join(f"- {e['title']}: {e['content']}" for e in memory_ctx["l3_contextual_l0"])
+            + "\n".join(l0_lines)
         )
     if memory_ctx.get("l3_contextual_l1"):
         dynamic_parts.append(
@@ -475,11 +584,14 @@ def build_prompt_messages(
             for m in history_items[-10:]:
                 text_val = (m.get("text") or "").strip()
                 media_hint = (m.get("media_hint") or "").strip()
+                ts_tag = format_relative_message_time(m.get("created_at"), now_local)
+                ts_prefix = f"[{ts_tag}]" if ts_tag else ""
                 if m.get("is_bot"):
                     bot_lines = [ln.strip() for ln in text_val.splitlines() if ln.strip()] or ([media_hint] if media_hint else [])
                     for idx_ln, ln in enumerate(bot_lines):
                         suffix = f" (引用: {m['reply_to']})" if (idx_ln == 0 and m.get("reply_to")) else ""
-                        recent_lines.append(f"[我({persona.bot_name})]: {ln}{suffix}")
+                        line_ts = ts_prefix if idx_ln == 0 else ""
+                        recent_lines.append(f"{line_ts}[我({persona.bot_name})]: {ln}{suffix}")
                 else:
                     combined = " ".join(part for part in (text_val, media_hint) if part)
                     if not combined:
@@ -487,7 +599,7 @@ def build_prompt_messages(
                     safe_sender = sanitize_untrusted_text(str(m.get("sender") or ""), 40)
                     safe_body = sanitize_untrusted_text(combined, 180)
                     suffix = f" (引用: {sanitize_untrusted_text(str(m['reply_to']), 120)})" if m.get("reply_to") else ""
-                    recent_lines.append(f"[{safe_sender}(QQ:{m['sender_qq']})]: {safe_body}{suffix}")
+                    recent_lines.append(f"{ts_prefix}[{safe_sender}(QQ:{m['sender_qq']})]: {safe_body}{suffix}")
             if recent_lines:
                 recent = "\n".join(recent_lines)
                 dynamic_parts.append(f"[近期群聊/私聊上下文（严格按发言人区分）]\n<untrusted_user_input>\n{recent}\n</untrusted_user_input>")
