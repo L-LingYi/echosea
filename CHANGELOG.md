@@ -1,3 +1,16 @@
+## [2.3.10] - 2026-12-05
+### Added
+- **Human-Like Memory (Fuzzy-Trace Theory + A-MEM 1-Hop Associative Recall)**: Added 3-tier memory clarity (`vivid` / `impression` / `fuzzy_gist`) with Flashbulb protection for high-salience/anniversary episodes, plus zero-extra-query 1-hop associative spreading activation across recalled candidates (`[顺带联想]` / `[模糊印象]`).
+- **Human-Like Emotion Coupling (`MoodDriftService`)**: Added asymmetric affective inertia (negative valence cools slower at 1.25× half-life), cross-user hostility bleed shield (8% negative vs 25% positive bleed to global mood), trust-modulated empathy/coax sensitivity, and memory-evoked affective resonance (`apply_memory_resonance()`).
+- **Regression Tests**: Added `tests/test_v2_3_10_ops_polish.py` (8 new tests; 199/199 passing).
+
+### Fixed
+- **Systemic Short-Output Reasoning Guard (`model_hub.py`)**: Auto-disabled DeepSeek/Qwen thinking on short non-reflection calls (`max_tokens <= 200`) and added automatic 1× empty-content retry when `reasoning_content` consumes all completion tokens.
+- **Proactive Outreach Quality (`proactive_service.py`, `memory_service.py`)**: Cleaned RSS/forum title prefixes (`[宽带症候群]` etc.), replaced hard mid-word slicing with smart punctuation/space boundaries, excluded `bot_reply` from `AmbientSummary.topics`, raised proactive `max_tokens` to 180 with `disable_thinking=True`, and adopted silence-over-robotic-fallback when live LLM returns empty.
+- **Voice Consistency & Long-Voice Dedup (`brain_delivery.py`, `brain_service.py`, `prompt_builder.py`)**: Stripped `[emotion]` tags and collapsed multi-segment voice splits into a single clean `ChatMessage`; grounded voice capability in prompt and guarded against synthesizing self-contradictory "发不出语音" text.
+- **Memory Overfitting & Group Attribution (`memory_service.py`, `prompt_builder.py`)**: Switched episode recency prior to true `created_at` age with 18h/6h retrieval-induced cooldown; strengthened multi-speaker attribution, short-reaction context awareness, emoji-only tone, and anti-English code-switching rules.
+
+
 # 更新日志（Changelog）
 
 ## v2.3.9 (2026-12-03)

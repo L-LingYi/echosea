@@ -123,7 +123,9 @@ class MoodDriftService:
                 "has_state": False,
             }
         dt = max(0.0, now - float(raw.get("updated_at", now)))
-        val = _clamp(self._decay(float(raw.get("valence", 0.0)), dt, half_life))
+        raw_val = float(raw.get("valence", 0.0))
+        val_hl = half_life * 1.25 if raw_val < 0.0 else half_life
+        val = _clamp(self._decay(raw_val, dt, val_hl))
         aro = _clamp(self._decay(float(raw.get("arousal", 0.0)), dt, half_life))
         dom = _clamp(self._decay(float(raw.get("dominance", 0.0)), dt, half_life))
         if abs(val) < 0.02:
@@ -505,17 +507,21 @@ class MoodDriftService:
                 neg_streak = 0
                 trust_signal = 0.35
             elif val < -0.05 and any(c in clean for c in COAX_CUES):
-                dp, da, dd = 0.38, -0.05, 0.10
+                trust_now = float((await self._read_trust_bucket(user_qq, now))["trust"]) if user_qq is not None else 0.0
+                dp = 0.45 if trust_now >= 0.45 else 0.38
+                da, dd = -0.05, 0.10
                 reason = "被顺毛哄好了，嘴硬心软"
                 cause = "对方来顺毛哄我了"
                 neg_streak = 0
                 trust_signal = 0.55
             elif any(c in clean for c in TEASE_ROAST_CUES):
-                dp, da, dd = -0.25, 0.18, 0.06
+                trust_now = float((await self._read_trust_bucket(user_qq, now))["trust"]) if user_qq is not None else 0.0
+                dp = -0.18 if trust_now >= 0.45 else -0.28
+                da, dd = 0.18, 0.06
                 reason = "被调侃小记仇，等对方哄"
                 cause = f"被吐槽「{clean[:24]}」"
                 neg_streak += 1
-                trust_signal = -0.45 if neg_streak >= 2 else -0.20
+                trust_signal = -0.35 if (neg_streak >= 2 and trust_now >= 0.45) else (-0.45 if neg_streak >= 2 else -0.20)
             elif has_sticker_laugh or any(c in clean for c in WARM_PRAISE_CUES):
                 dp, da, dd = 0.26, 0.14, 0.08
                 reason = "互动开心，心情变甜"
@@ -556,9 +562,10 @@ class MoodDriftService:
             await self.store.set_json(
                 self.KEY,
                 {
-                    "valence": round(_clamp(g_cur["valence"] + (dp * 0.25 if user_qq is not None else 0.0)), 4),
-                    "arousal": round(_clamp(g_cur["arousal"] + (da * 0.25 if user_qq is not None else 0.0)), 4),
-                    "dominance": round(_clamp(g_cur["dominance"] + (dd * 0.25 if user_qq is not None else 0.0)), 4),
+                    # Cross-user hostility shield: positive vibes bleed 25%, negative irritation bleeds only 8%
+                    "valence": round(_clamp(g_cur["valence"] + (dp * (0.08 if dp < 0.0 else 0.25) if user_qq is not None else 0.0)), 4),
+                    "arousal": round(_clamp(g_cur["arousal"] + (da * (0.10 if dp < 0.0 else 0.25) if user_qq is not None else 0.0)), 4),
+                    "dominance": round(_clamp(g_cur["dominance"] + (dd * 0.20 if user_qq is not None else 0.0)), 4),
                     "updated_at": now,
                     "last_reason": reason or g_cur["last_reason"],
                     "last_cause": g_cur["last_cause"],
@@ -700,3 +707,39 @@ class MoodDriftService:
             now_ts=now,
             user_qq=user_qq,
         )
+
+    async def apply_memory_resonance(
+        self,
+        recalled_episodes: list[dict[str, Any]],
+        *,
+        user_qq: int | None = None,
+        snapshot: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Memory-evoked affective resonance: high-salience emotional memories subtly color current feeling."""
+        snap = dict(snapshot or {})
+        if not recalled_episodes:
+            return snap
+        best = None
+        best_strength = 0.0
+        for ep in recalled_episodes:
+            sal = float(ep.get("emotional_salience") or 0.0)
+            val = float(ep.get("emotion_valence") or 0.0)
+            strength = sal * abs(val)
+            if sal >= 0.65 and abs(val) >= 0.35 and strength > best_strength:
+                best_strength = strength
+                best = (val, sal, str(ep.get("title") or "").strip())
+        if best is None:
+            return snap
+        ep_val, ep_sal, ep_title = best
+        delta_p = _clamp(ep_val * ep_sal * 0.10, -0.08, 0.08)
+        new_val = round(_clamp(float(snap.get("valence", 0.0)) + delta_p), 4)
+        snap["valence"] = new_val
+        cue = (
+            f"想起和「{ep_title[:16]}」有关的温暖回忆，心里泛起一点甜意"
+            if ep_val > 0
+            else f"隐约想起「{ep_title[:16]}」那段有点酸涩的旧事，语气自然柔和一些"
+        )
+        snap["memory_resonance_hint"] = cue
+        if snap.get("prompt_hint"):
+            snap["prompt_hint"] = f"{snap['prompt_hint']}；{cue}"
+        return snap

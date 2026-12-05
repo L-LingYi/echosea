@@ -126,16 +126,20 @@ class MemoryService:
         participants = sorted({m.sender_qq for m in msgs if m.gatekeeper_decision != "bot_reply"})
         url_desc_map = await MultimodalService.resolve_media_hints_map(session, [m.media_meta for m in msgs])
         lines: list[str] = []
+        human_lines: list[str] = []
         for m in msgs:
             txt_part = (m.raw_text or "").strip()
             media_part = MultimodalService.format_media_placeholder(m.media_meta, url_desc_map)
             combined = " ".join(p for p in (txt_part, media_part) if p)
             if combined:
-                lines.append(f"{m.sender_display_name}: {combined}")
+                entry = f"{m.sender_display_name}: {combined}"
+                lines.append(entry)
+                if m.gatekeeper_decision != "bot_reply":
+                    human_lines.append(entry)
         if not lines:
             return None
 
-        topics = self._extract_ambient_topics(lines, max_topics=5)
+        topics = self._extract_ambient_topics(human_lines or lines, max_topics=5)
         if summarizer is not None:
             summary_text = await summarizer(lines)
         else:
@@ -219,10 +223,10 @@ class MemoryService:
             if vec <= 0.0 and query_embedding:
                 vec = self._cosine_similarity(query_embedding, ep.embedding_json)
             imp = float(ep.importance or 0.5)
-            ref_dt = ep.last_recalled_at or ep.created_at
-            if ref_dt.tzinfo is None:
-                ref_dt = ref_dt.replace(tzinfo=timezone.utc)
-            age_days = max(0.0, (now_utc - ref_dt).total_seconds() / 86400.0)
+            created_dt = ep.created_at or now_utc
+            if created_dt.tzinfo is None:
+                created_dt = created_dt.replace(tzinfo=timezone.utc)
+            age_days = max(0.0, (now_utc - created_dt).total_seconds() / 86400.0)
             recency = math.exp(-age_days / 30.0)
             salience = max(0.0, min(1.0, float(getattr(ep, "emotional_salience", 0.0) or 0.0)))
             ep_val = max(-1.0, min(1.0, float(getattr(ep, "emotion_valence", 0.0) or 0.0)))
@@ -261,6 +265,18 @@ class MemoryService:
         for rank, (idx, *_) in enumerate(sorted(cong_hits, key=lambda x: x[6], reverse=True), start=1):
             rrf[idx] += 0.5 / (k + rank)
 
+        recently_recalled_6h: set[int] = set()
+        for idx, lex, vec, *_ in scored:
+            last_rc = candidates[idx].last_recalled_at
+            if last_rc is not None:
+                if last_rc.tzinfo is None:
+                    last_rc = last_rc.replace(tzinfo=timezone.utc)
+                hours_since = (now_utc - last_rc).total_seconds() / 3600.0
+                if hours_since < 6.0:
+                    recently_recalled_6h.add(idx)
+                if hours_since < 18.0 and lex < 0.35 and vec < 0.55:
+                    rrf[idx] *= 0.55
+
         relevant_flags = [
             (s[1] > 0.0) or (s[2] >= 0.38) or bool(candidates[s[0]].is_anniversary) or (s[6] >= 0.25 and s[5] >= 0.65)
             for s in scored
@@ -270,7 +286,10 @@ class MemoryService:
             relevant_indices = [i for i in ranked_indices if relevant_flags[i]]
             if relevant_indices:
                 return [candidates[i] for i in relevant_indices[:limit]]
-            high_importance = [i for i in ranked_indices if float(candidates[i].importance or 0.0) >= 0.65]
+            high_importance = [
+                i for i in ranked_indices
+                if float(candidates[i].importance or 0.0) >= 0.65 and i not in recently_recalled_6h
+            ]
             return [candidates[i] for i in high_importance[: min(limit, 2)]]
         return [candidates[i] for i in ranked_indices[:limit]]
 
@@ -282,9 +301,13 @@ class MemoryService:
         now_utc = datetime.now(timezone.utc)
         rows = list((await session.execute(select(MemoryEpisode).where(MemoryEpisode.id.in_(unique_ids)))).scalars().all())
         for ep in rows:
+            prev_rc = ep.last_recalled_at
+            if prev_rc is not None and prev_rc.tzinfo is None:
+                prev_rc = prev_rc.replace(tzinfo=timezone.utc)
             ep.recall_count = int(ep.recall_count or 0) + 1
             ep.last_recalled_at = now_utc
-            ep.importance = min(1.0, round(float(ep.importance or 0.5) + 0.03, 4))
+            if prev_rc is None or (now_utc - prev_rc).total_seconds() >= 21600.0:
+                ep.importance = min(0.95, round(float(ep.importance or 0.5) + 0.03, 4))
             ep.is_archived = False
         await session.flush()
         return len(rows)
@@ -320,6 +343,62 @@ class MemoryService:
                 archived += 1
         await session.flush()
         return {"decayed": decayed, "archived": archived}
+
+    @staticmethod
+    def _classify_memory_clarity(ep: Any, now_utc: datetime) -> str:
+        """Fuzzy-Trace Theory + Flashbulb Memory clarity tier: vivid | impression | fuzzy_gist."""
+        if bool(getattr(ep, "is_anniversary", False)):
+            return "vivid"
+        sal = float(getattr(ep, "emotional_salience", 0.0) or 0.0)
+        if sal >= 0.70:
+            return "vivid"
+        created = getattr(ep, "created_at", None) or now_utc
+        if created.tzinfo is None:
+            created = created.replace(tzinfo=timezone.utc)
+        age_days = max(0.0, (now_utc - created).total_seconds() / 86400.0)
+        if age_days <= 3.0:
+            return "vivid"
+        if age_days <= 14.0:
+            return "impression"
+        return "fuzzy_gist"
+
+    def _spread_associative_recall(
+        self,
+        primary: list[MemoryEpisode],
+        candidates: list[MemoryEpisode],
+        now_utc: datetime,
+    ) -> MemoryEpisode | None:
+        """A-MEM / HippoRAG-lite 1-hop associative spread over already-fetched candidates (0 extra DB queries)."""
+        if not primary or len(candidates) <= len(primary):
+            return None
+        picked_ids = {ep.id for ep in primary}
+        seed = primary[0]
+        seed_tokens = {
+            t for t in self._tokenize_for_recall(f"{seed.title} {seed.content}")
+            if len(t) >= 2 and t not in self._AMBIENT_STOPWORDS
+        }
+        if not seed_tokens:
+            return None
+        best_ep: MemoryEpisode | None = None
+        best_overlap = 0
+        for cand in candidates:
+            if cand.id in picked_ids:
+                continue
+            last_rc = getattr(cand, "last_recalled_at", None)
+            if last_rc is not None:
+                if last_rc.tzinfo is None:
+                    last_rc = last_rc.replace(tzinfo=timezone.utc)
+                if (now_utc - last_rc).total_seconds() < 21600.0:
+                    continue
+            cand_tokens = {
+                t for t in self._tokenize_for_recall(f"{cand.title} {cand.content}")
+                if len(t) >= 2 and t not in self._AMBIENT_STOPWORDS
+            }
+            shared = len(seed_tokens & cand_tokens)
+            if shared >= 2 and shared > best_overlap:
+                best_overlap = shared
+                best_ep = cand
+        return best_ep
 
     async def assemble_context(
         self,
@@ -460,6 +539,10 @@ class MemoryService:
                 pg_vec_sims=pg_vec_sims,
                 current_valence=current_valence,
             )
+            assoc_ep = self._spread_associative_recall(episodes, candidates, datetime.now(timezone.utc))
+            associative_ids = {assoc_ep.id} if assoc_ep is not None else set()
+            if assoc_ep is not None:
+                episodes = [*episodes, assoc_ep]
         else:
             ep_stmt = (
                 select(MemoryEpisode)
@@ -469,6 +552,7 @@ class MemoryService:
             )
             episodes = list((await session.execute(ep_stmt)).scalars().all())
             candidate_count = len(episodes)
+            associative_ids = set()
 
         # L3 Contextual Privacy tiers (L0 background daily + L1 existence-only tease) strictly EXCLUDING L2 at SQL level
         contextual_l0: list[dict[str, Any]] = []
@@ -591,6 +675,8 @@ class MemoryService:
                     "is_anniversary": ep.is_anniversary,
                     "emotion_valence": float(getattr(ep, "emotion_valence", 0.0) or 0.0),
                     "emotional_salience": float(getattr(ep, "emotional_salience", 0.0) or 0.0),
+                    "clarity": self._classify_memory_clarity(ep, datetime.now(timezone.utc)),
+                    "is_associative": (ep.id in associative_ids),
                     "created_at": ep.created_at.isoformat() if ep.created_at else None,
                 }
                 for ep in episodes

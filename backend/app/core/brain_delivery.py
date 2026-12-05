@@ -126,10 +126,15 @@ class BrainDeliveryMixin:
                 latency_ms=int((time.perf_counter() - t_ob) * 1000),
                 meta={"segment_index": idx + 1, "segment_count": len(segments)},
             )
-            seg_text = str(seg.get("cleaned_text") or text)
+            from app.core.tts_service import strip_tts_emotion_tags
+
+            raw_seg = str(seg.get("cleaned_text") or "").strip()
+            is_part = raw_seg.startswith("(") and raw_seg.endswith(")") and "/" in raw_seg
+            clean_full = strip_tts_emotion_tags(text) or text
+            seg_text = ("" if is_part else strip_tts_emotion_tags(raw_seg)) or (clean_full if idx == 0 else "")
             if out.status == "sent":
-                sent_items.append((seg_text, out.onebot_message_id))
-            else:
+                sent_items.append((seg_text or clean_full, out.onebot_message_id))
+            elif seg_text:
                 unsent_texts.append(seg_text)
 
         if sent_items:
@@ -140,14 +145,16 @@ class BrainDeliveryMixin:
                     rem_out.request_id = request_id
                     if rem_out.status == "sent":
                         sent_items.append((remainder, rem_out.onebot_message_id))
+            record_items: list[tuple[str, str | None]] = []
+            seen_txt: set[str] = set()
+            for it_txt, it_mid in sent_items:
+                clean_it = strip_tts_emotion_tags(it_txt) or it_txt
+                if clean_it and clean_it not in seen_txt:
+                    seen_txt.add(clean_it)
+                    record_items.append((clean_it, it_mid))
             await self._record_bot_chat_messages(
-                session=session,
-                envelope=envelope,
-                persona=persona,
-                request_id=request_id,
-                target_id=target_id,
-                sent_items=sent_items,
-                should_quote=False,
+                session=session, envelope=envelope, persona=persona, request_id=request_id,
+                target_id=target_id, sent_items=record_items or sent_items[:1], should_quote=False,
             )
         return tts_res, sent_items, last_out
 

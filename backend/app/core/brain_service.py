@@ -930,6 +930,11 @@ class CompanionPipeline(BrainDeliveryMixin, BrainMediaMixin, BrainFeedbackMixin)
             baseline_mood=str(l5_state.get("mood") or "relaxed"),
             baseline_energy=int(l5_state.get("energy_level") or 80),
         )
+        mood_snapshot = await self.mood_service.apply_memory_resonance(
+            memory_ctx.get("l3_episodes") or [],
+            user_qq=envelope.sender_qq,
+            snapshot=mood_snapshot,
+        )
         briefing_text = ""
         if self.web_perception is not None:
             briefing_text = await self.web_perception.get_latest_briefing_text(session)
@@ -1392,7 +1397,14 @@ class CompanionPipeline(BrainDeliveryMixin, BrainMediaMixin, BrainFeedbackMixin)
             self._schedule_background_image_caption(prefetched_vision_items, overwrite_fallback=True)
 
         # 10. Voice synthesis if requested ('answer_voice' or Main Brain semantic opt-in on direct_pass)
-        if (voice_intent == "answer_voice" or llm_requested_voice) and self.tts_service is not None:
+        _voice_refusal_hallucination = bool(
+            re.search(r"(语音.{0,6}(发不出去|发不了|不支持|没法发|发不出))|(发不了语音|发不出语音)", cleaned or "")
+        )
+        if (
+            (voice_intent == "answer_voice" or llm_requested_voice)
+            and self.tts_service is not None
+            and not _voice_refusal_hallucination
+        ):
             snap_label = str((mood_snapshot or {}).get("label") or "").strip()
             mood = snap_label if (snap_label and snap_label != "relaxed") else memory_ctx["l5_self_state"].get("mood", "neutral")
             tts_res, sent_items, last_out = await self._synthesize_and_deliver_voice(

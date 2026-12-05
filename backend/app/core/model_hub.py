@@ -347,11 +347,30 @@ class ModelHubService:
                         tool_calls = [tc for tc in msg["tool_calls"] if isinstance(tc, dict)]
                     if not content.strip() and not tool_calls and msg.get("reasoning_content"):
                         logger.warning(
-                            "Provider '%s' returned empty content with reasoning_content (max_tokens=%d, completion_tokens=%d)",
+                            "Provider '%s' returned empty content with reasoning_content (max_tokens=%d, completion_tokens=%d); retrying with thinking disabled",
                             provider.name,
                             max_tokens,
                             completion_tokens,
                         )
+                        if self._http_caller is None:
+                            try:
+                                retry_raw = await self._call_openai_compatible(
+                                    provider, api_key, messages, temperature, max(max_tokens, 200),
+                                    session_scope=session_scope, tools=tools, tool_choice=tool_choice,
+                                    disable_thinking=True, frequency_penalty=frequency_penalty, presence_penalty=presence_penalty,
+                                )
+                                rc = retry_raw.get("choices", [])
+                                if rc:
+                                    rm = rc[0].get("message", {}) or {}
+                                    if (rm.get("content") or "").strip():
+                                        raw, raw_message, content = retry_raw, dict(rm), rm.get("content") or ""
+                                        if isinstance(rm.get("tool_calls"), list):
+                                            tool_calls = [tc for tc in rm["tool_calls"] if isinstance(tc, dict)]
+                                        usage = raw.get("usage", {})
+                                        prompt_tokens = int(usage.get("prompt_tokens", prompt_tokens))
+                                        completion_tokens = int(usage.get("completion_tokens", completion_tokens))
+                            except Exception as retry_exc:
+                                logger.warning("Empty-content retry for '%s' failed: %s", provider.name, retry_exc)
 
                 # Auto-clear cooldown & refresh health on live success
                 was_cooling = self.clear_cooldown(provider.id)
@@ -899,7 +918,8 @@ class ModelHubService:
             payload["tool_choice"] = tool_choice or "auto"
         if isinstance(extra.get("extra_body"), dict):
             payload.update(extra["extra_body"])
-        if disable_thinking and "thinking" not in payload and "reasoning_effort" not in payload:
+        auto_disable_short = (max_tokens <= 200 and provider.slot != "reflection")
+        if (disable_thinking or auto_disable_short) and "thinking" not in payload and "reasoning_effort" not in payload:
             if "deepseek" in provider.model_name.lower() or "qwen" in provider.model_name.lower():
                 payload["thinking"] = {"type": "disabled"}
                 payload["reasoning_effort"] = "none"

@@ -205,8 +205,9 @@ class ProactiveOutreachService:
                             {"role": "user", "content": f"当前时间：{format_current_time_anchor(local_dt, self.timezone_name)}\n对方昵称：{disp}\n之前内容：{row.context_summary}"},
                         ],
                         temperature=0.95,
-                        max_tokens=80,
+                        max_tokens=180,
                         source="production",
+                        disable_thinking=True,
                     )
                     if comp.content and len(comp.content.strip()) <= 60:
                         text_to_send = comp.content.strip()
@@ -302,37 +303,74 @@ class ProactiveOutreachService:
                 if first_topics:
                     recent_amb_topic = first_topics[0]
 
+            import re as _re
+
+            def _clean_headline(raw_title: str, max_len: int = 44) -> str:
+                cleaned_t = _re.sub(r"^(?:\[[^\]]{1,16}\]|【[^】]{1,16}】)\s*", "", (raw_title or "").strip())
+                cleaned_t = _re.sub(r"\s+", " ", cleaned_t).strip()
+                if len(cleaned_t) <= max_len:
+                    return cleaned_t
+                cut = cleaned_t[:max_len]
+                for sep in ("。", "！", "？", "；", "，", "：", " ", "—"):
+                    pos = cut.rfind(sep)
+                    if pos >= max(10, max_len // 2):
+                        return cut[:pos].rstrip("，：: -—")
+                return cut.rstrip("，：: -—")
+
             if best_item is not None and best_score >= 0.45:
-                title = str(best_item.get("title") or "").strip()
+                title = _clean_headline(str(best_item.get("title") or ""), max_len=48)
                 prompt_hint = f"新闻标题：{title}"
-                bubble = f"刚刷到个有意思的，{title[:38]}… 你们关注这茬没"
+                fallback_bubble = f"刚刷到个有意思的，{title}，你们有关注这茬没"
             elif recent_amb_topic:
-                title = recent_amb_topic
-                prompt_hint = f"群里前阵子聊过的话题：{recent_amb_topic}（自然顺着带一句或问下进展，带点熟络轻撩感）"
-                bubble = f"群里怎么静悄悄的，之前聊的{recent_amb_topic}后来咋样了"
+                title = _clean_headline(recent_amb_topic, max_len=32)
+                prompt_hint = f"群里前阵子聊过的话题：{title}（自然顺着带一句或问下进展，带点熟络轻撩感）"
+                fallback_bubble = f"对了，之前聊的{title}后来咋样了"
             elif briefing.source_items:
-                title = str(briefing.source_items[0].get("title") or "").strip()
+                title = _clean_headline(str(briefing.source_items[0].get("title") or ""), max_len=44)
+                if not title:
+                    continue
                 prompt_hint = f"今日热榜新闻：{title}"
-                bubble = f"群里安静半天了，刚刷到「{title[:32]}」，你们都在摸鱼吗"
+                fallback_bubble = f"刚刷到「{title}」，有点意思"
             else:
                 continue
+
+            bubble = ""
             if self.model_hub is not None:
                 try:
                     comp = await self.model_hub.chat_complete(
                         session=session,
                         slot="main_brain",
                         messages=[
-                            {"role": "system", "content": "你是小呆呆，群里安静半天了，你刚刷到一条和大家兴趣相关的新闻，用 1 句 10-25 字口语化吐槽或搭话扔进群里，不要说早安/大家在干嘛。"},
+                            {
+                                "role": "system",
+                                "content": (
+                                    "你是小呆呆，群里安静了一阵，你随口抛个轻松话题搭话。"
+                                    "要求：用 1 句 10-28 字自然中文口语吐槽或搭话，贴近日常生活或大家聊过的梗，"
+                                    "禁止用「群里安静半天了」「你们都在摸鱼吗」「早安/大家在干嘛」等模板腔，"
+                                    "禁止原封不动照搬新闻标题或夹杂英文词。"
+                                ),
+                            },
                             {"role": "user", "content": f"当前时间：{format_current_time_anchor(local_dt, self.timezone_name)}\n{prompt_hint}"},
                         ],
                         temperature=0.95,
-                        max_tokens=80,
+                        max_tokens=180,
                         source="production",
+                        disable_thinking=True,
                     )
-                    if comp.content and len(comp.content.strip()) <= 60:
-                        bubble = comp.content.strip()
+                    cand = (comp.content or "").strip()
+                    if cand and len(cand) <= 70:
+                        bubble = cand
+                except RuntimeError as exc:
+                    if "No enabled model provider" in str(exc):
+                        bubble = fallback_bubble
+                    else:
+                        bubble = ""
                 except Exception:
-                    pass
+                    bubble = ""
+                if not bubble:
+                    continue
+            else:
+                bubble = fallback_bubble
 
             delivery = await self.adapter.send_message(session, "group", int(gid), bubble)
             if delivery.status == "sent":

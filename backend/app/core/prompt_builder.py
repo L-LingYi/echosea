@@ -550,8 +550,19 @@ def build_prompt_messages(
                 emo_tag = " [当时很开心/温暖]" if val >= 0.25 else (" [当时偏低落/敏感]" if val <= -0.25 else " [情绪印象深刻]")
             ep_time = format_episode_time_tag(e.get("created_at"), now_local)
             ep_prefix = f"{ep_time} " if ep_time else ""
-            ep_lines.append(f"- {ep_prefix}{e['title']}{emo_tag}: {e['content']}")
-        dynamic_parts.append("[相关情景记忆]\n" + "\n".join(ep_lines))
+            clarity = str(e.get("clarity") or "vivid")
+            assoc_tag = " [顺带联想]" if e.get("is_associative") else ""
+            if clarity == "fuzzy_gist":
+                clarity_tag = " [模糊印象，只记得大概感觉]"
+                ep_body = str(e.get("content") or "")[:64].rstrip("，。； ")
+            else:
+                clarity_tag = ""
+                ep_body = str(e.get("content") or "")
+            ep_lines.append(f"- {ep_prefix}{e['title']}{assoc_tag}{clarity_tag}{emo_tag}: {ep_body}")
+        dynamic_parts.append(
+            "[相关情景记忆（仅作背景印象，对方要新故事/新点子时必须编全新的，切勿重复旧故事或反复复读同一个梗）]\n"
+            + "\n".join(ep_lines)
+        )
     if memory_ctx.get("l3_contextual_l0"):
         l0_lines = []
         for e in memory_ctx["l3_contextual_l0"]:
@@ -612,7 +623,9 @@ def build_prompt_messages(
     sender_alias = str(pub_rel.get("preferred_address") or "").strip()
     alias_tag = f"、群里常叫「{sanitize_untrusted_text(sender_alias, 20)}」" if sender_alias and sender_alias != safe_disp else ""
     dynamic_parts.append(
-        f"[发言人归属锚点] 下面即将回复的这条消息由「{safe_disp}」(QQ:{envelope.sender_qq}{alias_tag})发出，请准确对应说话对象；"
+        f"[发言人归属锚点] 下面即将回复的这条消息由「{safe_disp}」(QQ:{envelope.sender_qq}{alias_tag})发出，请严格区分上下文中不同人的发言，绝不把别人刚才提的要求或吐槽安到「{safe_disp}」头上；"
+        f"若对方紧接在你刚说完/喊完话后发短评（如「没力气」「太凶了」），先结合你上一条表现判断是否在吐槽你，不要误会成对方在说自己；"
+        f"对方只发表情包或图片时轻松接梗，不要呛人「懒得打字/词穷」；日常中文聊天禁止夹杂突兀英文词（如 overnight、literally 等），自嘲接梗避免用「穷人的」等刺耳措辞；"
         f"如对方提到不在档案里的群友外号/称呼，直接问是谁或坦白对不上号，绝不凭上下文瞎猜认错人。"
     )
 
@@ -627,7 +640,7 @@ def build_prompt_messages(
             else "当前是群聊语音，语气鲜活自然、像按住手机随口接话吐槽，不要端着播音腔；"
         )
         dynamic_parts.append(
-            "【输出协议】本轮是语音回答，整条只输出一对 <tts>...</tts>。"
+            "【输出协议】本轮是语音回答，你具备真实语音发送能力，系统会自动把 <tts> 里的正文合成真实语音发出去（严禁说「我发不出语音/语音发不出去/只能打字」）。整条只输出一对 <tts>...</tts>。"
             + scene_voice_tip
             + "仅在 <tts> 开头写 1 个 2–6 字的单一稳定情绪标签（如 [轻快]、[无奈]、[偷笑]、[小声]、[平淡]），"
             "严禁写「先…再…→…」多段转折脚本，严禁带「语气：」前缀。"
@@ -640,8 +653,8 @@ def build_prompt_messages(
     elif decision.action == "direct_pass":
         dynamic_parts.append(
             "【输出协议】默认直接写纯文字聊天正文，不要输出语音标签；"
-            "仅当对方语义上明显是在求听你开口发声（例如想听你的声音、让你叫/喊/哄/念/朗诵/说来听听等明确声音需求）时，"
-            "才将整条回复包在一对 <tts>[语气/情绪导演标签]口播正文</tts> 中以语音发送，普通文字聊天切勿滥用。"
+            "你具备真实语音发送能力，仅当对方语义上明显是在求听你开口发声（例如想听你的声音、让你叫/喊/哄/念/朗诵/说来听听等明确声音需求）时，"
+            "才将整条回复包在一对 <tts>[语气/情绪导演标签]口播正文</tts> 中以语音发送（严禁声称「我发不出语音」），普通文字聊天切勿滥用。"
         )
     else:
         dynamic_parts.append("【输出协议】直接写聊天正文，不输出语音标签。")
