@@ -75,7 +75,7 @@ async def test_v2_0_hotfixes_round_robin_vision_sticker_searxng_and_bot_identity
     assert briefing is not None
     sources_present = {it["source"] for it in briefing.source_items}
     assert sources_present == {"源1", "源2", "源3", "源4", "源5"}
-    assert len(briefing.source_items) == 15
+    assert len(briefing.source_items) == 20
 
     # 3. ImageVisionCache duplicate/concurrent phash upsert succeeds cleanly
     mm = MultimodalService()

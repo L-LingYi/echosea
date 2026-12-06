@@ -5,6 +5,7 @@ Zero spammy morning broadcasts.
 """
 from __future__ import annotations
 
+import hashlib
 import logging
 import re
 from datetime import datetime, timedelta, timezone
@@ -12,9 +13,11 @@ from typing import Any
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm.attributes import flag_modified
 
 from app.config import resolve_timezone
-from app.core.prompt_builder import format_current_time_anchor
+from app.core.access_control import check_inbound_access, get_access_control, parse_id_list
+from app.core.prompt_builder import extract_appraisal_block, format_current_time_anchor, sanitize_anti_ai_flavor
 from app.models.db import (
     AmbientSummary,
     ChatMessage,
@@ -23,6 +26,7 @@ from app.models.db import (
     LifeScheduleSlot,
     QQIdentity,
     ScheduledFollowup,
+    SystemConfig,
 )
 from app.models.schemas import MessageEnvelope
 
@@ -33,6 +37,238 @@ PROMISE_EVENT_RE = re.compile(
     r"[^，。！？\n]{0,14}"
     r"(面试|考试|开飞机|开黑|体检|出差|答辩|相亲|聚餐|出发|上号|汇报|手术|比赛|想玩|约会|加班|熬夜|睡觉|看电影|买|吃火锅|旅游|复诊)"
 )
+
+DAILY_DIGEST_SCOPE = ("global", "daily_digest")
+
+PREFERRED_TAG_PRESETS: list[str] = [
+    "AI / 大模型",
+    "科技数码",
+    "开源 / GitHub",
+    "游戏 / 二次元",
+    "财经 / 投资",
+    "社会民生",
+    "职场 / 教育",
+    "影视 / 文化",
+    "国际大事",
+    "科学探索",
+]
+
+EXCLUDED_TAG_PRESETS: list[str] = [
+    "娱乐八卦",
+    "明星绯闻",
+    "饭圈吵架",
+    "体育赛事",
+    "加密货币 / 币圈",
+    "房地产",
+    "汽车",
+    "情感水帖",
+    "营销广告",
+    "地方琐事",
+]
+
+DEFAULT_DAILY_DIGEST_CONFIG: dict[str, Any] = {
+    "enabled": True,
+    "allow_member_trigger": True,
+    "send_hour": 9,
+    "send_minute": 30,
+    "target_groups": [],
+    "max_items": 5,
+    "preferred_tags": ["AI / 大模型", "科技数码", "开源 / GitHub", "社会民生"],
+    "excluded_tags": ["娱乐八卦", "明星绯闻", "加密货币 / 币圈", "情感水帖"],
+    "focus_hint": "",
+}
+
+
+def _normalize_tag_list(raw: Any, max_tags: int = 20) -> list[str]:
+    """Normalize a tag list or delimited string into deduplicated short tags."""
+    items: list[Any]
+    if raw is None:
+        return []
+    if isinstance(raw, (list, tuple, set)):
+        items = list(raw)
+    elif isinstance(raw, str):
+        items = [tok for tok in re.split(r"[,，;；\n|]+", raw.strip()) if tok]
+    else:
+        return []
+
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        tag = str(item or "").strip()[:24]
+        if not tag:
+            continue
+        key = tag.lower()
+        if key not in seen:
+            seen.add(key)
+            out.append(tag)
+            if len(out) >= max_tags:
+                break
+    return out
+
+
+def normalize_daily_digest_config(raw: dict[str, Any] | None) -> dict[str, Any]:
+    """Normalize and clamp daily curated hot-topic digest configuration."""
+    data = raw if isinstance(raw, dict) else {}
+    try:
+        send_hour = max(0, min(23, int(data.get("send_hour", DEFAULT_DAILY_DIGEST_CONFIG["send_hour"]))))
+    except (TypeError, ValueError):
+        send_hour = int(DEFAULT_DAILY_DIGEST_CONFIG["send_hour"])
+    try:
+        send_minute = max(0, min(59, int(data.get("send_minute", DEFAULT_DAILY_DIGEST_CONFIG["send_minute"]))))
+    except (TypeError, ValueError):
+        send_minute = int(DEFAULT_DAILY_DIGEST_CONFIG["send_minute"])
+    try:
+        max_items = max(3, min(8, int(data.get("max_items", DEFAULT_DAILY_DIGEST_CONFIG["max_items"]))))
+    except (TypeError, ValueError):
+        max_items = int(DEFAULT_DAILY_DIGEST_CONFIG["max_items"])
+
+    raw_pref = data.get("preferred_tags")
+    preferred_tags = (
+        list(DEFAULT_DAILY_DIGEST_CONFIG["preferred_tags"])
+        if raw_pref is None
+        else _normalize_tag_list(raw_pref)
+    )
+    raw_excl = data.get("excluded_tags")
+    excluded_tags = (
+        list(DEFAULT_DAILY_DIGEST_CONFIG["excluded_tags"])
+        if raw_excl is None
+        else _normalize_tag_list(raw_excl)
+    )
+    focus_hint = str(data.get("focus_hint") or "").strip()[:200]
+    return {
+        "enabled": bool(data.get("enabled", DEFAULT_DAILY_DIGEST_CONFIG["enabled"])),
+        "allow_member_trigger": bool(
+            data.get("allow_member_trigger", DEFAULT_DAILY_DIGEST_CONFIG["allow_member_trigger"])
+        ),
+        "send_hour": send_hour,
+        "send_minute": send_minute,
+        "target_groups": parse_id_list(data.get("target_groups")),
+        "max_items": max_items,
+        "preferred_tags": preferred_tags,
+        "excluded_tags": excluded_tags,
+        "focus_hint": focus_hint,
+    }
+
+
+_STANDALONE_DIGEST_RE = re.compile(
+    r"^[/#！!]?\s*"
+    r"(?:(刷新|更新)\s*)?"
+    r"(?:今日|今天|每日)?"
+    r"\s*(?:([^\s，。！？?]{1,10}?)\s*)?"
+    r"(?:热点(?:总结|汇总|速览|简报)?|热榜(?:总结|汇总|速览)?|速览|简报)"
+    r"(?:\s*(刷新|更新|总结|汇总))?"
+    r"\s*[？?!！。]*$"
+)
+_STANDALONE_EXACT_PREFIX_WORDS = (
+    "今日热点",
+    "今天热点",
+    "每日热点",
+    "热点总结",
+    "热点汇总",
+    "热点速览",
+    "今日速览",
+    "每日速览",
+    "今日简报",
+    "每日简报",
+    "今日热榜",
+    "每日热榜",
+    "刷新热点",
+    "更新热点",
+)
+_ADDRESSED_DIGEST_RE = re.compile(
+    r"(?:"
+    r"(?:今天|今日|每日|最近).{0,6}(?:有啥|有什么|发下|来份|来个|看看|讲讲|说说|汇总|总结).{0,6}(?:热点|热榜|大新闻|速览|简报)"
+    r"|(?:总结|汇总|整理|发|来份|来个|看下|看看).{0,6}(?:今天|今日|每日)?(?:热点|热榜|速览|简报)"
+    r"|(?:今日|今天|每日)(?:热点|热榜|速览|简报)"
+    r")"
+)
+_TOPIC_CAPTURE_RE = re.compile(r"(?:关于|偏重|只看|只要)\s*([^\s，。！？?]{1,12}?)(?:的?(?:热点|热榜|速览|简报|新闻|资讯)|$|[，。！？?\s])")
+
+
+def detect_daily_digest_request(text: str, *, addressed_to_bot: bool = False) -> tuple[bool, bool, str]:
+    """Detect whether a group/DM message is asking for today's curated hot-topic digest.
+
+    Returns (is_request, force_refresh, extra_topic).
+    """
+    raw = (text or "").strip()
+    if not raw or len(raw) > 60:
+        return False, False, ""
+
+    # Strip leading @mentions when checking natural requests
+    cleaned = re.sub(r"@\S+\s*", "", raw).strip()
+    if not cleaned:
+        return False, False, ""
+
+    force_refresh = any(w in cleaned for w in ("刷新", "重新拉", "更新一下", "最新一版"))
+
+    # 1. Explicit slash/hash or exact-prefix standalone trigger (works in group even without @bot)
+    compact = re.sub(r"^[/#！!]+", "", cleaned).strip()
+    is_slash_cmd = cleaned.startswith(("/", "#", "!", "！"))
+    if any(compact.startswith(prefix) for prefix in _STANDALONE_EXACT_PREFIX_WORDS) and len(compact) <= 24:
+        m_cmd = _STANDALONE_DIGEST_RE.match(cleaned)
+        topic = (m_cmd.group(2) or "").strip() if m_cmd else ""
+        if topic in ("今天", "今日", "每日", "下", "一下", "的"):
+            topic = ""
+        return True, force_refresh, topic
+
+    # 2. Natural conversational request when addressed to bot (DM, @bot, or alias)
+    if addressed_to_bot and not is_slash_cmd and _ADDRESSED_DIGEST_RE.search(cleaned):
+        m_topic = _TOPIC_CAPTURE_RE.search(cleaned)
+        topic = (m_topic.group(1) or "").strip() if m_topic else ""
+        return True, force_refresh, topic
+
+    # 3. Topic-scoped standalone command (e.g. "今日AI热点 刷新", "科技速览")
+    m_standalone = _STANDALONE_DIGEST_RE.match(cleaned)
+    if m_standalone:
+        has_time_or_refresh = any(k in cleaned for k in ("今日", "今天", "每日", "刷新", "更新", "总结", "汇总", "速览", "简报"))
+        topic = (m_standalone.group(2) or "").strip()
+        if any(stop in topic for stop in ("今天", "今日", "每日", "总结", "汇总", "整理", "一下", "有啥", "有什么", "来份", "来个", "发下", "看看")):
+            topic = ""
+        if has_time_or_refresh and (is_slash_cmd or len(cleaned) <= 18):
+            return True, force_refresh, topic
+
+    return False, False, ""
+
+
+async def get_daily_digest_config(session: AsyncSession) -> dict[str, Any]:
+    """Load daily curated hot-topic digest config from SystemConfig."""
+    row = (
+        await session.execute(
+            select(SystemConfig).where(
+                SystemConfig.scope_type == DAILY_DIGEST_SCOPE[0],
+                SystemConfig.scope_id == DAILY_DIGEST_SCOPE[1],
+            )
+        )
+    ).scalar_one_or_none()
+    if row is None or not isinstance(row.config_json, dict):
+        return dict(DEFAULT_DAILY_DIGEST_CONFIG)
+    return normalize_daily_digest_config(row.config_json)
+
+
+async def save_daily_digest_config(session: AsyncSession, payload: dict[str, Any]) -> dict[str, Any]:
+    """Persist normalized daily curated hot-topic digest config into SystemConfig."""
+    normalized = normalize_daily_digest_config(payload)
+    row = (
+        await session.execute(
+            select(SystemConfig).where(
+                SystemConfig.scope_type == DAILY_DIGEST_SCOPE[0],
+                SystemConfig.scope_id == DAILY_DIGEST_SCOPE[1],
+            )
+        )
+    ).scalar_one_or_none()
+    if row is None:
+        session.add(
+            SystemConfig(
+                scope_type=DAILY_DIGEST_SCOPE[0],
+                scope_id=DAILY_DIGEST_SCOPE[1],
+                config_json=normalized,
+            )
+        )
+    else:
+        row.config_json = normalized
+        flag_modified(row, "config_json")
+    await session.flush()
+    return normalized
 
 
 class ProactiveOutreachService:
@@ -378,3 +614,297 @@ class ProactiveOutreachService:
                 await self._record_proactive_message(session, "group", int(gid), bubble, delivery.onebot_message_id)
                 sent += 1
         return sent
+
+    @staticmethod
+    def _digest_cache_key(today_str: str, cfg: dict[str, Any], extra_topic: str = "") -> str:
+        sig_payload = "|".join(
+            [
+                str(cfg.get("max_items", 5)),
+                ",".join(cfg.get("preferred_tags") or []),
+                ",".join(cfg.get("excluded_tags") or []),
+                str(cfg.get("focus_hint") or ""),
+                extra_topic.strip(),
+            ]
+        )
+        digest_hash = hashlib.sha1(sig_payload.encode("utf-8")).hexdigest()[:12]
+        return f"proactive:daily_digest_cache:{today_str}:{digest_hash}"
+
+    async def generate_daily_hot_digest(
+        self,
+        session: AsyncSession,
+        briefing_items: list[dict[str, Any]],
+        local_dt: datetime,
+        max_items: int = 5,
+        focus_hint: str = "",
+        preferred_tags: list[str] | None = None,
+        excluded_tags: list[str] | None = None,
+        extra_topic: str = "",
+    ) -> str:
+        """Synthesize a high-information-density daily hot-topic summary (original wording, never raw copy-paste)."""
+        if not briefing_items:
+            return ""
+        count = max(3, min(8, int(max_items or 5)))
+        raw_lines = [
+            f"- [{str(it.get('category') or 'hot')}/{str(it.get('source') or '热榜')}] {str(it.get('title') or '').strip()}"
+            for it in briefing_items[:20]
+            if str(it.get("title") or "").strip()
+        ]
+        if not raw_lines:
+            return ""
+
+        pref_list = [str(t).strip() for t in (preferred_tags or []) if str(t).strip()]
+        excl_list = [str(t).strip() for t in (excluded_tags or []) if str(t).strip()]
+
+        pref_lines: list[str] = []
+        if pref_list:
+            pref_lines.append(f"优先关注领域标签：{'、'.join(pref_list)}（优先从这些方向里挑有信息量的内容）")
+        if excl_list:
+            pref_lines.append(f"明确不关注/必须过滤排除的标签：{'、'.join(excl_list)}（属于这些领域的条目一律跳过不选！）")
+        if extra_topic and extra_topic.strip():
+            pref_lines.append(f"本次群友额外指定关注：{extra_topic.strip()}（优先围绕该主题筛选总结）")
+        if focus_hint and focus_hint.strip():
+            pref_lines.append(f"补充筛选偏好：{focus_hint.strip()}")
+        pref_block = ("\n".join(pref_lines) + "\n") if pref_lines else ""
+
+        if self.model_hub is not None:
+            try:
+                comp = await self.model_hub.chat_complete(
+                    session=session,
+                    slot="main_brain",
+                    messages=[
+                        {
+                            "role": "system",
+                            "content": (
+                                "你是小呆呆，群里大家熟络的灵动群友。你刚刷完今天的热点信息流，要挑出最有信息含量的内容发到群里当每日速览。\n"
+                                "【核心要求】\n"
+                                f"1. 从素材里精选 {count} 条最有看点、有实质信息密度的新闻或动态；严格遵守「优先关注标签」和「必须过滤排除标签」（不关注领域的条目哪怕很火也绝对不要选），同时过滤重复水贴和纯标题党。\n"
+                                "2. 严禁直接照搬/复制原标题！必须自己消化后用通顺精炼的中文重新总结：每条只写 1 句干货（25–50 字），点明「发生了什么 + 核心看点/影响或意义」；英文条目（如 GitHub 项目/海外 AI 动态）要翻译消化并一句话讲透它是干嘛的、为什么火。\n"
+                                "3. 排版清爽适合 QQ 群阅读：开头一句极简自然开场（带上今天日期和星期），正文用 `1.` 到 `"
+                                f"{count}.` 编号分行列出，结尾可附一句简短随口互动或锐评（不超过 18 字）。\n"
+                                "4. 严禁 Markdown 加粗 `**` 或 `#` 标题，严禁输出 `<appraisal>` 标签，严禁使用「综上所述/希望帮到你/记账/记账上/赔/接住了/记下了」等 AI 套话。\n"
+                                "5. 严格基于提供的条目事实总结，绝不编造未提及的数字、日期或细节。"
+                            ),
+                        },
+                        {
+                            "role": "user",
+                            "content": (
+                                f"当前时间：{format_current_time_anchor(local_dt, self.timezone_name)}\n"
+                                f"{pref_block}"
+                                "今日原始热点素材：\n"
+                                + "\n".join(raw_lines)
+                            ),
+                        },
+                    ],
+                    temperature=0.55,
+                    max_tokens=600,
+                    source="production",
+                    disable_thinking=True,
+                )
+                raw_out = (comp.content or "").strip()
+                stripped, _ = extract_appraisal_block(raw_out)
+                cleaned = sanitize_anti_ai_flavor(stripped)
+                if cleaned and cleaned != "emmm":
+                    return cleaned
+            except Exception as exc:
+                logger.warning("Daily hot digest LLM synthesis failed [%s]: %s", type(exc).__name__, exc)
+
+        # Deterministic compact fallback when LLM is unavailable
+        selected = [
+            re.sub(r"^(?:\[[^\]]{1,16}\]|【[^】]{1,16}】)\s*", "", str(it.get("title") or "").strip())
+            for it in briefing_items[:count]
+            if str(it.get("title") or "").strip()
+        ]
+        if not selected:
+            return ""
+        header = f"{local_dt.month}月{local_dt.day}日今日热点速览："
+        body = "\n".join(f"{idx}. {title}" for idx, title in enumerate(selected, start=1))
+        return f"{header}\n{body}"
+
+    async def serve_member_digest_request(
+        self,
+        session: AsyncSession,
+        *,
+        web_perception: Any = None,
+        config: dict[str, Any] | None = None,
+        now_utc: datetime | None = None,
+        force_refresh: bool = False,
+        extra_topic: str = "",
+    ) -> dict[str, Any]:
+        """On-demand high-density hot-topic summary requested by a group/DM user (cached per day/prefs)."""
+        now = now_utc or datetime.now(timezone.utc)
+        tz = resolve_timezone(self.timezone_name)
+        local_dt = now.astimezone(tz)
+        today_date = local_dt.date()
+        today_str = today_date.isoformat()
+
+        cfg = normalize_daily_digest_config(config) if config is not None else await get_daily_digest_config(session)
+        if not cfg.get("allow_member_trigger", True):
+            return {"ok": False, "reason": "member_trigger_disabled", "digest_text": "", "cached": False}
+
+        cache_key = self._digest_cache_key(today_str, cfg, extra_topic=extra_topic)
+        if not force_refresh and self.store is not None:
+            cached_val = await self.store.get_json(cache_key)
+            if isinstance(cached_val, dict) and cached_val.get("digest_text"):
+                return {"ok": True, "digest_text": str(cached_val["digest_text"]), "cached": True}
+
+        briefing = (
+            await session.execute(select(DailyBriefing).order_by(DailyBriefing.created_at.desc()).limit(1))
+        ).scalar_one_or_none()
+        if (force_refresh or briefing is None or briefing.briefing_date < today_date or not briefing.source_items) and web_perception is not None:
+            try:
+                refreshed = await web_perception.refresh_daily_briefing(session)
+                if refreshed is not None:
+                    briefing = refreshed
+            except Exception as exc:
+                logger.warning("On-demand digest briefing refresh failed [%s]: %s", type(exc).__name__, exc)
+
+        if briefing is None or not briefing.source_items:
+            return {"ok": False, "reason": "no_briefing_items", "digest_text": "", "cached": False}
+
+        digest_text = await self.generate_daily_hot_digest(
+            session=session,
+            briefing_items=list(briefing.source_items or []),
+            local_dt=local_dt,
+            max_items=int(cfg.get("max_items", 5)),
+            focus_hint=str(cfg.get("focus_hint") or ""),
+            preferred_tags=list(cfg.get("preferred_tags") or []),
+            excluded_tags=list(cfg.get("excluded_tags") or []),
+            extra_topic=extra_topic,
+        )
+        if not digest_text:
+            return {"ok": False, "reason": "empty_digest", "digest_text": "", "cached": False}
+
+        if self.store is not None:
+            await self.store.set_json(cache_key, {"digest_text": digest_text}, ttl_seconds=7200)
+        return {"ok": True, "digest_text": digest_text, "cached": False}
+
+    async def _resolve_digest_target_groups(
+        self,
+        session: AsyncSession,
+        configured_groups: list[int],
+        now_utc: datetime,
+    ) -> list[int]:
+        """Resolve allowed target group IDs from explicit list or recent active groups."""
+        candidates = list(configured_groups or [])
+        if not candidates:
+            cutoff = now_utc - timedelta(days=14)
+            rows = (
+                await session.execute(
+                    select(ChatMessage.group_id)
+                    .where(
+                        ChatMessage.scene == "group",
+                        ChatMessage.group_id.is_not(None),
+                        ChatMessage.created_at >= cutoff,
+                    )
+                    .distinct()
+                )
+            ).scalars().all()
+            candidates = [int(gid) for gid in rows if gid and int(gid) > 0]
+
+        if not candidates:
+            return []
+
+        access_cfg = await get_access_control(session)
+        allowed: list[int] = []
+        seen: set[int] = set()
+        for gid in candidates:
+            if gid in seen:
+                continue
+            seen.add(gid)
+            ok, _ = check_inbound_access(access_cfg, scene="group", group_id=gid, sender_qq=0)
+            if ok:
+                allowed.append(gid)
+        return allowed
+
+    async def run_daily_hot_digest(
+        self,
+        session: AsyncSession,
+        now_utc: datetime | None = None,
+        config: dict[str, Any] | None = None,
+        web_perception: Any = None,
+        force: bool = False,
+        dry_run: bool = False,
+        override_group_ids: list[int] | None = None,
+    ) -> dict[str, Any]:
+        """Curate today's high-density hot-topic summary and send once per day to target groups."""
+        now = now_utc or datetime.now(timezone.utc)
+        tz = resolve_timezone(self.timezone_name)
+        local_dt = now.astimezone(tz)
+        today_date = local_dt.date()
+        today_str = today_date.isoformat()
+
+        cfg = normalize_daily_digest_config(config) if config is not None else await get_daily_digest_config(session)
+        if not cfg["enabled"] and not force and not dry_run:
+            return {"ok": False, "reason": "disabled", "sent_count": 0, "sent_groups": [], "digest_text": ""}
+
+        briefing = (
+            await session.execute(select(DailyBriefing).order_by(DailyBriefing.created_at.desc()).limit(1))
+        ).scalar_one_or_none()
+        if (briefing is None or briefing.briefing_date < today_date or not briefing.source_items) and web_perception is not None:
+            try:
+                refreshed = await web_perception.refresh_daily_briefing(session)
+                if refreshed is not None:
+                    briefing = refreshed
+            except Exception as exc:
+                logger.warning("Daily hot digest briefing refresh failed [%s]: %s", type(exc).__name__, exc)
+
+        if briefing is None or not briefing.source_items:
+            return {"ok": False, "reason": "no_briefing_items", "sent_count": 0, "sent_groups": [], "digest_text": ""}
+
+        digest_text = await self.generate_daily_hot_digest(
+            session=session,
+            briefing_items=list(briefing.source_items or []),
+            local_dt=local_dt,
+            max_items=int(cfg.get("max_items", 5)),
+            focus_hint=str(cfg.get("focus_hint") or ""),
+            preferred_tags=list(cfg.get("preferred_tags") or []),
+            excluded_tags=list(cfg.get("excluded_tags") or []),
+        )
+        if not digest_text:
+            return {"ok": False, "reason": "empty_digest", "sent_count": 0, "sent_groups": [], "digest_text": ""}
+
+        if self.store is not None:
+            cache_key = self._digest_cache_key(today_str, cfg)
+            await self.store.set_json(cache_key, {"digest_text": digest_text}, ttl_seconds=7200)
+
+        if dry_run:
+            return {
+                "ok": True,
+                "dry_run": True,
+                "sent_count": 0,
+                "sent_groups": [],
+                "digest_text": digest_text,
+            }
+
+        raw_targets = parse_id_list(override_group_ids) if override_group_ids is not None else list(cfg.get("target_groups") or [])
+        target_groups = await self._resolve_digest_target_groups(session, raw_targets, now)
+        if not target_groups:
+            return {
+                "ok": False,
+                "reason": "no_target_groups",
+                "sent_count": 0,
+                "sent_groups": [],
+                "digest_text": digest_text,
+            }
+
+        sent_groups: list[int] = []
+        skipped_groups: list[int] = []
+        for gid in target_groups:
+            idem_key = f"proactive:daily_digest:{gid}:{today_str}"
+            if not force and await self.store.get_json(idem_key):
+                skipped_groups.append(gid)
+                continue
+            delivery = await self.adapter.send_message(session, "group", int(gid), digest_text)
+            if delivery.status == "sent":
+                await self.store.set_json(idem_key, True, ttl_seconds=90000)
+                await self._record_proactive_message(session, "group", int(gid), digest_text, delivery.onebot_message_id)
+                sent_groups.append(gid)
+
+        return {
+            "ok": len(sent_groups) > 0 or bool(skipped_groups),
+            "dry_run": False,
+            "sent_count": len(sent_groups),
+            "sent_groups": sent_groups,
+            "skipped_groups": skipped_groups,
+            "digest_text": digest_text,
+        }

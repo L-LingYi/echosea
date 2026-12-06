@@ -16,6 +16,7 @@ import logging
 import re
 from typing import Any, Awaitable, Callable
 
+from app.core.proactive_service import detect_daily_digest_request
 from app.core.redis_store import StateStore
 from app.models.schemas import GatekeeperDecision, MessageEnvelope
 
@@ -244,6 +245,23 @@ class GatekeeperService:
                 reason="Daily budget circuit breaker active: proactive group entry paused",
                 should_record_ambient=True,
             )
+
+        # On-demand daily hot-topic digest command/request in group (works even without @bot)
+        if not other_mentioned and not replying_to_other:
+            is_digest_req, _, _ = detect_daily_digest_request(text, addressed_to_bot=is_direct_alias)
+            if is_digest_req:
+                await self.store.record_user_attention(group_id, envelope.sender_qq, int(self.attention_decay_seconds) + 20)
+                await self.store.record_group_bot_activity(group_id, ttl_seconds=max(180, int(self.group_topic_warmth_seconds) + 30))
+                await self.store.record_group_human_message(group_id, envelope.sender_qq, has_hook=False)
+                await self.store.record_bot_turn(group_id, reset=True)
+                return GatekeeperDecision(
+                    action="direct_pass",
+                    target="bot",
+                    score=1.0,
+                    reason="On-demand daily hot-topic digest request",
+                    should_record_ambient=True,
+                    suggested_max_chars=500,
+                )
 
         # --- Layer 2: Direct Alias Call vs. Third-Person Mention ---
         if matched_alias:

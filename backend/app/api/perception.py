@@ -11,7 +11,16 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_admin, get_db, get_runtime
+from app.core.access_control import parse_id_list
+from app.core.proactive_service import (
+    EXCLUDED_TAG_PRESETS,
+    PREFERRED_TAG_PRESETS,
+    get_daily_digest_config,
+    normalize_daily_digest_config,
+    save_daily_digest_config,
+)
 from app.core.profile_schema import relationship_tier
+from app.core.scheduler import SCHEDULER_SCOPE_ID, SCHEDULER_SCOPE_TYPE
 from app.models.db import (
     AlertChannel,
     AlertEvent,
@@ -25,6 +34,7 @@ from app.models.db import (
     PipelineTrace,
     QQIdentity,
     StickerAsset,
+    SystemConfig,
     UsageMetric,
 )
 
@@ -127,6 +137,69 @@ async def get_latest_briefing(_admin=Depends(get_current_admin), session: AsyncS
     if row is None:
         return {"digest_text": "", "source_items": []}
     return {"id": row.id, "briefing_date": row.briefing_date.isoformat(), "digest_text": row.digest_text, "source_items": row.source_items}
+
+
+@router.get("/daily-digest/config")
+async def get_daily_hot_digest_config(_admin=Depends(get_current_admin), session: AsyncSession = Depends(get_db)):
+    cfg = await get_daily_digest_config(session)
+    sched_row = (
+        await session.execute(
+            select(SystemConfig).where(
+                SystemConfig.scope_type == SCHEDULER_SCOPE_TYPE,
+                SystemConfig.scope_id == SCHEDULER_SCOPE_ID,
+            )
+        )
+    ).scalar_one_or_none()
+    last_date = (sched_row.config_json or {}).get("last_daily_digest_date") if sched_row and isinstance(sched_row.config_json, dict) else None
+    return {
+        **cfg,
+        "last_daily_digest_date": last_date,
+        "preferred_tag_presets": PREFERRED_TAG_PRESETS,
+        "excluded_tag_presets": EXCLUDED_TAG_PRESETS,
+    }
+
+
+@router.put("/daily-digest/config")
+async def update_daily_hot_digest_config(
+    body: dict[str, Any],
+    _admin=Depends(get_current_admin),
+    session: AsyncSession = Depends(get_db),
+):
+    saved = await save_daily_digest_config(session, body)
+    return {"ok": True, **saved}
+
+
+@router.post("/daily-digest/send")
+async def send_daily_hot_digest(
+    body: dict[str, Any] | None = None,
+    _admin=Depends(get_current_admin),
+    session: AsyncSession = Depends(get_db),
+    runtime=Depends(get_runtime),
+):
+    payload = body or {}
+    dry_run = bool(payload.get("dry_run", False))
+    force = bool(payload.get("force", True))
+    raw_groups = payload.get("group_ids")
+    override_groups = parse_id_list(raw_groups) if raw_groups is not None else None
+    if getattr(runtime, "proactive_service", None) is None:
+        raise HTTPException(status_code=503, detail="Proactive service unavailable")
+    override_keys = ("preferred_tags", "excluded_tags", "max_items", "focus_hint", "allow_member_trigger")
+    config_override = None
+    if any(k in payload for k in override_keys):
+        base_cfg = await get_daily_digest_config(session)
+        merged = {**base_cfg}
+        for k in override_keys:
+            if k in payload and payload[k] is not None:
+                merged[k] = payload[k]
+        config_override = normalize_daily_digest_config(merged)
+    return await runtime.proactive_service.run_daily_hot_digest(
+        session=session,
+        config=config_override,
+        web_perception=getattr(runtime, "web_perception", None),
+        force=force,
+        dry_run=dry_run,
+        override_group_ids=override_groups,
+    )
 
 
 # --- Nightly Offline Reflection Engine ---

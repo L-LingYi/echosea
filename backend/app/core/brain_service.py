@@ -34,13 +34,18 @@ from app.core.memory_service import MemoryService
 from app.core.model_hub import ModelHubService
 from app.core.mood_service import MoodDriftService
 from app.core.multimodal_service import MultimodalService, compute_dhash, is_sticker_media, resolve_image_phash
-from app.core.proactive_service import ProactiveOutreachService
+from app.core.proactive_service import (
+    ProactiveOutreachService,
+    detect_daily_digest_request,
+    get_daily_digest_config,
+)
 from app.core.profile_schema import format_acquaintance_brief, normalize_profile
 from app.core.prompt_builder import (
     DEFAULT_BANNED_PHRASES,
     DEFAULT_SYSTEM_PROMPT,
     build_prompt_messages,
     extract_appraisal_block,
+    find_banned_phrase_hit,
     format_casual_bubbles,
     sanitize_anti_ai_flavor,
     split_natural_bubbles,
@@ -878,6 +883,57 @@ class CompanionPipeline(BrainDeliveryMixin, BrainMediaMixin, BrainFeedbackMixin)
             await self._trace(session, request_id, envelope.scene, envelope.group_id, "onebot", out.onebot_status)
             return {"handled": "voice_fallback_text", "request_id": request_id, "decision": decision.model_dump(), "tts": tts_res}
 
+        # 6b. On-demand Daily Curated Hot-Topic Digest shortcut (group member or DM request)
+        is_digest_req, force_refresh, extra_topic = detect_daily_digest_request(
+            envelope.raw_text or "",
+            addressed_to_bot=(decision.action == "direct_pass"),
+        )
+        if is_digest_req and self.proactive_service is not None:
+            digest_cfg = await get_daily_digest_config(session)
+            if digest_cfg.get("allow_member_trigger", True):
+                digest_res = await self.proactive_service.serve_member_digest_request(
+                    session,
+                    web_perception=self.web_perception,
+                    config=digest_cfg,
+                    force_refresh=force_refresh,
+                    extra_topic=extra_topic,
+                )
+                if digest_res.get("ok") and digest_res.get("digest_text"):
+                    digest_text = str(digest_res["digest_text"])
+                    delivery = await self.adapter.send_message(
+                        session,
+                        envelope.scene,
+                        target_id or envelope.sender_qq,
+                        digest_text,
+                    )
+                    delivery.request_id = request_id
+                    if delivery.status == "sent":
+                        await self._record_bot_chat_messages(
+                            session=session,
+                            envelope=envelope,
+                            persona=persona,
+                            request_id=request_id,
+                            target_id=target_id,
+                            sent_items=[(digest_text, delivery.onebot_message_id)],
+                            should_quote=False,
+                        )
+                    await self._trace(
+                        session,
+                        request_id,
+                        envelope.scene,
+                        envelope.group_id,
+                        "daily_digest",
+                        "served" if delivery.status == "sent" else delivery.onebot_status,
+                        meta={"cached": bool(digest_res.get("cached")), "extra_topic": extra_topic},
+                    )
+                    return {
+                        "handled": "daily_digest",
+                        "request_id": request_id,
+                        "decision": decision.model_dump(),
+                        "bubbles": [digest_text],
+                        "cached": bool(digest_res.get("cached")),
+                    }
+
         # 7. Assemble 5-Layer Memory (Hybrid L3 Recall) + On-demand Multimodal Vision + Slow Daily Briefing + 48h Self-Correction Hints
         prefetched_vision_items: list[dict[str, Any]] = []
         image_blocks, vision_hints, pending_vision_phashes, vision_cache_hits = await self._collect_vision_context(
@@ -1128,11 +1184,12 @@ class CompanionPipeline(BrainDeliveryMixin, BrainMediaMixin, BrainFeedbackMixin)
                 temperature=self.main_brain_temperature,
                 frequency_penalty=self.main_brain_frequency_penalty,
                 presence_penalty=self.main_brain_presence_penalty,
-                max_tokens=600 if decision.action == "direct_pass" else (320 if image_blocks else 220),
+                max_tokens=800 if decision.action == "direct_pass" else (400 if image_blocks else 300),
                 source="production",
                 request_id=request_id,
                 session_scope=session_scope,
                 tools=combined_tools,
+                disable_thinking=(decision.action != "direct_pass"),
             )
             await self._trace(
                 session, request_id, envelope.scene, envelope.group_id, "main_brain", "ok",
@@ -1321,6 +1378,47 @@ class CompanionPipeline(BrainDeliveryMixin, BrainMediaMixin, BrainFeedbackMixin)
             if m_tts and m_tts.group(1).strip():
                 llm_requested_voice = True
                 text_without_tags = m_tts.group(1).strip()
+        banned_hit = find_banned_phrase_hit(text_without_tags, list(persona.banned_phrases or []))
+        if banned_hit:
+            await self._trace(
+                session,
+                request_id,
+                envelope.scene,
+                envelope.group_id,
+                "anti_ai_rewrite",
+                "rewritten",
+                meta={"matched_phrase": banned_hit},
+            )
+            try:
+                rewrite_comp = await self.model_hub.chat_complete(
+                    session=session,
+                    slot="main_brain",
+                    messages=[
+                        *messages,
+                        {"role": "assistant", "content": text_without_tags},
+                        {
+                            "role": "user",
+                            "content": (
+                                f"【口语自然度改写】你刚才这句里带了「{banned_hit}」，有点像 AI 套话或容易读着别扭。"
+                                "请保留原本的意思和情绪，用更像真人群友随手打字的自然顺口中文重新说一遍（不要出现「记账/记账上/记小本本/没人赔/赔不起/接住了/记下了」），"
+                                "确保句子主谓完整、不漏字不卡壳，直接输出改写后的正文。"
+                            ),
+                        },
+                    ],
+                    temperature=0.55,
+                    max_tokens=160,
+                    source="production",
+                    request_id=request_id,
+                    session_scope=f"anti_ai_rewrite:{request_id}",
+                    disable_thinking=True,
+                )
+                rewritten_raw, _ = extract_appraisal_block(rewrite_comp.content or "")
+                rewritten_no_tags, _ = extract_sticker_tags(rewritten_raw)
+                if rewritten_no_tags and not find_banned_phrase_hit(rewritten_no_tags, list(persona.banned_phrases or [])):
+                    text_without_tags = rewritten_no_tags
+            except Exception as exc:
+                logger.debug("Anti-AI rewrite skipped [%s]: %s", type(exc).__name__, exc)
+
         cleaned = sanitize_anti_ai_flavor(text_without_tags, list(persona.banned_phrases or []))
         if not executed_social_write_actions:
             fake_hit = detect_fake_action_claim(cleaned)

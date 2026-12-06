@@ -27,7 +27,7 @@ def test_v220_settings_and_persona_defaults():
     settings = Settings()
     assert settings.app_version == "2.3.8"
     assert settings.main_brain_temperature == pytest.approx(0.82)
-    assert settings.main_brain_frequency_penalty == pytest.approx(0.35)
+    assert settings.main_brain_frequency_penalty == pytest.approx(0.20)
     assert settings.link_preview_enabled is True
 
     persona_path = Path(__file__).resolve().parents[1] / "persona.json"

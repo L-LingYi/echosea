@@ -10,6 +10,7 @@ from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import resolve_timezone
+from app.core.proactive_service import get_daily_digest_config
 from app.models.db import OutboxDelivery, PipelineTrace, SelfLifeState, SystemConfig, UsageMetric
 
 logger = logging.getLogger(__name__)
@@ -108,6 +109,24 @@ class CoreScheduler:
                 executed.append("daily_briefing")
             except Exception as exc:
                 logger.warning("CoreScheduler daily_briefing failed [%s]: %s", type(exc).__name__, exc)
+
+        # 2b. Daily Curated High-Density Hot-Topic Group Digest (at/after configured time, once per day)
+        if self.proactive_service is not None and state.get("last_daily_digest_date") != today_str:
+            try:
+                digest_cfg = await get_daily_digest_config(session)
+                digest_hhmm = (int(digest_cfg.get("send_hour", 9)), int(digest_cfg.get("send_minute", 30)))
+                if digest_cfg.get("enabled") and hhmm >= digest_hhmm:
+                    digest_res = await self.proactive_service.run_daily_hot_digest(
+                        session,
+                        now_utc=utc_now,
+                        config=digest_cfg,
+                        web_perception=self.web_perception,
+                    )
+                    if digest_res.get("sent_count", 0) > 0:
+                        state["last_daily_digest_date"] = today_str
+                        executed.append(f"daily_hot_digest:{digest_res['sent_count']}")
+            except Exception as exc:
+                logger.warning("CoreScheduler daily_hot_digest failed [%s]: %s", type(exc).__name__, exc)
 
         # 3. Nightly Reflection & Anniversary Extraction (after 03:30 local time, once per day)
         if hhmm >= (3, 30) and state.get("last_reflection_date") != today_str and self.reflection_service is not None:

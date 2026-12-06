@@ -222,6 +222,7 @@ class ModelHubService:
         session_scope: str | None = None,
         frequency_penalty: float | None = None,
         presence_penalty: float | None = None,
+        disable_thinking: bool = False,
     ) -> dict[str, Any]:
         """Call injected test/custom http_caller while preserving 5-arg backwards compatibility."""
         try:
@@ -239,6 +240,8 @@ class ModelHubService:
                 extra["frequency_penalty"] = frequency_penalty
             if (accepts_kwargs or "presence_penalty" in params) and presence_penalty is not None:
                 extra["presence_penalty"] = presence_penalty
+            if (accepts_kwargs or "disable_thinking" in params) and disable_thinking:
+                extra["disable_thinking"] = disable_thinking
             return await caller(provider, api_key, messages, temperature, max_tokens, **extra)
         except (ValueError, TypeError):
             return await caller(provider, api_key, messages, temperature, max_tokens)
@@ -288,6 +291,7 @@ class ModelHubService:
                             session_scope=session_scope,
                             frequency_penalty=frequency_penalty,
                             presence_penalty=presence_penalty,
+                            disable_thinking=disable_thinking,
                         )
                 else:
                     try:
@@ -343,34 +347,69 @@ class ModelHubService:
                     msg = choices[0].get("message", {}) or {}
                     raw_message = dict(msg)
                     content = msg.get("content") or ""
+                    finish_reason = str(choices[0].get("finish_reason") or "").lower()
                     if isinstance(msg.get("tool_calls"), list):
                         tool_calls = [tc for tc in msg["tool_calls"] if isinstance(tc, dict)]
-                    if not content.strip() and not tool_calls and msg.get("reasoning_content"):
+                    empty_due_to_thinking = bool(
+                        not content.strip() and not tool_calls and msg.get("reasoning_content")
+                    )
+                    truncated_due_to_length = bool(
+                        finish_reason == "length"
+                        and not tool_calls
+                        and (msg.get("reasoning_content") or (len(content.strip()) < 100 and max_tokens < 600))
+                    )
+                    if empty_due_to_thinking or truncated_due_to_length:
                         logger.warning(
-                            "Provider '%s' returned empty content with reasoning_content (max_tokens=%d, completion_tokens=%d); retrying with thinking disabled",
+                            "Provider '%s' returned %s (finish_reason=%s, max_tokens=%d, completion_tokens=%d); retrying with thinking disabled",
                             provider.name,
+                            "empty content" if empty_due_to_thinking else "truncated length output",
+                            finish_reason or "unknown",
                             max_tokens,
                             completion_tokens,
                         )
-                        if self._http_caller is None:
-                            try:
-                                retry_raw = await self._call_openai_compatible(
-                                    provider, api_key, messages, temperature, max(max_tokens, 200),
-                                    session_scope=session_scope, tools=tools, tool_choice=tool_choice,
-                                    disable_thinking=True, frequency_penalty=frequency_penalty, presence_penalty=presence_penalty,
+                        try:
+                            retry_max_tokens = max(max_tokens, 360)
+                            if self._http_caller is not None:
+                                retry_raw = await self._invoke_http_caller(
+                                    self._http_caller,
+                                    provider,
+                                    api_key,
+                                    messages,
+                                    temperature,
+                                    retry_max_tokens,
+                                    tools=tools,
+                                    tool_choice=tool_choice,
+                                    session_scope=session_scope,
+                                    frequency_penalty=frequency_penalty,
+                                    presence_penalty=presence_penalty,
+                                    disable_thinking=True,
                                 )
-                                rc = retry_raw.get("choices", [])
-                                if rc:
-                                    rm = rc[0].get("message", {}) or {}
-                                    if (rm.get("content") or "").strip():
-                                        raw, raw_message, content = retry_raw, dict(rm), rm.get("content") or ""
-                                        if isinstance(rm.get("tool_calls"), list):
-                                            tool_calls = [tc for tc in rm["tool_calls"] if isinstance(tc, dict)]
-                                        usage = raw.get("usage", {})
-                                        prompt_tokens = int(usage.get("prompt_tokens", prompt_tokens))
-                                        completion_tokens = int(usage.get("completion_tokens", completion_tokens))
-                            except Exception as retry_exc:
-                                logger.warning("Empty-content retry for '%s' failed: %s", provider.name, retry_exc)
+                            else:
+                                retry_raw = await self._call_openai_compatible(
+                                    provider,
+                                    api_key,
+                                    messages,
+                                    temperature,
+                                    retry_max_tokens,
+                                    session_scope=session_scope,
+                                    tools=tools,
+                                    tool_choice=tool_choice,
+                                    disable_thinking=True,
+                                    frequency_penalty=frequency_penalty,
+                                    presence_penalty=presence_penalty,
+                                )
+                            rc = retry_raw.get("choices", [])
+                            if rc:
+                                rm = rc[0].get("message", {}) or {}
+                                if (rm.get("content") or "").strip():
+                                    raw, raw_message, content = retry_raw, dict(rm), rm.get("content") or ""
+                                    if isinstance(rm.get("tool_calls"), list):
+                                        tool_calls = [tc for tc in rm["tool_calls"] if isinstance(tc, dict)]
+                                    usage = raw.get("usage", {})
+                                    prompt_tokens = int(usage.get("prompt_tokens", prompt_tokens))
+                                    completion_tokens = int(usage.get("completion_tokens", completion_tokens))
+                        except Exception as retry_exc:
+                            logger.warning("Thinking-disabled retry for '%s' failed: %s", provider.name, retry_exc)
 
                 # Auto-clear cooldown & refresh health on live success
                 was_cooling = self.clear_cooldown(provider.id)

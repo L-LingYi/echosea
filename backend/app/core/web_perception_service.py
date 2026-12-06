@@ -297,9 +297,9 @@ class WebPerceptionService:
                     continue
                 seen_titles.add(norm_title)
                 collected.append(item)
-                if len(collected) >= 15:
+                if len(collected) >= 20:
                     break
-            if len(collected) >= 15:
+            if len(collected) >= 20:
                 break
 
         if not collected:

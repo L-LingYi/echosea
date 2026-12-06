@@ -92,8 +92,8 @@ class Settings(BaseSettings):
     natural_first_bubble_delay_max_seconds: float = 1.4
     web_search_timeout_seconds: float = 8.0
     main_brain_temperature: float = 0.82
-    main_brain_frequency_penalty: float = 0.35
-    main_brain_presence_penalty: float = 0.20
+    main_brain_frequency_penalty: float = 0.20
+    main_brain_presence_penalty: float = 0.10
     tts_daily_char_limit: int = 5000
     tts_max_duration_seconds: float = 45.0
     tts_max_segments: int = 3
