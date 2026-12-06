@@ -225,6 +225,23 @@ class StateStore:
         data = await self.get_json(f"bot_turns:{group_id}")
         return int(data.get("count", 0)) if data else 0
 
+    # --- Short listening hold window when a member asks bot to let them finish ---
+    async def set_listening_hold(
+        self, group_id: int, speaker_qq: int, ttl_seconds: int = 35
+    ) -> None:
+        await self.set_json(
+            f"listening_hold:{group_id}",
+            {"speaker_qq": int(speaker_qq), "ts": time.time()},
+            ttl_seconds=ttl_seconds,
+        )
+
+    async def get_listening_hold(self, group_id: int) -> dict[str, Any] | None:
+        data = await self.get_json(f"listening_hold:{group_id}")
+        return data if isinstance(data, dict) else None
+
+    async def clear_listening_hold(self, group_id: int) -> None:
+        await self.delete(f"listening_hold:{group_id}")
+
     # --- Sticker send throttling (cooldown + min non-sticker reply gap) ---
     async def get_sticker_throttle_state(self, scope: str) -> dict[str, Any]:
         data = await self.get_json(f"sticker_throttle:{scope}")

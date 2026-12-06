@@ -660,6 +660,31 @@ def build_prompt_messages(
     pub_rel = (l4_card.get("public_profile") or {}).get("relationship") or {}
     sender_alias = str(pub_rel.get("preferred_address") or "").strip()
     alias_tag = f"、群里常叫「{sanitize_untrusted_text(sender_alias, 20)}」" if sender_alias and sender_alias != safe_disp else ""
+    # Detect rapid repeated message from the same speaker (e.g. saying "我要睡觉了" twice -> wants a fresh, warmer angle)
+    curr_norm = re.sub(r"[\s，,。！!？?~～]+", "", (envelope.raw_text or "").strip())
+    if curr_norm and len(curr_norm) <= 24:
+        l1_tail = list((memory_ctx.get("l1_working") or [])[-6:])
+        # Exclude the current message only when it sits at the very tail of l1_working
+        if (
+            l1_tail
+            and not l1_tail[-1].get("is_bot")
+            and l1_tail[-1].get("sender_qq") == envelope.sender_qq
+            and (l1_tail[-1].get("text") or "").strip() == (envelope.raw_text or "").strip()
+        ):
+            l1_tail = l1_tail[:-1]
+        recent_same_user = [
+            m for m in l1_tail
+            if not m.get("is_bot") and m.get("sender_qq") == envelope.sender_qq
+        ]
+        if any(
+            re.sub(r"[\s，,。！!？?~～]+", "", (m.get("text") or "").strip()) == curr_norm
+            for m in recent_same_user[-2:]
+        ):
+            dynamic_parts.append(
+                "[重复发言提醒] 对方刚发过几乎一样的话（大概率觉得刚才回复敷衍，或在撒娇等不同反应），"
+                "严禁复读你上一句的措辞或继续死抱前一个旧话题，请换一个更贴心、鲜活或俏皮的新角度回应。"
+            )
+
     dynamic_parts.append(
         f"[发言人归属锚点] 下面即将回复的这条消息由「{safe_disp}」(QQ:{envelope.sender_qq}{alias_tag})发出，请严格区分上下文中不同人的发言，绝不把别人刚才提的要求或吐槽安到「{safe_disp}」头上；"
         f"若对方紧接在你刚说完/喊完话后发短评（如「没力气」「太凶了」），先结合你上一条表现判断是否在吐槽你，不要误会成对方在说自己；"
@@ -722,6 +747,7 @@ def build_prompt_messages(
             "【真人群聊底线】像真人群友随手打字一样自然回话：不需要每句都抖机灵、做比喻或反问；"
             "随口闲聊顺口回 2–15 字大白话即可，被逗时可以顺势微茶示弱或轻撩回去，严禁每轮套「先观察，后反问吐槽」二段式模板，"
             "严禁使用「记账/记账上/记小本本/没人赔/赔不起/接住了/记下了/硬撑/嗓子」等 AI 套话。"
+            "严禁自称「反正我不用睡/我是AI不用休息」等破坏拟人作息的台词；对方切换话题或道晚安时顺着当下场景自然接住，不死抱半小时前别人聊过的旧梗不放。"
             "发出前在心里默读一遍：确保中文语序通顺、主谓完整，绝不出现缺字漏词、错别字或半截病句（如「热的发的」「这话我可就，以后…」）。"
         )
 

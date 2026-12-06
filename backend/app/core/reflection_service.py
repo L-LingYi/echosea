@@ -103,7 +103,41 @@ RECENT_STATE_CUES = (
 )
 
 BOUNDARY_RE = re.compile(r"(?:别提|不要提|别聊|少提|讨厌聊)([\u4e00-\u9fffA-Za-z0-9]{2,12})")
-ANNIVERSARY_CUES = ("周年", "纪念日", "生日", "第一次", "认识一")
+ANNIVERSARY_CUES = ("周年", "纪念日", "生日", "第一次", "认识一年", "认识一周年", "认识一百天", "认识一个月")
+PROMO_OR_AD_CUES = (
+    "邀请码",
+    "http://",
+    "https://",
+    "活动链接",
+    "有效期至",
+    "助力",
+    "砍一刀",
+    "抽奖链接",
+    "推广",
+)
+FEW_SHOT_REJECT_CUES = (
+    "小石头",
+    "搬石头",
+    "小海獭",
+    "overnight",
+    "词穷",
+    "懒得打字",
+    "记账",
+    "没人赔",
+    "我不用睡",
+    "凶？刚才",
+    "发个表情就当说话",
+)
+
+
+def is_anniversary_candidate(text: str) -> bool:
+    clean = (text or "").strip()
+    if not clean or len(clean) > 160:
+        return False
+    lower = clean.lower()
+    if any(ad in lower for ad in PROMO_OR_AD_CUES):
+        return False
+    return any(cue in clean for cue in ANNIVERSARY_CUES)
 HIGH_PRIVACY_L2_CUES = (
     "手机号", "电话", "住址", "家庭地址", "身份证", "工资", "薪水", "银行卡", "密码",
     "分手", "离婚", "难过", "抑郁", "崩溃", "哭了", "焦虑", "别往外说", "别告诉", "保密", "千万别说",
@@ -386,6 +420,8 @@ class ReflectionService:
             u_text = (trig.raw_text or "").strip()
             a_text = (row.payload_text or "").strip()
             if not (4 <= len(u_text) <= 80 and 2 <= len(a_text) <= 80):
+                continue
+            if any(bad in a_text.lower() for bad in FEW_SHOT_REJECT_CUES):
                 continue
             if (u_text, a_text) in existing_pairs:
                 continue
@@ -881,7 +917,7 @@ class ReflectionService:
         for m in msgs:
             if m.gatekeeper_decision == "bot_reply" or m.sender_qq in bot_qqs:
                 continue
-            if any(cue in m.raw_text for cue in ANNIVERSARY_CUES):
+            if is_anniversary_candidate(m.raw_text):
                 scope = "public_group" if m.scene == "group" else "private_dm"
                 await _add_episode(
                     scope=scope,
@@ -924,7 +960,7 @@ class ReflectionService:
                 title=str(ep.get("title", "共同经历")),
                 content=content,
                 importance=float(ep.get("importance", 0.7)),
-                is_anniversary=bool(ep.get("is_anniversary", False)),
+                is_anniversary=bool(ep.get("is_anniversary", False)) and not any(ad in content.lower() for ad in PROMO_OR_AD_CUES),
                 privacy_tier=str(ep.get("privacy_tier") or ("L0" if raw_scope == "public_group" else "L2")).upper(),
                 privacy_summary=str(ep.get("privacy_summary") or ""),
                 emotion_valence=float(ep.get("emotion_valence", 0.0) or 0.0),

@@ -94,6 +94,48 @@ def is_short_filler(text: str, *, has_media: bool = False, has_link: bool = Fals
 
 GOODBYE_CUES = ("没事了", "好了", "退下", "拜拜", "先忙了", "不用了", "闭嘴", "行了")
 
+LISTENING_HOLD_CUES = (
+    "听我说完",
+    "等我说完",
+    "让我说完",
+    "听我讲完",
+    "等我讲完",
+    "让我讲完",
+    "别插嘴",
+    "别打断",
+    "先别插话",
+)
+LISTENING_HOLD_RELEASE_CUES = ("说完了", "讲完了", "你说呢", "怎么看", "对吧", "懂了吧", "明白了吧", "?", "？")
+FRAGMENT_CONTINUATION_PREFIXES = (
+    "但是",
+    "然后",
+    "而且",
+    "并且",
+    "还有",
+    "另外",
+    "也就是说",
+    "意思是",
+    "接着",
+    "不过",
+    "关键是",
+    "重点是",
+)
+
+
+def is_listening_hold_request(text: str) -> bool:
+    clean = (text or "").strip()
+    return bool(clean) and any(cue in clean for cue in LISTENING_HOLD_CUES)
+
+
+def is_unfinished_fragment(text: str) -> bool:
+    """Detect mid-thought multi-message fragments ('但是...', '然后...') that should not be interrupted."""
+    clean = (text or "").strip()
+    if not clean or len(clean) > 22:
+        return False
+    if any(ch in clean for ch in ("?", "？", "吗", "呢")):
+        return False
+    return any(clean.startswith(prefix) for prefix in FRAGMENT_CONTINUATION_PREFIXES)
+
 
 class GatekeeperService:
     def __init__(
@@ -214,6 +256,10 @@ class GatekeeperService:
 
         # Explicit @bot or accurate reply-to-bot -> High-priority direct pass
         if bot_mentioned or replied_to_bot:
+            if is_listening_hold_request(text):
+                await self.store.set_listening_hold(group_id, envelope.sender_qq, ttl_seconds=35)
+            else:
+                await self.store.clear_listening_hold(group_id)
             await self.store.record_user_attention(group_id, envelope.sender_qq, int(self.attention_decay_seconds) + 20)
             await self.store.record_group_bot_activity(group_id, ttl_seconds=max(180, int(self.group_topic_warmth_seconds) + 30))
             await self.store.record_group_human_message(group_id, envelope.sender_qq, has_hook=False)
@@ -312,6 +358,31 @@ class GatekeeperService:
                 reason=f"Active peer-to-peer thread detected with QQ {active_peer}; staying silent",
                 should_record_ambient=True,
             )
+
+        # Active listening hold: when someone just asked "听我说完/别插嘴", stay quiet until they wrap up or ask
+        hold_state = await self.store.get_listening_hold(group_id)
+        if is_listening_hold_request(text):
+            await self.store.set_listening_hold(group_id, envelope.sender_qq, ttl_seconds=35)
+            await self.store.record_group_human_message(group_id, envelope.sender_qq, has_hook=False)
+            return GatekeeperDecision(
+                action="silent",
+                target="bot",
+                score=0.2,
+                reason="Listening hold activated: speaker asked to finish talking",
+                should_record_ambient=True,
+            )
+        if hold_state and int(hold_state.get("speaker_qq", 0)) == envelope.sender_qq:
+            if any(cue in text for cue in LISTENING_HOLD_RELEASE_CUES):
+                await self.store.clear_listening_hold(group_id)
+            else:
+                await self.store.record_group_human_message(group_id, envelope.sender_qq, has_hook=False)
+                return GatekeeperDecision(
+                    action="silent",
+                    target="bot",
+                    score=0.22,
+                    reason="Listening hold active: letting speaker finish without interrupting",
+                    should_record_ambient=True,
+                )
 
         # Time-Decaying Per-User Attention Window (0-60s hot -> 60-240s linear decay)
         # Check whether a third party interrupted after this user's last bot interaction
@@ -499,6 +570,8 @@ class GatekeeperService:
             # Progressive tightening instead of hard cutoff: filters weak filler while keeping clear follow-ups alive
             extra_turns = consecutive_turns - tighten_start + 1
             eff_thr = min(0.84, round(eff_thr + 0.04 * extra_turns, 3))
+        if (in_attention_window or group_warmth_age_seconds is not None) and is_unfinished_fragment(text):
+            eff_thr = min(0.88, round(eff_thr + 0.14, 3))
 
         tags: list[str] = []
         if attention_age_seconds is not None:

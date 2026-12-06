@@ -1,3 +1,12 @@
+## [2.3.12] - 2026-12-07
+### Added
+- **Gatekeeper Listening Hold & Fragment De-escalation (`redis_store.py`, `gatekeeper.py`)**: Added a 35s per-group listening hold window when a member asks the bot to let them finish (`听我说完`/`别插嘴`), holding mid-thought follow-ups silent until they wrap up or ask a question; raised `soft_entry` threshold by `+0.14` on short unfinished continuation fragments (`但是...`/`然后...`/`也就是说...`).
+- **Anti-Parrot Repeat Hint & Persona Sleep Guard (`prompt_builder.py`)**: Detects rapid repeated messages from the same speaker and instructs the model to switch to a fresh, warmer angle instead of repeating its previous reply; explicitly forbids breaking persona with lines like `反正我不用睡` or clinging to stale topics from other members.
+- **Regression Tests**: Added `tests/test_v2_3_12_listening_and_memory_guards.py` (210/210 passing).
+
+### Fixed
+- **Anniversary Ad False-Positive & Few-Shot Quality Filter (`reflection_service.py`)**: Narrowed `ANNIVERSARY_CUES` (`认识一` → `认识一年`/`认识一周年`/`认识一百天`/`认识一个月`) and blocked URLs/invite codes/promo copy from ever entering Flashbulb anniversary memory; filtered overused/banned tropes (`小石头`/`搬石头`/`我不用睡` etc.) out of nightly auto-harvested `few_shot` candidates.
+
 ## [2.3.10] - 2026-12-05
 ### Added
 - **Human-Like Memory (Fuzzy-Trace Theory + A-MEM 1-Hop Associative Recall)**: Added 3-tier memory clarity (`vivid` / `impression` / `fuzzy_gist`) with Flashbulb protection for high-salience/anniversary episodes, plus zero-extra-query 1-hop associative spreading activation across recalled candidates (`[顺带联想]` / `[模糊印象]`).
