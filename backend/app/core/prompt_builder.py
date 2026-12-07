@@ -187,6 +187,50 @@ _SUBSTANTIVE_TOPIC_RE = re.compile(
 )
 
 
+_CONTENT_EVAL_RE = re.compile(
+    r"(?:评价|点评|锐评|辣评|怎么看|怎么评价|吐槽一下|说说.{0,6}看法)"
+)
+_EXPLICIT_PERSON_ROAST_RE = re.compile(
+    r"(?:(?:锐评|点评|评价|辣评|吐槽|说说你对|怎么评价|怎么看).{0,6}(?:我|群友|大家|所有人|他|她|小黑|蓝豆|灵丶弈|01|楼上)|"
+    r"(?:对(?:我|群友|大家|他|她).{0,6}什么印象)|"
+    r"^(?:我呢|评价我|锐评我|锐评一下我|评价一下我|锐评一下群友|评价一下群友|评价群友|其他群友呢)[？?！!。]*$)"
+)
+_SERIOUS_ADVICE_RE = re.compile(
+    r"(?:恋爱|谈恋爱|人机恋|暗恋|表白|分手|失恋|感情|男朋友|女朋友|对象|相亲|结婚|"
+    r"怎么办|帮我分析|给点建议|你觉得值不值|怎么选|选哪个|纠结|压力好大|好焦虑|好累|难过|委屈)"
+)
+
+
+def classify_intent_mode(
+    text: str,
+    *,
+    has_media: bool = False,
+    has_quote: bool = False,
+    mentioned_other_qqs: list[int] | tuple[int, ...] = (),
+    llm_intent_mode: str | None = None,
+) -> tuple[str, bool]:
+    """Structured communicative intent router (replaces brittle roast regex)."""
+    t = (text or "").strip()
+    valid_modes = ("casual_chat", "comment_content", "roast_person", "serious_advice")
+    explicit_person = bool(_EXPLICIT_PERSON_ROAST_RE.search(t)) or (
+        bool(mentioned_other_qqs) and bool(_CONTENT_EVAL_RE.search(t)) and not has_media
+    )
+    if (has_media or has_quote) and _CONTENT_EVAL_RE.search(t) and not explicit_person:
+        return "comment_content", False
+    if llm_intent_mode in valid_modes:
+        if llm_intent_mode == "roast_person":
+            return "roast_person", True
+        return llm_intent_mode, False
+    if explicit_person:
+        return "roast_person", True
+    if _SERIOUS_ADVICE_RE.search(t):
+        return "serious_advice", False
+    if _CONTENT_EVAL_RE.search(t) and (has_media or has_quote or "http://" in t or "https://" in t):
+        return "comment_content", False
+    return "casual_chat", False
+
+
+
 def is_roast_comment_request(text: str) -> bool:
     return bool(_ROAST_COMMENT_RE.search((text or "").strip()))
 
@@ -523,15 +567,40 @@ def build_prompt_messages(
     tone_guide = format_relationship_tone_hint(tier_key, envelope.scene)
 
     raw_user_for_mode = (envelope.raw_text or "").strip()
-    is_roast_req = is_roast_comment_request(raw_user_for_mode)
-    is_substantive_req = is_substantive_topic_request(raw_user_for_mode)
+    has_media_ctx = bool(image_blocks or vision_hints or any(
+        isinstance(m, dict) and m.get("type") in ("image", "mface") for m in (envelope.media_meta or [])
+    ))
+    has_quote_ctx = bool((getattr(envelope, "expanded_reply_text", None) or "").strip() or (getattr(envelope, "quoted_text", None) or "").strip() or getattr(envelope, "reply_to_msg_id", None) or getattr(envelope, "quoted_sender_qq", None))
+    other_mentioned_qqs = [q for q in (envelope.mentioned_qqs or []) if q != envelope.self_qq]
+    dec_intent = getattr(decision, "intent_mode", "casual_chat") or "casual_chat"
+    resolved_intent, resolved_needs_profile = classify_intent_mode(
+        raw_user_for_mode,
+        has_media=has_media_ctx,
+        has_quote=has_quote_ctx,
+        mentioned_other_qqs=other_mentioned_qqs,
+        llm_intent_mode=(dec_intent if dec_intent != "casual_chat" else None),
+    )
+    if getattr(decision, "needs_profile", False) and resolved_intent == "roast_person":
+        resolved_needs_profile = True
+    is_comment_content = (resolved_intent == "comment_content")
+    is_roast_req = (resolved_intent == "roast_person") or (
+        not is_comment_content and not has_media_ctx and not has_quote_ctx and is_roast_comment_request(raw_user_for_mode)
+    )
+    is_substantive_req = (resolved_intent == "serious_advice") or (not is_comment_content and is_substantive_topic_request(raw_user_for_mode))
     l5 = memory_ctx["l5_self_state"]
+    if is_comment_content:
+        _, tier_only = relationship_tier(rel_level)
+        speaker_block = f"[当前发言人关系] {tier_only}\n[熟度分寸指引] {tone_guide}"
+    else:
+        speaker_block = (
+            f"[当前发言人画像] {sanitize_untrusted_text(speaker_brief, 280)}"
+            + ("（对方正在求锐评/评价，可大胆结合画像与好感具体点评）" if (is_roast_req or resolved_needs_profile) else "（仅作熟悉度背景，日常闲聊严禁把旧爱好/旧梗硬缝进无关话题）")
+            + f"\n[熟度分寸指引] {tone_guide}"
+        )
     dynamic_parts = [
         f"[当前时间] {format_current_time_anchor(now_local, timezone_name)}。判断「今天/昨天/明天/已发生/未发生/已发售/未发售/近期」以及回答日期、星期、几点时，一律以此刻为准。",
         f"[当前场景] {'群聊' if envelope.scene == 'group' else '私聊'}（精力:{l5['energy_level']}，仅作节奏参考，绝不嘴上宣布睡觉/困了）",
-        f"[当前发言人画像] {sanitize_untrusted_text(speaker_brief, 280)}"
-        + ("（对方正在求锐评/评价，可大胆结合画像与好感具体点评）" if is_roast_req else "（日常闲聊自然聊，不要硬缝旧事）")
-        + f"\n[熟度分寸指引] {tone_guide}",
+        speaker_block,
     ]
     if group_air_hint:
         dynamic_parts.append(f"[群聊氛围感知] {group_air_hint}")
@@ -598,7 +667,15 @@ def build_prompt_messages(
             else:
                 clarity_tag = ""
                 ep_body = str(e.get("content") or "")
-            ep_lines.append(f"- {ep_prefix}{e['title']}{assoc_tag}{clarity_tag}{emo_tag}: {ep_body}")
+            subj_name = str(e.get("subject_name") or "").strip()
+            is_other = bool(e.get("is_other_user"))
+            if is_other and subj_name:
+                subj_tag = f"[其他群友「{sanitize_untrusted_text(subj_name, 20)}」的旧事，切勿安到当前发言人头上] "
+            elif subj_name:
+                subj_tag = f"[关于:{sanitize_untrusted_text(subj_name, 20)}] "
+            else:
+                subj_tag = ""
+            ep_lines.append(f"- {subj_tag}{ep_prefix}{e['title']}{assoc_tag}{clarity_tag}{emo_tag}: {ep_body}")
         dynamic_parts.append(
             "[相关情景记忆（仅作背景印象，对方要新故事/新点子时必须编全新的，切勿重复旧故事或反复复读同一个梗）]\n"
             + "\n".join(ep_lines)
@@ -763,7 +840,12 @@ def build_prompt_messages(
             "切勿把评估写在正文前面影响说话语气。"
         )
 
-    if is_roast_req:
+    if is_comment_content:
+        dynamic_parts.append(
+            "【就图/就事点评】对方在让你评价刚发的截图、图片、链接或聊天内容：只聚焦眼前内容本身给出直接、有趣的评价，"
+            "绝不把发言人的旧爱好、游戏或无关旧梗硬扯进来。1–2 句自然口语即可。"
+        )
+    elif is_roast_req:
         dynamic_parts.append(
             "【锐评/点评模式】对方明确让你锐评或评价某人：必须结合[当前发言人画像]或[提及/关联的群友档案]"
             "（兴趣、近期动态、熟悉度/好感）做有梗、幽默风趣的点评，绝不能只评网名或干巴巴念标签原词；"

@@ -380,6 +380,11 @@ async def one_click_forget(
         end_time=payload.end_time,
         wipe_profile=payload.wipe_profile,
     )
+    if payload.wipe_profile and getattr(runtime, "mood_service", None) is not None:
+        try:
+            await runtime.mood_service.reset_drift()
+        except Exception:
+            pass
     return {"ok": True, "qq_id": payload.qq_id, **stats}
 
 

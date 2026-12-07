@@ -524,6 +524,7 @@ class ReflectionService:
         private_sender_qqs = {
             int(m.sender_qq) for m in msgs if m.scene == "private" and m.gatekeeper_decision != "bot_reply" and m.sender_qq
         }
+        msg_by_id = {int(m.id): m for m in msgs if getattr(m, "id", None) is not None}
         today_str = now_utc.date().isoformat()
         for item in llm_extracted.get("profile_clues", []):
             if not isinstance(item, dict):
@@ -539,6 +540,18 @@ class ReflectionService:
                 continue
             if scene_val == "private" and qq not in private_sender_qqs:
                 continue
+            if item.get("_provenance_enforced") or ("evidence_msg_ids" in item):
+                raw_ev = item.get("evidence_msg_ids")
+                ev_ids = [int(x) for x in raw_ev if str(x).isdigit()] if isinstance(raw_ev, list) else []
+                verified_ev = [
+                    mid for mid in ev_ids
+                    if mid in msg_by_id
+                    and msg_by_id[mid].gatekeeper_decision != "bot_reply"
+                    and int(msg_by_id[mid].sender_qq or 0) == qq
+                    and msg_by_id[mid].scene == scene_val
+                ]
+                if not verified_ev:
+                    continue
             track = "private" if scene_val == "private" else "public"
             strict_public = track == "public"
             ident, prof = await _get_track_profile(qq, track)
@@ -886,6 +899,9 @@ class ReflectionService:
             privacy_summary: str = "",
             emotion_valence: float = 0.0,
             emotional_salience: float = 0.0,
+            subject_qq: int | None = None,
+            participant_qqs: list[int] | None = None,
+            evidence_msg_ids: list[int] | None = None,
         ) -> None:
             resolved_tier = privacy_tier
             if scope == "private_dm":
@@ -912,6 +928,9 @@ class ReflectionService:
                 privacy_summary=privacy_summary,
                 emotion_valence=emotion_valence,
                 emotional_salience=emotional_salience,
+                subject_qq=subject_qq,
+                participant_qqs=participant_qqs,
+                evidence_msg_ids=evidence_msg_ids,
             )
 
         for m in msgs:
@@ -932,6 +951,7 @@ class ReflectionService:
                 )
                 episodes_created += 1
 
+        msg_by_id_ep = {int(m.id): m for m in msgs if getattr(m, "id", None) is not None}
         for ep in llm_extracted.get("episodes", []):
             if not isinstance(ep, dict):
                 continue
@@ -942,6 +962,35 @@ class ReflectionService:
             if raw_scope not in ("public_group", "private_dm"):
                 continue
             ep_qq = int(ep["qq_id"]) if ep.get("qq_id") else None
+            verified_ep_ev: list[int] = []
+            if ep.get("_provenance_enforced") or ("evidence_msg_ids" in ep):
+                raw_ev = ep.get("evidence_msg_ids")
+                ev_ids = [int(x) for x in raw_ev if str(x).isdigit()] if isinstance(raw_ev, list) else []
+                expected_scene = "group" if raw_scope == "public_group" else "private"
+                verified_ep_ev = [
+                    mid for mid in ev_ids
+                    if mid in msg_by_id_ep
+                    and msg_by_id_ep[mid].gatekeeper_decision != "bot_reply"
+                    and msg_by_id_ep[mid].scene == expected_scene
+                ]
+                if not verified_ep_ev:
+                    continue
+            ep_subj_qq = int(ep["subject_qq"]) if ep.get("subject_qq") and str(ep.get("subject_qq")).isdigit() else ep_qq
+            if ep_subj_qq in bot_qqs:
+                ep_subj_qq = ep_qq
+            raw_parts = ep.get("participant_qqs") if isinstance(ep.get("participant_qqs"), list) else []
+            ep_part_set = {int(x) for x in raw_parts if str(x).isdigit() and int(x) not in bot_qqs}
+            for mid in verified_ep_ev:
+                sq = int(msg_by_id_ep[mid].sender_qq or 0)
+                if sq and sq not in bot_qqs:
+                    ep_part_set.add(sq)
+            if ep_qq and ep_qq not in bot_qqs:
+                ep_part_set.add(ep_qq)
+            if ep_subj_qq and ep_subj_qq not in bot_qqs:
+                ep_part_set.add(ep_subj_qq)
+            ep["_verified_subject_qq"] = ep_subj_qq
+            ep["_verified_participant_qqs"] = sorted(ep_part_set)
+            ep["_verified_evidence_msg_ids"] = sorted(verified_ep_ev)
             if raw_scope == "private_dm":
                 if ep_qq is None or ep_qq not in private_sender_qqs:
                     continue
@@ -965,6 +1014,9 @@ class ReflectionService:
                 privacy_summary=str(ep.get("privacy_summary") or ""),
                 emotion_valence=float(ep.get("emotion_valence", 0.0) or 0.0),
                 emotional_salience=float(ep.get("emotional_salience", 0.0) or 0.0),
+                subject_qq=ep.get("_verified_subject_qq"),
+                participant_qqs=ep.get("_verified_participant_qqs"),
+                evidence_msg_ids=ep.get("_verified_evidence_msg_ids"),
             )
             episodes_created += 1
         return episodes_created
@@ -1169,10 +1221,11 @@ class ReflectionService:
             txt = (m.raw_text or "").strip()
             if not txt:
                 continue
+            mid_tag = f"[M:{m.id}]" if getattr(m, "id", None) is not None else ""
             if m.gatekeeper_decision == "bot_reply":
-                transcript_lines.append(f"[我/机器人({bot_name})][群:{m.group_id or 'DM'}]: {txt}")
+                transcript_lines.append(f"{mid_tag}[我/机器人({bot_name})][群:{m.group_id or 'DM'}]: {txt}")
             else:
-                transcript_lines.append(f"[群友][群:{m.group_id or 'DM'}][QQ:{m.sender_qq}]{m.sender_display_name}: {txt}")
+                transcript_lines.append(f"{mid_tag}[群友][群:{m.group_id or 'DM'}][QQ:{m.sender_qq}]{m.sender_display_name}: {txt}")
         transcript = "\n".join(transcript_lines)
         if not transcript.strip():
             return {}
@@ -1180,12 +1233,13 @@ class ReflectionService:
             prompt = (
                 "请从以下【群聊】记录提炼纯 JSON（不要输出 markdown 代码块或额外解释；严禁写入手机号/住址/工资等隐私）：\n"
                 "约束：\n"
-                "1. profile_clues 与 episodes 仅限提炼 [群友] 的线索与共同事件，严禁把 [我/机器人] 当成群友画像或写入 episodes。\n"
-                "2. slang_candidates 仅收录群内反复出现且有辨识度的黑话/热梗（2-8字）及简短释义，严禁收录机器人名字、单个emoji或普通完整句子。\n"
-                "3. persona_advices 仅针对 [我/机器人] 自身的回复语气/节奏/习惯提出改进建议（若机器人本轮几乎未发言或无明显问题则输出空数组 []），严禁评价或建议人类群友如何发言。\n"
-                '{"profile_clues":[{"qq_id":123,"category":"interests","value":"...","recent_state":"","ttl_days":10,"interaction_style":"","boundary":""}],'
+                "1. profile_clues 只能依据该 qq_id 对应 [群友] 本人的发言原话提炼，必须填写 evidence_msg_ids（对应 [M:id] 里的纯数字），严禁依据 [我/机器人] 的吐槽或其他群友起哄给目标打标签。\n"
+                "2. episodes 仅限提炼 [群友] 共同事件，必须填写 subject_qq（事件核心当事人QQ）、participant_qqs（所有涉及群友QQ数组）及 evidence_msg_ids（仅限 [群友] 的 [M:id]），严禁把 [我/机器人] 当成群友画像或写入 episodes。\n"
+                "3. slang_candidates 仅收录群内反复出现且有辨识度的黑话/热梗（2-8字）及简短释义，严禁收录机器人名字、单个emoji或普通完整句子。\n"
+                "4. persona_advices 仅针对 [我/机器人] 自身的回复语气/节奏/习惯提出改进建议（若机器人本轮几乎未发言或无明显问题则输出空数组 []），严禁评价或建议人类群友如何发言。\n"
+                '{"profile_clues":[{"qq_id":123,"evidence_msg_ids":[101],"category":"interests","value":"...","recent_state":"","ttl_days":10,"interaction_style":"","boundary":""}],'
                 '"slang_candidates":[{"group_id":123,"phrase":"...","meaning":"简短释义"}],'
-                '"episodes":[{"group_id":123,"qq_id":123,"title":"...","content":"...","importance":0.7,"emotion_valence":0.0,"emotional_salience":0.4,"is_anniversary":false}],'
+                '"episodes":[{"group_id":123,"qq_id":123,"subject_qq":123,"participant_qqs":[123],"evidence_msg_ids":[101],"title":"...","content":"...","importance":0.7,"emotion_valence":0.0,"emotional_salience":0.4,"is_anniversary":false}],'
                 '"persona_advices":[{"title":"...","advice":"...","reason":"..."}]}\n\n'
                 + transcript
             )
@@ -1213,13 +1267,22 @@ class ReflectionService:
             return {}
 
         # Programmatically stamp scene/scope from source messages (never trust LLM to label privacy scope)
+        has_msg_ids = any(getattr(m, "id", None) is not None for m in scene_msgs)
+        payload_uses_provenance = any(
+            isinstance(x, dict) and "evidence_msg_ids" in x
+            for x in [*(parsed.get("profile_clues") or []), *(parsed.get("episodes") or [])]
+        )
         for item in parsed.get("profile_clues") or []:
             if isinstance(item, dict):
                 item["scene"] = scene
+                if has_msg_ids and scene == "group" and payload_uses_provenance:
+                    item["_provenance_enforced"] = True
         ep_scope = "public_group" if scene == "group" else "private_dm"
         for ep in parsed.get("episodes") or []:
             if isinstance(ep, dict):
                 ep["scope"] = ep_scope
+                if has_msg_ids and scene == "group" and payload_uses_provenance:
+                    ep["_provenance_enforced"] = True
                 if scene == "private":
                     ep["group_id"] = None
         if scene == "private":

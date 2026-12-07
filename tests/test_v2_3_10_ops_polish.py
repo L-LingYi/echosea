@@ -32,7 +32,8 @@ def test_memory_cooldown_prevents_overfitting_on_unrelated_query():
     ranked = svc._hybrid_rank_episodes([ep_otter, ep_game], "今天晚饭吃啥", None, None, limit=2)
     ids = [e.id for e in ranked]
     assert 1 not in ids
-    assert 2 in ids
+    # v2.4.0 Relevance Floor: unrelated dinner query must NOT inject unrelated game memories
+    assert ids == []
 
 
 def test_memory_cooldown_still_allows_direct_lexical_match():

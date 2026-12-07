@@ -527,6 +527,20 @@ class ModelHubService:
                     "false": "The bot should stay quiet because members are talking to each other or chiming in would feel awkward.",
                 },
             },
+            "intent_mode": {
+                "type": "choice",
+                "instructions": (
+                    "Classify the communicative intent of the latest message. "
+                    "CRITICAL: If the user sends or quotes an image/screenshot/link/chat snippet and asks '评价一下/怎么看', "
+                    "choose 'comment_content' (NOT 'roast_person'). Only choose 'roast_person' when explicitly asking to evaluate a specific person or group members."
+                ),
+                "criteria": {
+                    "casual_chat": "Normal banter, greetings, jokes, or casual chat.",
+                    "comment_content": "Asking to comment on, rate, or react to an attached/quoted image, screenshot, link, game, or topic (not roasting a person).",
+                    "roast_person": "Explicitly asking to evaluate, describe, or playfully roast a specific person, themselves ('评价我'), or group members ('评价群友').",
+                    "serious_advice": "Asking for genuine advice, relationship/emotional discussion, or substantive opinion.",
+                },
+            },
         }
 
         ordered = self._order_providers_with_cooldown(providers)
@@ -548,7 +562,7 @@ class ModelHubService:
                     messages = [
                         {
                             "role": "system",
-                            "content": '你是群聊归属门卫。务必结合最近几条群聊上下文判断最新消息里的“你”是在对刚发言的群友说话(other_user)还是对机器人说话(bot/group_open)。若明显是群友间互聊，必须判 target="other_user" 且 score<=0.2。仅输出 JSON：{"target":"bot|other_user|third_person_about_bot|group_open","score":0.0-1.0,"reason":"简短原因"}',
+                            "content": '你是群聊归属门卫。务必结合最近几条群聊上下文判断最新消息里的“你”是在对刚发言的群友说话(other_user)还是对机器人说话(bot/group_open)。若明显是群友间互聊，必须判 target="other_user" 且 score<=0.2。仅输出 JSON：{"target":"bot|other_user|third_person_about_bot|group_open","score":0.0-1.0,"intent_mode":"casual_chat|comment_content|roast_person|serious_advice","reason":"简短原因"}（发图/引用内容求评价选comment_content，明确评某人/评群友才选roast_person）',
                         },
                         {"role": "user", "content": state_text},
                     ]
@@ -655,11 +669,22 @@ class ModelHubService:
 
         clamped_score = round(max(0.0, min(1.0, score)), 3)
         conf_part = f", conf={target_conf:.2f}" if target_conf is not None else ""
-        return {
+        intent_ans = answers.get("intent_mode")
+        intent_mode: str | None = None
+        if isinstance(intent_ans, dict):
+            raw_im = intent_ans.get("choice") or intent_ans.get("value")
+            if isinstance(raw_im, str) and raw_im.strip() in ("casual_chat", "comment_content", "roast_person", "serious_advice"):
+                intent_mode = raw_im.strip()
+        elif isinstance(intent_ans, str) and intent_ans.strip() in ("casual_chat", "comment_content", "roast_person", "serious_advice"):
+            intent_mode = intent_ans.strip()
+        res_dict = {
             "target": target,
             "score": clamped_score,
             "reason": f"Jev System One (target={target}{conf_part}, noul={clamped_score:.2f})",
         }
+        if intent_mode is not None:
+            res_dict["intent_mode"] = intent_mode
+        return res_dict
 
     async def embed_text(self, session: AsyncSession, text: str) -> list[float] | None:
         """Optionally compute a semantic embedding using the 'embedding' slot; returns None if unconfigured."""

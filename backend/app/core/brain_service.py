@@ -980,6 +980,7 @@ class CompanionPipeline(BrainDeliveryMixin, BrainMediaMixin, BrainFeedbackMixin)
             query_text=recall_query,
             query_embedding=query_embedding,
             current_valence=float((pre_mood or {}).get("valence", 0.0)),
+            mentioned_qqs=[q for q in (envelope.mentioned_qqs or []) if q != envelope.self_qq],
         )
         l5_state = memory_ctx.get("l5_self_state") or {}
         mood_snapshot = await self.mood_service.observe_interaction(

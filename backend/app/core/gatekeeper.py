@@ -148,6 +148,8 @@ def is_unfinished_fragment(text: str) -> bool:
     return any(clean.startswith(prefix) for prefix in FRAGMENT_CONTINUATION_PREFIXES)
 
 
+from app.core.prompt_builder import classify_intent_mode
+
 class GatekeeperService:
     def __init__(
         self,
@@ -170,6 +172,53 @@ class GatekeeperService:
         self.group_topic_warmth_floor = group_topic_warmth_floor
 
     async def evaluate(
+        self,
+        envelope: MessageEnvelope,
+        bot_name: str,
+        aliases: list[str],
+        replied_to_bot: bool = False,
+        budget_fuse_active: bool = False,
+        admin_qq: int = 0,
+        llm_scorer: Callable[[MessageEnvelope, str], Awaitable[dict[str, Any] | None]] | None = None,
+        soft_entry_threshold: float | None = None,
+        extra_soft_threshold_delta: float = 0.0,
+    ) -> GatekeeperDecision:
+        decision = await self._evaluate_core(
+            envelope=envelope,
+            bot_name=bot_name,
+            aliases=aliases,
+            replied_to_bot=replied_to_bot,
+            budget_fuse_active=budget_fuse_active,
+            admin_qq=admin_qq,
+            llm_scorer=llm_scorer,
+            soft_entry_threshold=soft_entry_threshold,
+            extra_soft_threshold_delta=extra_soft_threshold_delta,
+        )
+        if decision.action in ("direct_pass", "soft_entry"):
+            has_media = any(
+                isinstance(m, dict) and m.get("type") in ("image", "mface")
+                for m in (envelope.media_meta or [])
+            )
+            has_quote = bool(
+                (getattr(envelope, "expanded_reply_text", None) or "").strip()
+                or (getattr(envelope, "quoted_text", None) or "").strip()
+                or getattr(envelope, "reply_to_msg_id", None)
+                or getattr(envelope, "quoted_sender_qq", None)
+            )
+            other_mentioned = [q for q in (envelope.mentioned_qqs or []) if q != envelope.self_qq]
+            llm_mode = decision.intent_mode if decision.intent_mode != "casual_chat" else None
+            mode, needs_prof = classify_intent_mode(
+                envelope.raw_text or "",
+                has_media=has_media,
+                has_quote=has_quote,
+                mentioned_other_qqs=other_mentioned,
+                llm_intent_mode=llm_mode,
+            )
+            decision.intent_mode = mode  # type: ignore[assignment]
+            decision.needs_profile = needs_prof
+        return decision
+
+    async def _evaluate_core(
         self,
         envelope: MessageEnvelope,
         bot_name: str,
@@ -614,12 +663,16 @@ class GatekeeperService:
 
         # Optional lightweight Gatekeeper LLM scoring (structured JSON)
         reason = "Heuristic soft-entry evaluation"
+        llm_intent_mode: str | None = None
         if llm_scorer is not None:
             try:
                 llm_result = await llm_scorer(envelope, target)
                 if llm_result and "score" in llm_result:
                     score = max(0.0, min(1.0, float(llm_result["score"])))
                     reason = str(llm_result.get("reason", "Gatekeeper LLM decision"))
+                    raw_im = str(llm_result.get("intent_mode") or "").strip()
+                    if raw_im in ("casual_chat", "comment_content", "roast_person", "serious_advice"):
+                        llm_intent_mode = raw_im
                     if llm_result.get("target") == "other_user":
                         if in_attention_window:
                             await self.store.clear_user_attention(group_id, envelope.sender_qq)
@@ -645,6 +698,8 @@ class GatekeeperService:
                             reason=f"Direct alias call confirmed by Gatekeeper: {reason}",
                             should_record_ambient=True,
                             suggested_max_chars=160,
+                            intent_mode=(llm_intent_mode or "casual_chat"),  # type: ignore[arg-type]
+                            needs_profile=(llm_intent_mode == "roast_person"),
                         )
             except Exception as exc:
                 logger.warning("Gatekeeper LLM scorer failed, using heuristic fallback [%s]: %s", type(exc).__name__, exc)
@@ -682,6 +737,8 @@ class GatekeeperService:
                 reason=f"Soft-entry passed ({score:.2f} >= {eff_thr:.2f}{tag_suffix}): {reason}",
                 should_record_ambient=True,
                 suggested_max_chars=60,  # Soft-entry stays brief & punchy
+                intent_mode=(llm_intent_mode or "casual_chat"),  # type: ignore[arg-type]
+                needs_profile=(llm_intent_mode == "roast_person"),
             )
 
         return GatekeeperDecision(

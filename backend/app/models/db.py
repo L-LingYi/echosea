@@ -107,6 +107,9 @@ class MemoryEpisode(Base):
     scope: Mapped[str] = mapped_column(String(16), nullable=False)  # public_group | private_dm | self
     group_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True, index=True)
     qq_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("qq_identities.qq_id", ondelete="CASCADE"), nullable=True, index=True)
+    subject_qq: Mapped[int | None] = mapped_column(BigInteger, nullable=True, index=True)
+    participant_qqs: Mapped[list[int]] = mapped_column(JSON, default=list, nullable=False)
+    evidence_msg_ids: Mapped[list[int]] = mapped_column(JSON, default=list, nullable=False)
     title: Mapped[str] = mapped_column(String(256), default="", nullable=False)
     content: Mapped[str] = mapped_column(Text, nullable=False)
     privacy_tier: Mapped[str] = mapped_column(String(8), default="L2", index=True, nullable=False)  # L0 | L1 | L2 | L3

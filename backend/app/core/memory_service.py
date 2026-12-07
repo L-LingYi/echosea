@@ -205,6 +205,11 @@ class MemoryService:
         limit: int,
         pg_vec_sims: dict[int, float] | None = None,
         current_valence: float | None = None,
+        sender_qq: int | None = None,
+        mentioned_qqs: set[int] | None = None,
+        scene: str = "group",
+        min_vec_sim: float = 0.56,
+        strict_relevance: bool = True,
     ) -> list[MemoryEpisode]:
         """Emotion-Attended Reciprocal Rank Fusion (EASM-RRF) across lexical match, vector similarity,
         importance, recency, emotional salience, and mood-congruent resonance."""
@@ -265,33 +270,66 @@ class MemoryService:
         for rank, (idx, *_) in enumerate(sorted(cong_hits, key=lambda x: x[6], reverse=True), start=1):
             rrf[idx] += 0.5 / (k + rank)
 
-        recently_recalled_6h: set[int] = set()
+        # v2.4.0 Relevance-Gated Entity-Aware RRF + Exposure Decay
+        m_qqs = mentioned_qqs or set()
+        entity_allowed: dict[int, bool] = {}
         for idx, lex, vec, *_ in scored:
-            last_rc = candidates[idx].last_recalled_at
+            ep = candidates[idx]
+            # Exposure Decay: recent recall cooldown + recall_count saturation penalty
+            cooldown = 1.0
+            last_rc = ep.last_recalled_at
             if last_rc is not None:
                 if last_rc.tzinfo is None:
                     last_rc = last_rc.replace(tzinfo=timezone.utc)
                 hours_since = (now_utc - last_rc).total_seconds() / 3600.0
-                if hours_since < 6.0:
-                    recently_recalled_6h.add(idx)
-                if hours_since < 18.0 and lex < 0.35 and vec < 0.55:
-                    rrf[idx] *= 0.55
+                if hours_since < 1.0 and lex < 0.45 and vec < 0.72:
+                    cooldown = 0.25
+                elif hours_since < 6.0 and lex < 0.35 and vec < 0.68:
+                    cooldown = 0.50
+                elif hours_since < 18.0 and lex < 0.35 and vec < 0.58:
+                    cooldown = 0.72
+            rc = int(getattr(ep, "recall_count", 0) or 0)
+            sat = 1.0 / (1.0 + 0.08 * max(0, rc - 3))
 
+            # Entity-Affinity Weighting (group scene cross-user isolation)
+            entity_factor = 1.0
+            allowed = True
+            if scene == "group" and sender_qq is not None:
+                ep_subj = getattr(ep, "subject_qq", None) or ep.qq_id
+                ep_parts = set(int(x) for x in (getattr(ep, "participant_qqs", None) or []) if x)
+                if ep_subj == sender_qq:
+                    entity_factor = 1.0
+                elif ep.qq_id == sender_qq or sender_qq in ep_parts:
+                    entity_factor = 0.88
+                elif m_qqs and (ep_subj in m_qqs or ep.qq_id in m_qqs or bool(ep_parts & m_qqs)):
+                    entity_factor = 0.95
+                else:
+                    # Purely another group member's episode: only allow on strong lexical/semantic match
+                    if lex >= 0.30 or vec >= 0.70 or bool(ep.is_anniversary):
+                        entity_factor = 0.65
+                    else:
+                        allowed = False
+            entity_allowed[idx] = allowed
+            rrf[idx] *= entity_factor * cooldown * sat
+
+        # Strict Relevance Floor: never pad with irrelevant high-importance episodes
         relevant_flags = [
-            (s[1] > 0.0) or (s[2] >= 0.38) or bool(candidates[s[0]].is_anniversary) or (s[6] >= 0.25 and s[5] >= 0.65)
+            entity_allowed.get(s[0], True)
+            and (
+                (s[1] > 0.0)
+                or (s[2] >= min_vec_sim)
+                or bool(candidates[s[0]].is_anniversary)
+                or (s[6] >= 0.35 and s[5] >= 0.75 and s[2] >= 0.45)
+            )
             for s in scored
         ]
         ranked_indices = sorted(range(len(candidates)), key=lambda i: rrf[i], reverse=True)
         if q_tokens or query_embedding or pg_vec_sims:
             relevant_indices = [i for i in ranked_indices if relevant_flags[i]]
-            if relevant_indices:
+            if relevant_indices or strict_relevance:
                 return [candidates[i] for i in relevant_indices[:limit]]
-            high_importance = [
-                i for i in ranked_indices
-                if float(candidates[i].importance or 0.0) >= 0.65 and i not in recently_recalled_6h
-            ]
-            return [candidates[i] for i in high_importance[: min(limit, 2)]]
-        return [candidates[i] for i in ranked_indices[:limit]]
+        allowed_default = [i for i in ranked_indices if entity_allowed.get(i, True)]
+        return [candidates[i] for i in allowed_default[:limit]]
 
     async def reinforce_episodes(self, session: AsyncSession, episode_ids: list[int]) -> int:
         """Strengthen recalled L3 episodes when they contribute to positive social engagement."""
@@ -367,6 +405,9 @@ class MemoryService:
         primary: list[MemoryEpisode],
         candidates: list[MemoryEpisode],
         now_utc: datetime,
+        sender_qq: int | None = None,
+        mentioned_qqs: set[int] | None = None,
+        scene: str = "group",
     ) -> MemoryEpisode | None:
         """A-MEM / HippoRAG-lite 1-hop associative spread over already-fetched candidates (0 extra DB queries)."""
         if not primary or len(candidates) <= len(primary):
@@ -381,9 +422,20 @@ class MemoryService:
             return None
         best_ep: MemoryEpisode | None = None
         best_overlap = 0
+        m_qqs = mentioned_qqs or set()
         for cand in candidates:
             if cand.id in picked_ids:
                 continue
+            if scene == "group" and sender_qq is not None:
+                c_subj = getattr(cand, "subject_qq", None) or cand.qq_id
+                c_parts = set(int(x) for x in (getattr(cand, "participant_qqs", None) or []) if x)
+                if (
+                    c_subj != sender_qq
+                    and cand.qq_id != sender_qq
+                    and sender_qq not in c_parts
+                    and not (m_qqs and (c_subj in m_qqs or cand.qq_id in m_qqs or bool(c_parts & m_qqs)))
+                ):
+                    continue
             last_rc = getattr(cand, "last_recalled_at", None)
             if last_rc is not None:
                 if last_rc.tzinfo is None:
@@ -410,6 +462,7 @@ class MemoryService:
         query_text: str = "",
         query_embedding: list[float] | None = None,
         current_valence: float | None = None,
+        mentioned_qqs: list[int] | None = None,
     ) -> dict[str, Any]:
         """Retrieve all 5 memory layers with STRICT SQL-level public/private semi-isolation.
 
@@ -530,6 +583,7 @@ class MemoryService:
                 except Exception:
                     pg_vec_sims = {}
             candidate_count = len(candidates)
+            mentioned_set = {int(q) for q in (mentioned_qqs or []) if q}
             episodes = self._hybrid_rank_episodes(
                 candidates,
                 clean_query,
@@ -538,8 +592,18 @@ class MemoryService:
                 ep_limit,
                 pg_vec_sims=pg_vec_sims,
                 current_valence=current_valence,
+                sender_qq=sender_qq,
+                mentioned_qqs=mentioned_set,
+                scene=scene,
             )
-            assoc_ep = self._spread_associative_recall(episodes, candidates, datetime.now(timezone.utc))
+            assoc_ep = self._spread_associative_recall(
+                episodes,
+                candidates,
+                datetime.now(timezone.utc),
+                sender_qq=sender_qq,
+                mentioned_qqs=mentioned_set,
+                scene=scene,
+            )
             associative_ids = {assoc_ep.id} if assoc_ep is not None else set()
             if assoc_ep is not None:
                 episodes = [*episodes, assoc_ep]
@@ -573,7 +637,7 @@ class MemoryService:
             ctx_rows = list((await session.execute(ctx_stmt)).scalars().all())
             l0_rows = [ep for ep in ctx_rows if ep.privacy_tier == "L0"]
             if l0_rows:
-                ranked_l0 = self._hybrid_rank_episodes(l0_rows, clean_query, query_embedding, None, limit=2)
+                ranked_l0 = self._hybrid_rank_episodes(l0_rows, clean_query, query_embedding, None, limit=2, strict_relevance=False)
                 for ep in ranked_l0:
                     contextual_l0.append(
                         {
@@ -647,6 +711,19 @@ class MemoryService:
             session, [m.media_meta for m in l1_msgs]
         )
 
+        ep_subj_qqs = {
+            int(getattr(ep, "subject_qq", None) or ep.qq_id)
+            for ep in episodes
+            if (getattr(ep, "subject_qq", None) or ep.qq_id) is not None
+        }
+        ep_subject_names: dict[int, str] = {}
+        if ep_subj_qqs:
+            subj_rows = (
+                await session.execute(select(QQIdentity).where(QQIdentity.qq_id.in_(ep_subj_qqs)))
+            ).scalars().all()
+            for row in subj_rows:
+                ep_subject_names[int(row.qq_id)] = str(row.nickname or "").strip()
+
         return {
             "l1_working": [
                 {
@@ -670,6 +747,15 @@ class MemoryService:
                 {
                     "id": ep.id,
                     "scope": ep.scope,
+                    "qq_id": ep.qq_id,
+                    "subject_qq": getattr(ep, "subject_qq", None) or ep.qq_id,
+                    "subject_name": ep_subject_names.get(getattr(ep, "subject_qq", None) or ep.qq_id, ""),
+                    "participant_qqs": list(getattr(ep, "participant_qqs", None) or []),
+                    "is_other_user": bool(
+                        scene == "group"
+                        and (getattr(ep, "subject_qq", None) or ep.qq_id) not in (None, sender_qq)
+                        and sender_qq not in set(getattr(ep, "participant_qqs", None) or [])
+                    ),
                     "title": ep.title,
                     "content": ep.content,
                     "is_anniversary": ep.is_anniversary,
@@ -701,8 +787,20 @@ class MemoryService:
         start_time: datetime | None = None,
         end_time: datetime | None = None,
         wipe_profile: bool = True,
+        protected_names: set[str] | None = None,
     ) -> dict[str, int]:
-        """One-Click Forget (Blind Spot #4): cascade-delete raw messages, episodes, and clear profile fields."""
+        """One-Click Forget v2.4.0: true cascade-delete across user messages, paired bot_replies,
+        owned & cross-user referenced episodes (subject_qq / participant_qqs / alias mentions),
+        ambient summaries, and profile/alias fields."""
+        identity_before = await session.get(QQIdentity, qq_id)
+        target_tokens: list[str] = [str(qq_id)]
+        prot = {n.strip().lower() for n in (protected_names or {"小呆呆", "呆呆", "大肥鱼", "小肥鱼", "小鱼"}) if n.strip()}
+        if identity_before is not None:
+            for cand_name in [identity_before.nickname, *(identity_before.known_names or [])]:
+                clean_n = str(cand_name or "").strip()
+                if len(clean_n) >= 2 and clean_n.lower() not in prot and clean_n not in target_tokens:
+                    target_tokens.append(clean_n)
+
         msg_conds = [ChatMessage.sender_qq == qq_id]
         ep_conds = [MemoryEpisode.qq_id == qq_id]
         if start_time is not None:
@@ -712,8 +810,43 @@ class MemoryService:
             msg_conds.append(ChatMessage.created_at <= end_time)
             ep_conds.append(MemoryEpisode.created_at <= end_time)
 
+        req_id_rows = (
+            await session.execute(
+                select(ChatMessage.request_id).where(and_(*msg_conds), ChatMessage.request_id.is_not(None))
+            )
+        ).scalars().all()
+        paired_req_ids = [str(r) for r in req_id_rows if r]
+
         msg_res = await session.execute(delete(ChatMessage).where(and_(*msg_conds)))
+        bot_replies_deleted = 0
+        if paired_req_ids:
+            br_res = await session.execute(
+                delete(ChatMessage).where(
+                    ChatMessage.gatekeeper_decision == "bot_reply",
+                    ChatMessage.request_id.in_(paired_req_ids),
+                )
+            )
+            bot_replies_deleted = br_res.rowcount or 0
+
         ep_res = await session.execute(delete(MemoryEpisode).where(and_(*ep_conds)))
+
+        cross_ep_conds = []
+        if start_time is not None:
+            cross_ep_conds.append(MemoryEpisode.created_at >= start_time)
+        if end_time is not None:
+            cross_ep_conds.append(MemoryEpisode.created_at <= end_time)
+        rem_ep_stmt = select(MemoryEpisode).where(and_(*cross_ep_conds)) if cross_ep_conds else select(MemoryEpisode)
+        rem_eps = list((await session.execute(rem_ep_stmt)).scalars().all())
+        cross_episodes_deleted = 0
+        for ep in rem_eps:
+            ep_parts = {int(x) for x in (getattr(ep, "participant_qqs", None) or []) if x}
+            is_subj = getattr(ep, "subject_qq", None) == qq_id
+            in_parts = qq_id in ep_parts
+            haystack = f"{ep.title or ''} {ep.content or ''}"
+            text_hit = wipe_profile and any(tok in haystack for tok in target_tokens)
+            if is_subj or in_parts or text_hit:
+                await session.delete(ep)
+                cross_episodes_deleted += 1
 
         # Remove ambient summaries where this user participated in the affected window.
         # Push time-window bounds (and JSONB containment on PostgreSQL) into SQL;
@@ -746,12 +879,15 @@ class MemoryService:
                 identity.public_profile = {}
                 identity.private_profile = {}
                 identity.relationship_level = 0
+                identity.known_names = [identity.nickname] if (identity.nickname or "").strip() else []
                 profile_wiped = 1
 
         await session.flush()
         return {
             "messages_deleted": msg_res.rowcount or 0,
-            "episodes_deleted": ep_res.rowcount or 0,
+            "bot_replies_deleted": bot_replies_deleted,
+            "episodes_deleted": (ep_res.rowcount or 0) + cross_episodes_deleted,
+            "cross_episodes_deleted": cross_episodes_deleted,
             "ambient_summaries_deleted": amb_deleted,
             "profiles_wiped": profile_wiped,
         }
@@ -853,6 +989,9 @@ class MemoryService:
         privacy_summary: str = "",
         emotion_valence: float = 0.0,
         emotional_salience: float = 0.0,
+        subject_qq: int | None = None,
+        participant_qqs: list[int] | None = None,
+        evidence_msg_ids: list[int] | None = None,
     ) -> tuple[str, MemoryEpisode | None]:
         """Resolve ADD / UPDATE / INVALIDATE before saving an episodic memory to prevent context rot."""
         now_utc = datetime.now(timezone.utc)
@@ -937,10 +1076,16 @@ class MemoryService:
         if resolved_tier not in ("L0", "L1", "L2", "L3"):
             resolved_tier = "L0" if scope in ("public_group", "self") else "L2"
 
+        resolved_subject = subject_qq if subject_qq is not None else qq_id
+        resolved_parts = sorted({int(x) for x in [*(participant_qqs or []), *([qq_id] if qq_id else []), *([resolved_subject] if resolved_subject else [])] if x})
+        resolved_ev = sorted({int(x) for x in (evidence_msg_ids or []) if x})
         new_ep = MemoryEpisode(
             scope=scope,
             group_id=group_id,
             qq_id=qq_id,
+            subject_qq=resolved_subject,
+            participant_qqs=resolved_parts,
+            evidence_msg_ids=resolved_ev,
             title=title[:200],
             content=content,
             privacy_tier=resolved_tier,

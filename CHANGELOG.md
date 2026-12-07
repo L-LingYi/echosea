@@ -1,3 +1,11 @@
+## [2.4.0] - 2026-12-07
+
+### Memory Integrity & Context Routing Engine
+- **Relevance-Gated Entity-Aware RRF + Exposure Decay (`memory_service.py`)**: Added strict relevance floor (`vec_sim >= 0.56` or lexical hit) and removed unconditional high-importance fallback so unrelated old episodes never hijack unrelated topics; added group entity-affinity weighting, recall-count saturation decay, and cross-user isolation in 1-hop associative spread.
+- **Multi-Subject Episodic Memory & Cascade Forget (`db/migrations_v2_4.sql`, `models/db.py`, `memory_service.py`, `api/memory.py`)**: Added `subject_qq`, `participant_qqs`, and `evidence_msg_ids` to `memory_episodes`; upgraded `forget_user_data` to cascade-delete paired `bot_reply` messages, cross-user referenced episodes, historical `known_names`, and stale Redis `mood_drift`.
+- **Provenance-Grounded Reflection (`reflection_service.py`)**: Tagged reflection transcripts with `[M:id]` and added deterministic Python provenance verification rejecting `profile_clues` / `episodes` that cite `bot_reply` or another user's messages.
+- **Structured Intent Routing & Dynamic Profile Gating (`model_hub.py`, `gatekeeper.py`, `prompt_builder.py`)**: Extended Gatekeeper `intent_mode` (`casual_chat` / `comment_content` / `roast_person` / `serious_advice`) to physically isolate speaker profile traits when commenting on screenshots/quotes/links, and rendered explicit `[当事人]` / `[其他群友旧事]` attribution tags on recalled episodes.
+
 ## [2.3.14] - 2026-12-07
 ### Fixed
 - **Audit API Timeline Accuracy & Version Sync (`audit.py`, `config.py`)**: Bumped `app_version` to `2.3.14`; removed `expanded_reply_text` fallback from `bot_replies` (now exposed cleanly as `quoted_text`) so quoted user messages no longer pollute bot reply records; labeled `bot_reply` rows as `role="assistant"`, prevented multi-bubble sibling rows from duplicating `bot_replies`, and merged mirrored proactive `OutboxDelivery` + `ChatMessage` entries within ±10s.

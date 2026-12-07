@@ -39,6 +39,8 @@ class GatekeeperDecision(BaseModel):
     reason: str
     should_record_ambient: bool = True
     suggested_max_chars: int = 120
+    intent_mode: Literal["casual_chat", "comment_content", "roast_person", "serious_advice"] = "casual_chat"
+    needs_profile: bool = False
 
 
 # --- Auth ---
