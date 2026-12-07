@@ -13,7 +13,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import select
 
-from app.api import alerts, auth, dashboard, memory, onebot, perception, persona, providers, stickers, system_update
+from app.api import alerts, audit, auth, dashboard, memory, onebot, perception, persona, providers, stickers, system_update
 from app.config import Settings, get_settings
 from app.core.alert_service import AlertService
 from app.core.asr_service import CloudASRService
@@ -66,6 +66,7 @@ def _configure_runtime_time_and_logging(settings: Settings, apply_process_tz: bo
         uv_logger = logging.getLogger(logger_name)
         for handler in uv_logger.handlers:
             handler.setFormatter(formatter)
+    audit.install_audit_log_handler()
 
 
 def create_app(
@@ -110,6 +111,7 @@ def create_app(
         app.state.shutting_down = False
         app.state.in_flight_tasks = set()
         app.state.login_rate_limiter = LoginRateLimiter()
+        app.state.audit_rate_limiter = LoginRateLimiter(max_attempts=10, window_seconds=300)
 
         # 1. Database initialization
         db_mgr = DatabaseManager()
@@ -387,6 +389,7 @@ def create_app(
     app.include_router(stickers.router)
     app.include_router(perception.router)
     app.include_router(system_update.router)
+    app.include_router(audit.router)
     app.include_router(onebot.router)
 
     @app.get("/healthz")
