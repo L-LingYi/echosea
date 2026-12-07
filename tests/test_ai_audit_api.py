@@ -221,7 +221,8 @@ def test_audit_snapshot_privacy_masking_dm_filtering_and_log_scrubbing():
         assert msgs[0]["sender_id"].startswith("u_")
         assert "123456789" not in msgs[0]["text"]
         assert "987654321" not in msgs[0]["text"]
-        assert msgs[0]["bot_replies"] == ["收到啦，马上帮你看~"]
+        assert msgs[0]["bot_replies"][0]["text"] == "收到啦，马上帮你看~"
+        assert msgs[0]["bot_replies"][0]["feedback_status"] == "engaged"
         assert "SECRET_DM_TEXT" not in str(snap)
 
         # L3 private anniversary excluded by default

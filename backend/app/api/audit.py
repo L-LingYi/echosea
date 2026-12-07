@@ -329,7 +329,7 @@ async def get_audit_snapshot(
     request: Request,
     response: Response,
     hours: int = Query(default=24, ge=1, le=168),
-    msg_limit: int = Query(default=40, ge=1, le=100),
+    msg_limit: int = Query(default=200, ge=1, le=500),
     log_limit: int = Query(default=50, ge=1, le=100),
     creds: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
     session: AsyncSession = Depends(get_db),
@@ -637,56 +637,116 @@ async def get_audit_snapshot(
         .all()
     )
 
-    # 6. Chat message sample (anonymized if mask_qq=True, excludes private DM unless opted in)
+    # 6. Full chronological conversation timeline (user messages + matched replies + standalone proactive bot messages)
     messages_sample: list[dict[str, Any]] = []
+    messages_total_in_window = 0
+    outbox_total_in_window = 0
     if include_messages:
-        msg_stmt = select(ChatMessage).where(ChatMessage.created_at >= since)
+        msg_base = select(ChatMessage).where(ChatMessage.created_at >= since)
+        ob_base = select(OutboxDelivery).where(OutboxDelivery.created_at >= since)
         if not include_private_dm:
-            msg_stmt = msg_stmt.where(ChatMessage.scene != "private")
+            msg_base = msg_base.where(ChatMessage.scene != "private")
+            ob_base = ob_base.where(OutboxDelivery.scene != "private")
+
+        messages_total_in_window = int(
+            (await session.execute(select(func.count()).select_from(msg_base.subquery()))).scalar_one() or 0
+        )
+        outbox_total_in_window = int(
+            (await session.execute(select(func.count()).select_from(ob_base.subquery()))).scalar_one() or 0
+        )
+
         msg_rows = list(
-            (await session.execute(msg_stmt.order_by(ChatMessage.created_at.desc()).limit(msg_limit)))
+            (await session.execute(msg_base.order_by(ChatMessage.created_at.desc()).limit(msg_limit)))
             .scalars()
             .all()
         )
-        msg_rows.reverse()  # chronological order for easier dialogue reading
+        msg_rows.reverse()
 
-        # Attach bot outbox replies matched by trigger_msg_id or request_id
-        req_ids = [m.request_id for m in msg_rows if m.request_id]
-        outbox_by_req: dict[str, list[str]] = {}
-        if req_ids:
-            ob_rows = (
-                await session.execute(
-                    select(OutboxDelivery.request_id, OutboxDelivery.payload_text, OutboxDelivery.feedback_status)
-                    .where(OutboxDelivery.request_id.in_(req_ids))
-                    .order_by(OutboxDelivery.created_at.asc())
+        ob_rows = list(
+            (await session.execute(ob_base.order_by(OutboxDelivery.created_at.desc()).limit(msg_limit)))
+            .scalars()
+            .all()
+        )
+        ob_rows.reverse()
+
+        outbox_by_req: dict[str, list[dict[str, Any]]] = {}
+        matched_ob_ids: set[int] = set()
+        msg_req_ids = {m.request_id for m in msg_rows if m.request_id}
+        for ob in ob_rows:
+            if ob.request_id and ob.request_id in msg_req_ids:
+                matched_ob_ids.add(ob.id)
+                outbox_by_req.setdefault(ob.request_id, []).append(
+                    {
+                        "text": _sanitize_text(ob.payload_text, max_len=500, mask_qq=mask_qq, salt=mask_salt),
+                        "feedback_status": ob.feedback_status,
+                        "status": ob.status,
+                        "created_at": ob.created_at.isoformat(),
+                    }
                 )
-            ).all()
-            for r_id, payload_text, _fb in ob_rows:
-                if r_id:
-                    outbox_by_req.setdefault(r_id, []).append(
-                        _sanitize_text(payload_text, max_len=260, mask_qq=mask_qq, salt=mask_salt)
-                    )
 
+        timeline_entries: list[tuple[datetime, dict[str, Any]]] = []
         for m in msg_rows:
             bot_replies = outbox_by_req.get(m.request_id or "", [])
             if not bot_replies and m.expanded_reply_text:
-                bot_replies = [_sanitize_text(m.expanded_reply_text, max_len=260, mask_qq=mask_qq, salt=mask_salt)]
+                bot_replies = [
+                    {
+                        "text": _sanitize_text(m.expanded_reply_text, max_len=500, mask_qq=mask_qq, salt=mask_salt),
+                        "feedback_status": "none",
+                        "status": "sent",
+                        "created_at": m.created_at.isoformat(),
+                    }
+                ]
             sender_id = _mask_id("u", m.sender_qq, mask_salt) if mask_qq else str(m.sender_qq)
             group_id = _mask_id("g", m.group_id, mask_salt) if (mask_qq and m.group_id is not None) else m.group_id
-            messages_sample.append(
-                {
-                    "created_at": m.created_at.isoformat(),
-                    "scene": m.scene,
-                    "group_id": group_id,
-                    "sender_id": sender_id,
-                    "sender_name": _sanitize_text(m.sender_display_name, max_len=40, mask_qq=mask_qq, salt=mask_salt),
-                    "text": _sanitize_text(m.raw_text, max_len=300, mask_qq=mask_qq, salt=mask_salt),
-                    "gatekeeper_decision": m.gatekeeper_decision,
-                    "gatekeeper_score": round(float(m.gatekeeper_score or 0.0), 3),
-                    "is_recalled": bool(m.is_recalled),
-                    "bot_replies": bot_replies,
-                }
+            timeline_entries.append(
+                (
+                    m.created_at,
+                    {
+                        "role": "user",
+                        "created_at": m.created_at.isoformat(),
+                        "scene": m.scene,
+                        "group_id": group_id,
+                        "sender_id": sender_id,
+                        "sender_name": _sanitize_text(m.sender_display_name, max_len=40, mask_qq=mask_qq, salt=mask_salt),
+                        "text": _sanitize_text(m.raw_text, max_len=500, mask_qq=mask_qq, salt=mask_salt),
+                        "gatekeeper_decision": m.gatekeeper_decision,
+                        "gatekeeper_score": round(float(m.gatekeeper_score or 0.0), 3),
+                        "is_recalled": bool(m.is_recalled),
+                        "bot_replies": bot_replies,
+                    },
+                )
             )
+
+        # Include standalone proactive / digest / follow-up bot messages not tied to a sampled user message
+        for ob in ob_rows:
+            if ob.id in matched_ob_ids:
+                continue
+            target_masked = (
+                _mask_id("g" if ob.scene == "group" else "u", ob.target_id, mask_salt)
+                if mask_qq
+                else str(ob.target_id)
+            )
+            timeline_entries.append(
+                (
+                    ob.created_at,
+                    {
+                        "role": "assistant",
+                        "created_at": ob.created_at.isoformat(),
+                        "scene": ob.scene,
+                        "group_id": target_masked if ob.scene == "group" else None,
+                        "sender_id": "bot",
+                        "sender_name": "bot",
+                        "text": _sanitize_text(ob.payload_text, max_len=500, mask_qq=mask_qq, salt=mask_salt),
+                        "gatekeeper_action": ob.gatekeeper_action or "proactive",
+                        "feedback_status": ob.feedback_status,
+                        "status": ob.status,
+                        "is_proactive": True,
+                    },
+                )
+            )
+
+        timeline_entries.sort(key=lambda item: item[0])
+        messages_sample = [entry for _, entry in timeline_entries]
 
     return {
         "meta": {
@@ -783,6 +843,12 @@ async def get_audit_snapshot(
                 if latest_life
                 else None
             ),
+        },
+        "messages_coverage": {
+            "returned_entries": len(messages_sample),
+            "user_messages_in_window": messages_total_in_window,
+            "bot_outbox_in_window": outbox_total_in_window,
+            "msg_limit": msg_limit,
         },
         "messages_sample": messages_sample,
         "recent_alerts": [
