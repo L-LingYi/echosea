@@ -813,18 +813,31 @@ class MemoryService:
             session, [m.media_meta for m in l1_msgs]
         )
 
+        l1_mentioned_qqs: set[int] = set()
+        for m in l1_msgs:
+            for q in (getattr(m, "mentioned_qqs", None) or []):
+                if q:
+                    l1_mentioned_qqs.add(int(q))
+
         ep_subj_qqs = {
             int(getattr(ep, "subject_qq", None) or ep.qq_id)
             for ep in episodes
             if (getattr(ep, "subject_qq", None) or ep.qq_id) is not None
         }
         ep_subject_names: dict[int, str] = {}
-        if ep_subj_qqs:
+        l1_mention_names: dict[int, str] = {}
+        lookup_qqs = ep_subj_qqs | l1_mentioned_qqs
+        if lookup_qqs:
             subj_rows = (
-                await session.execute(select(QQIdentity).where(QQIdentity.qq_id.in_(ep_subj_qqs)))
+                await session.execute(select(QQIdentity).where(QQIdentity.qq_id.in_(lookup_qqs)))
             ).scalars().all()
+            gid_key = str(group_id) if group_id is not None else ""
             for row in subj_rows:
-                ep_subject_names[int(row.qq_id)] = str(row.nickname or "").strip()
+                qid = int(row.qq_id)
+                ep_subject_names[qid] = str(row.nickname or "").strip()
+                cards = row.group_cards if isinstance(row.group_cards, dict) else {}
+                card_name = str(cards.get(gid_key) or "").strip() if gid_key else ""
+                l1_mention_names[qid] = card_name or str(row.nickname or "").strip() or str(qid)
 
         return {
             "l1_working": [
@@ -834,6 +847,12 @@ class MemoryService:
                     "text": m.raw_text,
                     "media_hint": MultimodalService.format_media_placeholder(m.media_meta, url_desc_map),
                     "reply_to": m.expanded_reply_text,
+                    "mentioned_qqs": [int(q) for q in (getattr(m, "mentioned_qqs", None) or []) if q],
+                    "mentioned_targets": [
+                        {"qq": int(q), "name": l1_mention_names.get(int(q), str(q))}
+                        for q in (getattr(m, "mentioned_qqs", None) or [])
+                        if q
+                    ],
                     "is_ambient_only": m.is_ambient_only,
                     "is_bot": (m.gatekeeper_decision == "bot_reply"),
                     "created_at": m.created_at.isoformat() if m.created_at else None,

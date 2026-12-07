@@ -480,7 +480,7 @@ class SocialActionService:
                     "type": "function",
                     "function": {
                         "name": "ping_group_member",
-                        "description": "在指定 QQ 群里真实发送 @某群友 的喊人/带话消息。仅当用户明确委托且对方确实在该群时调用；必须以返回的真实回执决定回答，严禁未调用却假装已喊。",
+                        "description": "在指定 QQ 群里真实发送 @某群友 的喊人/搭话/逗趣消息。在当前群聊中可自然点名活跃群友，跨群代喊需受权限与冷却保护；必须以返回的真实回执决定回答，严禁未调用却假装已喊。",
                         "parameters": {
                             "type": "object",
                             "properties": {
@@ -505,7 +505,7 @@ class SocialActionService:
                     "type": "function",
                     "function": {
                         "name": "send_poke",
-                        "description": "向某位 QQ 好友或群友真实发送一次“戳一戳”（被连戳反击或轻互动时调用，受冷却控制）。",
+                        "description": "向某位 QQ 好友或群友真实发送一次“戳一戳”（在群里跟熟人轻互动、提醒或被连戳反击时可自然调用，受防打扰冷却控制）。",
                         "parameters": {
                             "type": "object",
                             "properties": {
@@ -809,9 +809,31 @@ class SocialActionService:
             target_ident = await session.get(QQIdentity, target_qq)
             target_rel = int(target_ident.relationship_level or 0) if target_ident else 0
 
+            is_same_group = (origin_scene == "group" and origin_group_id is not None and int(origin_group_id) == gid)
+            is_target_active_now = False
+            if is_same_group:
+                if target_qq == actor_qq:
+                    is_target_active_now = True
+                else:
+                    recent_active_cutoff = datetime.now(timezone.utc) - timedelta(minutes=30)
+                    recent_hit = (
+                        await session.execute(
+                            select(ChatMessage.id)
+                            .where(
+                                ChatMessage.scene == "group",
+                                ChatMessage.group_id == gid,
+                                ChatMessage.sender_qq == target_qq,
+                                ChatMessage.is_recalled.is_(False),
+                                ChatMessage.created_at >= recent_active_cutoff,
+                            )
+                            .limit(1)
+                        )
+                    ).scalar_one_or_none()
+                    is_target_active_now = recent_hit is not None
+
             actor_in_grp = is_admin or await self._is_member_of_group(session, actor_qq, gid)
             target_in_grp = await self._is_member_of_group(session, target_qq, gid)
-            if not is_admin and (not actor_in_grp or not target_in_grp or actor_rel < 2):
+            if not is_admin and (not actor_in_grp or not target_in_grp or (actor_rel < 2 and not (is_same_group and is_target_active_now))):
                 res = {"ok": False, "status": "permission_denied", "error": "仅限管理员或同群熟人发起代喊"}
                 await self.log_audit(
                     session, action_type="ping_group_member", actor_qq=actor_qq, target_qq=target_qq,
@@ -821,7 +843,7 @@ class SocialActionService:
 
             # Borderline HITL escalation (quiet hours or weak familiarity on cross-group ping)
             quiet = self.is_quiet_hours(autonomy, now_local)
-            is_borderline = not is_admin and (quiet or actor_rel < 4 or target_rel < 2)
+            is_borderline = False if (is_same_group and is_target_active_now) else (not is_admin and (quiet or actor_rel < 4 or target_rel < 2))
             if is_borderline:
                 pending = await self.create_admin_approval(
                     session,
@@ -879,7 +901,7 @@ class SocialActionService:
                 )
                 return False, res
 
-            return await self._perform_ping_group_member(
+            ok_ping, ping_receipt = await self._perform_ping_group_member(
                 session=session,
                 group_id=gid,
                 target_qq=target_qq,
@@ -889,6 +911,9 @@ class SocialActionService:
                 request_id=request_id,
                 bot_name=bot_name,
             )
+            if ok_ping and is_same_group:
+                ping_receipt["instruction"] = "你已在当前群里真实发出了这条 @ 消息，不必再重复说一遍相同内容，简短收尾即可。"
+            return ok_ping, ping_receipt
 
         if fn_name == "send_poke":
             target_qq = int(args.get("target_qq") or 0)

@@ -532,8 +532,8 @@ def build_prompt_messages(
         )
     if enable_social_tools:
         static_lines.append(
-            "[QQ真实动作闭环准则] 如需在群里@喊人（ping_group_member）、戳一戳（send_poke）、查看群近况（peek_group_recent）或贴表情回应（set_msg_emoji_like），"
-            "若不知道目标群号或对方QQ号，先调用 lookup_group_member 按昵称/别称反查再执行动作，不要先反问用户；"
+            "[QQ真实动作闭环准则] 你可以主动使用工具：在当前群聊中可自然使用 ping_group_member @活跃群友喊话/逗趣，或对熟人/逗趣互动偶尔用 send_poke 戳一戳（切忌每轮都戳）；"
+            "如需找人、看群近况（peek_group_recent）或贴表情回应（set_msg_emoji_like），若不知道目标群号或对方 QQ 号，可先调用 lookup_group_member 按昵称/别称反查，不要直接对群友说「没查到这个人/外号库里没有」等查库腔，不认识就自然随口问「这是哪位呀/我咋没对上号」。"
             "所有写动作必须真实调用工具并严格按真实回执回答，绝不假装已执行。"
         )
 
@@ -746,7 +746,14 @@ def build_prompt_messages(
                         line_ts = ts_prefix if idx_ln == 0 else ""
                         recent_lines.append(f"{line_ts}[我({persona.bot_name})]: {ln}{suffix}")
                 else:
+                    at_tags = [
+                        f"@{sanitize_untrusted_text(str(t.get('name') or t.get('qq')), 30)}(QQ:{t['qq']})"
+                        for t in (m.get("mentioned_targets") or [])
+                        if t.get("qq") and int(t["qq"]) != envelope.self_qq
+                    ]
                     combined = " ".join(part for part in (text_val, media_hint) if part)
+                    if at_tags:
+                        combined = f"[@了 {', '.join(at_tags)}] {combined}".strip()
                     if not combined:
                         continue
                     safe_sender = sanitize_untrusted_text(str(m.get("sender") or ""), 40)
@@ -897,9 +904,24 @@ def build_prompt_messages(
         )
 
     messages.append({"role": "system", "content": "\n\n".join(dynamic_parts)})
+    mention_label_by_qq: dict[int, str] = {}
+    for entry in (mentioned_users or []):
+        m_qq = re.search(r"QQ:(\d+)", str(entry))
+        if m_qq:
+            q_num = int(m_qq.group(1))
+            head = str(entry).split(" [", 1)[0].strip()
+            mention_label_by_qq[q_num] = head
+    other_at_labels = [
+        f"@{sanitize_untrusted_text(mention_label_by_qq.get(int(q), f'QQ:{int(q)}'), 40)}"
+        for q in (envelope.mentioned_qqs or [])
+        if q and int(q) != envelope.self_qq
+    ]
+
     raw_user_text = (envelope.raw_text or "").strip()
     if not raw_user_text:
-        if envelope.self_qq and envelope.self_qq in envelope.mentioned_qqs:
+        if envelope.self_qq and envelope.self_qq in envelope.mentioned_qqs and other_at_labels:
+            raw_user_text = f"@{persona.bot_name} 同时艾特了 {', '.join(other_at_labels)}（未附加其他文字，请结合引用原句与提及群友档案理解对方指的人）"
+        elif envelope.self_qq and envelope.self_qq in envelope.mentioned_qqs:
             raw_user_text = f"@{persona.bot_name}（只艾特了你，未附加文字）"
         elif envelope.media_meta:
             if image_blocks:
@@ -911,6 +933,8 @@ def build_prompt_messages(
                 raw_user_text = f"（发送了{media_tag or '图片/表情'}）"
         else:
             raw_user_text = "（引用或提醒了你）"
+    elif other_at_labels:
+        raw_user_text = f"[本句@了: {', '.join(other_at_labels)}] {raw_user_text}"
 
     safe_user_line = f"{safe_disp}: <untrusted_user_input>{sanitize_untrusted_text(raw_user_text, 1200)}</untrusted_user_input>"
     if envelope.expanded_reply_text:

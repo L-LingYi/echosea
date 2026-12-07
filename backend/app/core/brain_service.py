@@ -1005,6 +1005,12 @@ class CompanionPipeline(BrainDeliveryMixin, BrainMediaMixin, BrainFeedbackMixin)
             ][:2]
             if unhandled_imgs:
                 self._schedule_background_image_caption(unhandled_imgs)
+        bot_qq_pre = int(envelope.self_qq or self.adapter.bot_qq or 0)
+        try:
+            await self._learn_explicit_mentioned_alias(session, envelope, bot_qq_pre)
+        except Exception as exc:
+            logger.debug("Explicit alias learning skipped [%s]: %s", type(exc).__name__, exc)
+
         recall_query = (
             (envelope.raw_text or "").strip()
             or (envelope.quoted_text or "").strip()
@@ -1667,4 +1673,61 @@ class CompanionPipeline(BrainDeliveryMixin, BrainMediaMixin, BrainFeedbackMixin)
                 await s.commit()
         except Exception as exc:
             logger.debug("Background followup extraction skipped [%s]: %s", type(exc).__name__, exc)
+
+    _ALIAS_STOPWORDS = frozenset(
+        {
+            "什么", "啥", "谁", "干嘛", "哪个", "不是", "那个", "这个", "大家",
+            "一下", "一声", "故事", "起床", "睡觉", "吃饭", "过来", "出来",
+            "爸爸", "妈妈", "儿子", "老公", "老婆", "主人", "宝贝", "傻逼", "笨蛋", "垃圾",
+        }
+    )
+
+    async def _learn_explicit_mentioned_alias(
+        self,
+        session: AsyncSession,
+        envelope: MessageEnvelope,
+        bot_qq: int,
+    ) -> str | None:
+        """Learn an explicit group member nickname/alias when someone points at them with `@qq 这个叫XX`."""
+        if envelope.scene != "group" or envelope.sender_qq == bot_qq:
+            return None
+        other_at_qqs = [int(q) for q in (envelope.mentioned_qqs or []) if q and int(q) != bot_qq]
+        if len(other_at_qqs) != 1:
+            return None
+        raw = (envelope.raw_text or "").strip()
+        if not raw:
+            return None
+        m = re.search(
+            r"(?:这个|这位|他|她|ta|上面那个|楼上)?(?:外号(?:叫|是)|昵称(?:叫|是)|叫(?:他|她|ta)?)\s*([\u4e00-\u9fffA-Za-z0-9]{2,8})",
+            raw,
+            re.IGNORECASE,
+        )
+        if not m:
+            return None
+        alias = m.group(1).strip()
+        if (
+            not alias
+            or alias in self._ALIAS_STOPWORDS
+            or alias.isdigit()
+            or alias.endswith(("吗", "呀", "呢", "嘛", "么", "啥", "谁", "吧"))
+            or any(sw in alias for sw in ("故事", "什么", "一下", "一声", "干嘛"))
+        ):
+            return None
+
+        target_qq = other_at_qqs[0]
+        ident = await session.get(QQIdentity, target_qq)
+        if ident is None:
+            ident = QQIdentity(qq_id=target_qq, nickname=alias, known_names=[alias])
+            session.add(ident)
+        else:
+            known = [str(n) for n in (ident.known_names or []) if n]
+            if alias not in known:
+                ident.known_names = [*known, alias]
+        pub = normalize_profile(ident.public_profile or {}, relationship_level=int(ident.relationship_level or 0))
+        if not (pub.get("relationship") or {}).get("preferred_address"):
+            pub.setdefault("relationship", {})["preferred_address"] = alias
+            ident.public_profile = pub
+            flag_modified(ident, "public_profile")
+        await session.flush()
+        return alias
 

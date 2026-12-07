@@ -1,5 +1,12 @@
 # 更新日志（Changelog）
 
+## v2.6.1 (2026-12-08)
+
+### 修复与优化
+- **`@他人` 上下文可见性修复 (`memory_service.py`, `prompt_builder.py`)**：在 L1 历史记录与当前发言回合显式还原 `mentioned_qqs` 对应的群名片/昵称标记（如 `[@了 @蓝豆(QQ:1983133592)]` / `[本句@了: ...]`），修复「`@某人 这个叫蓝豆`」或空文字双 `@` 导致主脑看不见被艾特对象而盲问的问题。
+- **群友外号指认实时学习 (`brain_service.py`)**：新增 `_learn_explicit_mentioned_alias`，在同群单人 `@` 出现「这个叫XX / 外号叫XX」等明确指认句式时即时写入 `known_names` 与空缺的 `preferred_address`（带停用词与纯数字防误触过滤）。
+- **同群活跃成员自主 `@` 与戳一戳 (`social_action_service.py`, `prompt_builder.py`)**：允许在当前群聊对 30 分钟内活跃发言成员直接调用 `ping_group_member` 或 `send_poke` 进行自然逗趣互动（仍受弹性冷却与每小时上限约束，跨群与夜间静默代喊维持 HITL 审批），并去除工具不识人时的「查库腔」提示。
+
 ## v2.6.0 (2026-12-08)
 
 ### 新增
