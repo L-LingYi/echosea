@@ -1376,7 +1376,7 @@ class CompanionPipeline(BrainDeliveryMixin, BrainMediaMixin, BrainFeedbackMixin)
                 logger.debug("Appraisal state update skipped: %s", exc)
         text_without_tags, sticker_tags = extract_sticker_tags(reply_without_appraisal)
         llm_requested_voice = False
-        if voice_intent == "default" and decision.action == "direct_pass" and self.tts_service is not None:
+        if voice_intent == "default" and (decision.action == "direct_pass" or (decision.action == "soft_entry" and decision.target == "bot")) and self.tts_service is not None:
             m_tts = _TTS_TAG_BLOCK_RE.search(text_without_tags or "")
             if m_tts and m_tts.group(1).strip():
                 llm_requested_voice = True

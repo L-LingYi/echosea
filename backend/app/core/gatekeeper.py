@@ -18,6 +18,7 @@ from typing import Any, Awaitable, Callable
 
 from app.core.proactive_service import detect_daily_digest_request
 from app.core.redis_store import StateStore
+from app.core.tts_service import detect_voice_intent
 from app.models.schemas import GatekeeperDecision, MessageEnvelope
 
 logger = logging.getLogger(__name__)
@@ -237,6 +238,39 @@ class GatekeeperService:
         matched_alias = None if alias_blocked_by_other else raw_matched_alias
         is_direct_alias = bool(matched_alias and self._is_direct_call(text, matched_alias))
 
+        voice_intent = detect_voice_intent(text, has_reply_quote=bool(envelope.expanded_reply_text))
+        is_explicit_voice_cmd = voice_intent in ("answer_voice", "read_quote")
+
+        # When quoting another member in QQ, OneBot auto-injects @quoted_sender; if the user is giving
+        # an explicit voice command while the bot was recently active in this group, let it reach the bot.
+        if (
+            is_explicit_voice_cmd
+            and replying_to_other
+            and not bot_mentioned
+            and not replied_to_bot
+            and (
+                not other_mentioned
+                or (envelope.quoted_sender_qq and set(other_mentioned) <= {envelope.quoted_sender_qq})
+            )
+        ):
+            att_age = await self.store.get_user_attention_age_seconds(group_id, envelope.sender_qq)
+            grp_age = await self.store.get_group_bot_activity_age_seconds(group_id)
+            if (att_age is not None and att_age <= self.attention_decay_seconds) or (
+                grp_age is not None and grp_age <= self.group_topic_warmth_seconds
+            ):
+                await self.store.record_user_attention(group_id, envelope.sender_qq, int(self.attention_decay_seconds) + 20)
+                await self.store.record_group_bot_activity(group_id, ttl_seconds=max(180, int(self.group_topic_warmth_seconds) + 30))
+                await self.store.record_group_human_message(group_id, envelope.sender_qq, has_hook=False)
+                await self.store.record_bot_turn(group_id, reset=True)
+                return GatekeeperDecision(
+                    action="direct_pass",
+                    target="bot",
+                    score=0.95,
+                    reason="Explicit voice instruction on quoted message during active bot conversation",
+                    should_record_ambient=True,
+                    suggested_max_chars=180,
+                )
+
         # Record peer-to-peer interaction & Adjacency Pair A->B when user explicitly @s or replies to another group member
         if other_mentioned and not bot_mentioned and not replied_to_bot and not is_direct_alias:
             in_active_bot_chat = False
@@ -346,6 +380,25 @@ class GatekeeperService:
             )
 
         # --- Layer 3: Active Peer-to-Peer Thread Guard, Adjacency Pair Yield & Air Guardrail ---
+        if is_explicit_voice_cmd and not other_mentioned:
+            att_age = await self.store.get_user_attention_age_seconds(group_id, envelope.sender_qq)
+            grp_age = await self.store.get_group_bot_activity_age_seconds(group_id)
+            if (att_age is not None and att_age <= self.attention_decay_seconds) or (
+                grp_age is not None and grp_age <= self.group_topic_warmth_seconds
+            ):
+                await self.store.record_user_attention(group_id, envelope.sender_qq, int(self.attention_decay_seconds) + 20)
+                await self.store.record_group_bot_activity(group_id, ttl_seconds=max(180, int(self.group_topic_warmth_seconds) + 30))
+                await self.store.record_group_human_message(group_id, envelope.sender_qq, has_hook=False)
+                await self.store.record_bot_turn(group_id, reset=True)
+                return GatekeeperDecision(
+                    action="direct_pass",
+                    target="bot",
+                    score=0.95,
+                    reason="Explicit voice instruction during active bot conversation",
+                    should_record_ambient=True,
+                    suggested_max_chars=180,
+                )
+
         was_expected_respondent = await self.store.resolve_pending_pairs_for(group_id, envelope.sender_qq)
         active_pairs = await self.store.get_active_pending_pairs(group_id)
         if was_expected_respondent or any(int(p.get("from_qq", 0)) != envelope.sender_qq for p in active_pairs):

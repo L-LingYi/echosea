@@ -685,37 +685,38 @@ async def get_audit_snapshot(
                 )
 
         timeline_entries: list[tuple[datetime, dict[str, Any]]] = []
+        attached_req_ids: set[str] = set()
+        bot_msg_index: dict[tuple[str, Any, str], list[tuple[datetime, dict[str, Any]]]] = {}
         for m in msg_rows:
-            bot_replies = outbox_by_req.get(m.request_id or "", [])
-            if not bot_replies and m.expanded_reply_text:
-                bot_replies = [
-                    {
-                        "text": _sanitize_text(m.expanded_reply_text, max_len=500, mask_qq=mask_qq, salt=mask_salt),
-                        "feedback_status": "none",
-                        "status": "sent",
-                        "created_at": m.created_at.isoformat(),
-                    }
-                ]
+            req_id = m.request_id or ""
+            if req_id and req_id not in attached_req_ids:
+                bot_replies = outbox_by_req.get(req_id, [])
+                if bot_replies:
+                    attached_req_ids.add(req_id)
+            else:
+                bot_replies = []
+            is_bot_row = m.gatekeeper_decision == "bot_reply"
             sender_id = _mask_id("u", m.sender_qq, mask_salt) if mask_qq else str(m.sender_qq)
             group_id = _mask_id("g", m.group_id, mask_salt) if (mask_qq and m.group_id is not None) else m.group_id
-            timeline_entries.append(
-                (
-                    m.created_at,
-                    {
-                        "role": "user",
-                        "created_at": m.created_at.isoformat(),
-                        "scene": m.scene,
-                        "group_id": group_id,
-                        "sender_id": sender_id,
-                        "sender_name": _sanitize_text(m.sender_display_name, max_len=40, mask_qq=mask_qq, salt=mask_salt),
-                        "text": _sanitize_text(m.raw_text, max_len=500, mask_qq=mask_qq, salt=mask_salt),
-                        "gatekeeper_decision": m.gatekeeper_decision,
-                        "gatekeeper_score": round(float(m.gatekeeper_score or 0.0), 3),
-                        "is_recalled": bool(m.is_recalled),
-                        "bot_replies": bot_replies,
-                    },
-                )
-            )
+            sanitized_text = _sanitize_text(m.raw_text, max_len=500, mask_qq=mask_qq, salt=mask_salt)
+            entry: dict[str, Any] = {
+                "role": "assistant" if is_bot_row else "user",
+                "created_at": m.created_at.isoformat(),
+                "scene": m.scene,
+                "group_id": group_id,
+                "sender_id": sender_id,
+                "sender_name": _sanitize_text(m.sender_display_name, max_len=40, mask_qq=mask_qq, salt=mask_salt),
+                "text": sanitized_text,
+                "gatekeeper_decision": m.gatekeeper_decision,
+                "gatekeeper_score": round(float(m.gatekeeper_score or 0.0), 3),
+                "is_recalled": bool(m.is_recalled),
+                "bot_replies": bot_replies,
+            }
+            if m.expanded_reply_text:
+                entry["quoted_text"] = _sanitize_text(m.expanded_reply_text, max_len=300, mask_qq=mask_qq, salt=mask_salt)
+            timeline_entries.append((m.created_at, entry))
+            if is_bot_row:
+                bot_msg_index.setdefault((m.scene, group_id, sanitized_text), []).append((m.created_at, entry))
 
         # Include standalone proactive / digest / follow-up bot messages not tied to a sampled user message
         for ob in ob_rows:
@@ -726,6 +727,20 @@ async def get_audit_snapshot(
                 if mask_qq
                 else str(ob.target_id)
             )
+            ob_group_id = target_masked if ob.scene == "group" else None
+            ob_text = _sanitize_text(ob.payload_text, max_len=500, mask_qq=mask_qq, salt=mask_salt)
+            # Deduplicate against mirrored bot_reply ChatMessage written within ±10s
+            merged = False
+            for msg_ts, existing_entry in bot_msg_index.get((ob.scene, ob_group_id, ob_text), []):
+                if abs((ob.created_at - msg_ts).total_seconds()) <= 10.0:
+                    existing_entry["is_proactive"] = True
+                    existing_entry["gatekeeper_action"] = ob.gatekeeper_action or "proactive"
+                    existing_entry["feedback_status"] = ob.feedback_status
+                    existing_entry["status"] = ob.status
+                    merged = True
+                    break
+            if merged:
+                continue
             timeline_entries.append(
                 (
                     ob.created_at,
@@ -733,10 +748,10 @@ async def get_audit_snapshot(
                         "role": "assistant",
                         "created_at": ob.created_at.isoformat(),
                         "scene": ob.scene,
-                        "group_id": target_masked if ob.scene == "group" else None,
+                        "group_id": ob_group_id,
                         "sender_id": "bot",
                         "sender_name": "bot",
-                        "text": _sanitize_text(ob.payload_text, max_len=500, mask_qq=mask_qq, salt=mask_salt),
+                        "text": ob_text,
                         "gatekeeper_action": ob.gatekeeper_action or "proactive",
                         "feedback_status": ob.feedback_status,
                         "status": ob.status,

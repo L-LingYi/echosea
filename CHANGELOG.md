@@ -1,3 +1,10 @@
+## [2.3.14] - 2026-12-07
+### Fixed
+- **Audit API Timeline Accuracy & Version Sync (`audit.py`, `config.py`)**: Bumped `app_version` to `2.3.14`; removed `expanded_reply_text` fallback from `bot_replies` (now exposed cleanly as `quoted_text`) so quoted user messages no longer pollute bot reply records; labeled `bot_reply` rows as `role="assistant"`, prevented multi-bubble sibling rows from duplicating `bot_replies`, and merged mirrored proactive `OutboxDelivery` + `ChatMessage` entries within ±10s.
+- **Voice Command & Multi-Turn Voice Continuity (`gatekeeper.py`, `prompt_builder.py`, `brain_service.py`)**: Prevented explicit voice instructions (`用语音/发语音/念一下`) from being silenced by quote-injected `@other` or peer-yield rules while the bot is recently active in the group; unlocked semantic `<tts>` opt-in on bot-targeted `soft_entry` follow-ups (e.g., `轮到你了` right after a voice exchange).
+- **Multi-Bubble First-Person Consistency & Group Teasing Boundary (`prompt_builder.py`)**: Reinforced unified first-person perspective across split bubbles (preventing mid-reply shifts to third-person `她/人家`) and added an anti-teasing boundary against repeating exclusive group-confession lines on demand.
+- **Regression Tests**: Added `tests/test_v2_3_14_audit_voice_and_perspective.py`.
+
 ## [2.3.13] - 2026-12-07
 ### Added
 - **Dynamic Post-Bot Deixis Anchor (`prompt_builder.py`)**: Detects short image-less banter/remarks immediately following a bot reply (e.g., `这是谁女朋友`, `这谁家小孩`, `没力气`) and injects a targeted `[紧接回应指代提示]` so the model resolves `这/她/它` to its own prior utterance/persona instead of mistakenly asking for a missing picture.
