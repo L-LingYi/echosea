@@ -629,6 +629,68 @@ class ProactiveOutreachService:
         digest_hash = hashlib.sha1(sig_payload.encode("utf-8")).hexdigest()[:12]
         return f"proactive:daily_digest_cache:{today_str}:{digest_hash}"
 
+    @staticmethod
+    def _extract_title_ngrams(text: str) -> set[str]:
+        clean = re.sub(r"[^\u4e00-\u9fffA-Za-z0-9]+", "", (text or "").lower())
+        if len(clean) < 3:
+            return {clean} if clean else set()
+        return {clean[i : i + 3] for i in range(len(clean) - 2)}
+
+    @classmethod
+    def deduplicate_cross_day_items(
+        cls,
+        items: list[dict[str, Any]],
+        recent_digest_texts: list[str],
+        min_keep: int = 5,
+    ) -> tuple[list[dict[str, Any]], list[str]]:
+        if not items or not recent_digest_texts:
+            return list(items), []
+        recent_ngrams = cls._extract_title_ngrams("\n".join(t for t in recent_digest_texts if t))
+        fresh: list[dict[str, Any]] = []
+        skipped_titles: list[str] = []
+        skipped_items: list[dict[str, Any]] = []
+        for it in items:
+            title = str(it.get("title") or "").strip()
+            if not title:
+                continue
+            grams = cls._extract_title_ngrams(title)
+            overlap = (len(grams & recent_ngrams) / max(1, len(grams))) if grams else 0.0
+            if overlap >= 0.45:
+                skipped_titles.append(title)
+                skipped_items.append(it)
+            else:
+                fresh.append(it)
+        if len(fresh) < min_keep:
+            fresh.extend(skipped_items[: max(0, min_keep - len(fresh))])
+        return fresh, skipped_titles[:8]
+
+    async def _load_recent_digest_texts(self, session: AsyncSession, today_date: Any) -> list[str]:
+        texts: list[str] = []
+        try:
+            cutoff_date = today_date - timedelta(days=2)
+            rows = (
+                await session.execute(
+                    select(DailyBriefing.digest_text)
+                    .where(DailyBriefing.briefing_date >= cutoff_date, DailyBriefing.briefing_date < today_date)
+                    .order_by(DailyBriefing.id.desc())
+                    .limit(4)
+                )
+            ).scalars().all()
+            texts.extend(str(r) for r in rows if r)
+            cutoff_dt = datetime.now(timezone.utc) - timedelta(hours=52)
+            out_rows = (
+                await session.execute(
+                    select(OutboxDelivery.payload_text)
+                    .where(OutboxDelivery.created_at >= cutoff_dt, OutboxDelivery.payload_text.like("%速览%"))
+                    .order_by(OutboxDelivery.id.desc())
+                    .limit(4)
+                )
+            ).scalars().all()
+            texts.extend(str(r) for r in out_rows if r)
+        except Exception:
+            pass
+        return texts
+
     async def generate_daily_hot_digest(
         self,
         session: AsyncSession,
@@ -639,14 +701,18 @@ class ProactiveOutreachService:
         preferred_tags: list[str] | None = None,
         excluded_tags: list[str] | None = None,
         extra_topic: str = "",
+        recent_digest_texts: list[str] | None = None,
     ) -> str:
         """Synthesize a high-information-density daily hot-topic summary (original wording, never raw copy-paste)."""
         if not briefing_items:
             return ""
         count = max(3, min(8, int(max_items or 5)))
+        deduped_items, skipped_recent = self.deduplicate_cross_day_items(
+            briefing_items, recent_digest_texts or [], min_keep=count
+        )
         raw_lines = [
             f"- [{str(it.get('category') or 'hot')}/{str(it.get('source') or '热榜')}] {str(it.get('title') or '').strip()}"
-            for it in briefing_items[:20]
+            for it in deduped_items[:20]
             if str(it.get("title") or "").strip()
         ]
         if not raw_lines:
@@ -664,6 +730,8 @@ class ProactiveOutreachService:
             pref_lines.append(f"本次群友额外指定关注：{extra_topic.strip()}（优先围绕该主题筛选总结）")
         if focus_hint and focus_hint.strip():
             pref_lines.append(f"补充筛选偏好：{focus_hint.strip()}")
+        if skipped_recent:
+            pref_lines.append(f"近两天已播报过的旧题（除非有重大新进展否则不要重复选）：{'；'.join(skipped_recent[:5])}")
         pref_block = ("\n".join(pref_lines) + "\n") if pref_lines else ""
 
         if self.model_hub is not None:
@@ -761,6 +829,7 @@ class ProactiveOutreachService:
         if briefing is None or not briefing.source_items:
             return {"ok": False, "reason": "no_briefing_items", "digest_text": "", "cached": False}
 
+        recent_texts = await self._load_recent_digest_texts(session, today_date)
         digest_text = await self.generate_daily_hot_digest(
             session=session,
             briefing_items=list(briefing.source_items or []),
@@ -770,6 +839,7 @@ class ProactiveOutreachService:
             preferred_tags=list(cfg.get("preferred_tags") or []),
             excluded_tags=list(cfg.get("excluded_tags") or []),
             extra_topic=extra_topic,
+            recent_digest_texts=recent_texts,
         )
         if not digest_text:
             return {"ok": False, "reason": "empty_digest", "digest_text": "", "cached": False}
@@ -851,6 +921,7 @@ class ProactiveOutreachService:
         if briefing is None or not briefing.source_items:
             return {"ok": False, "reason": "no_briefing_items", "sent_count": 0, "sent_groups": [], "digest_text": ""}
 
+        recent_texts = await self._load_recent_digest_texts(session, today_date)
         digest_text = await self.generate_daily_hot_digest(
             session=session,
             briefing_items=list(briefing.source_items or []),
@@ -859,6 +930,7 @@ class ProactiveOutreachService:
             focus_hint=str(cfg.get("focus_hint") or ""),
             preferred_tags=list(cfg.get("preferred_tags") or []),
             excluded_tags=list(cfg.get("excluded_tags") or []),
+            recent_digest_texts=recent_texts,
         )
         if not digest_text:
             return {"ok": False, "reason": "empty_digest", "sent_count": 0, "sent_groups": [], "digest_text": ""}

@@ -1,3 +1,12 @@
+## [2.3.13] - 2026-12-07
+### Added
+- **Dynamic Post-Bot Deixis Anchor (`prompt_builder.py`)**: Detects short image-less banter/remarks immediately following a bot reply (e.g., `这是谁女朋友`, `这谁家小孩`, `没力气`) and injects a targeted `[紧接回应指代提示]` so the model resolves `这/她/它` to its own prior utterance/persona instead of mistakenly asking for a missing picture.
+- **Cross-Day Daily Hot Digest Deduplication (`proactive_service.py`)**: Compares candidate hot-topic items against the previous 48 hours of sent digests/briefings using character 3-gram overlap + prompt avoidance hints, preventing stale RSS headlines from repeating across consecutive days.
+- **Regression Tests**: Added `tests/test_v2_3_13_deixis_face_and_digest_dedup.py` (213/213 passing).
+
+### Fixed
+- **Open-Group Pure QQ Face Emoji & Short-Filler Guard (`gatekeeper.py`, `brain_service.py`)**: Treated standalone QQ built-in `face` emojis (without text, image, or `@bot`) as silent low-info reactions instead of triggering stiff text replies; aligned open-group `is_short_filler` threshold and rhythm visual-media checks with the attention window.
+
 ## [2.3.12] - 2026-12-07
 ### Added
 - **Gatekeeper Listening Hold & Fragment De-escalation (`redis_store.py`, `gatekeeper.py`)**: Added a 35s per-group listening hold window when a member asks the bot to let them finish (`听我说完`/`别插嘴`), holding mid-thought follow-ups silent until they wrap up or ask a question; raised `soft_entry` threshold by `+0.14` on short unfinished continuation fragments (`但是...`/`然后...`/`也就是说...`).

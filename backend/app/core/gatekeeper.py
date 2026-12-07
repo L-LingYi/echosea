@@ -69,6 +69,16 @@ SHORT_FILLER_TOKENS = frozenset(
 )
 
 
+def is_pure_face_only(text: str, media_meta: list[dict[str, Any]] | None) -> bool:
+    """Return True when message has no text and only QQ built-in face emojis (no image/mface)."""
+    if (text or "").strip():
+        return False
+    items = [m for m in (media_meta or []) if isinstance(m, dict)]
+    if not items:
+        return False
+    return any(m.get("type") == "face" for m in items) and not any(m.get("type") in ("image", "mface") for m in items)
+
+
 def is_short_filler(text: str, *, has_media: bool = False, has_link: bool = False) -> bool:
     """Detect low-information short group fillers that real humans usually ignore or react to with an emoji."""
     if has_media or has_link:
@@ -400,6 +410,14 @@ class GatekeeperService:
                 eff_threshold = self.compute_attention_threshold(attention_age, soft_entry_threshold=soft_entry_threshold)
                 base = 0.72 if attention_age <= self.attention_hot_seconds else 0.50
                 has_link = ("http://" in text) or ("https://" in text)
+                if is_pure_face_only(text, envelope.media_meta):
+                    return GatekeeperDecision(
+                        action="silent",
+                        target="group_open",
+                        score=0.18,
+                        reason="Pure QQ face emoji without text or mention; staying silent",
+                        should_record_ambient=True,
+                    )
                 if is_short_filler(text, has_media=has_media_image, has_link=has_link):
                     # Real group members don't write full replies to "我了" / "666" even right after chatting
                     eff_threshold = max(base_thr, 0.86)
@@ -447,13 +465,30 @@ class GatekeeperService:
                 group_warmth_age = raw_group_age
                 warmth_threshold = self.compute_group_warmth_threshold(raw_group_age, soft_entry_threshold=soft_entry_threshold)
 
+        if is_pure_face_only(text, envelope.media_meta):
+            return GatekeeperDecision(
+                action="silent",
+                target="group_open",
+                score=0.15,
+                reason="Pure QQ face emoji without text or mention; staying silent",
+                should_record_ambient=True,
+            )
+
+        open_base_score = 0.35
+        open_thr = warmth_threshold
+        has_link = ("http://" in text) or ("https://" in text)
+        if is_short_filler(text, has_media=has_media_image, has_link=has_link):
+            base_thr_val = self.soft_entry_threshold if soft_entry_threshold is None else soft_entry_threshold
+            open_thr = max(base_thr_val, 0.86)
+            open_base_score = 0.20
+
         # Open group message -> evaluate soft-entry with strict air-guardrail
         return await self._evaluate_soft_entry(
             envelope=envelope,
             target="group_open",
-            base_score=0.35,
+            base_score=open_base_score,
             llm_scorer=llm_scorer,
-            threshold_override=warmth_threshold,
+            threshold_override=open_thr,
             default_threshold=soft_entry_threshold,
             group_warmth_age_seconds=group_warmth_age,
             extra_threshold_delta=extra_soft_threshold_delta,

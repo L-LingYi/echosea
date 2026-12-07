@@ -685,10 +685,42 @@ def build_prompt_messages(
                 "严禁复读你上一句的措辞或继续死抱前一个旧话题，请换一个更贴心、鲜活或俏皮的新角度回应。"
             )
 
+    l1_all = list(memory_ctx.get("l1_working") or [])
+    if (
+        l1_all
+        and not l1_all[-1].get("is_bot")
+        and l1_all[-1].get("sender_qq") == envelope.sender_qq
+        and (l1_all[-1].get("text") or "").strip() == (envelope.raw_text or "").strip()
+    ):
+        l1_prev = l1_all[:-1]
+    else:
+        l1_prev = l1_all
+    prev_was_bot = bool(l1_prev and l1_prev[-1].get("is_bot"))
+    has_visual_media = any(
+        isinstance(m, dict) and m.get("type") in ("image", "mface")
+        for m in (envelope.media_meta or [])
+    )
+    raw_stripped = (envelope.raw_text or "").strip()
+    has_url = ("http://" in raw_stripped) or ("https://" in raw_stripped)
+    deixis_cues = ("这是谁", "这谁家", "哪来的", "谁家的", "这小", "怎么这么", "好凶", "太凶", "没力气", "真会说", "嘴真", "这么会")
+    if (
+        prev_was_bot
+        and not has_visual_media
+        and not has_url
+        and not image_blocks
+        and 2 <= len(raw_stripped) <= 18
+        and any(cue in raw_stripped for cue in deixis_cues)
+    ):
+        dynamic_parts.append(
+            "[紧接回应指代提示] 对方没有发图，而是紧接在你刚才那句话后面发了这句短评/打趣；"
+            "句中的「这/她/它」优先指代你本人或你上一句的语气表现，绝不要误以为对方漏发了图片去问「图呢」，"
+            "请直接顺着对方的话自然接梗、调侃或轻撩回去。"
+        )
+
     dynamic_parts.append(
         f"[发言人归属锚点] 下面即将回复的这条消息由「{safe_disp}」(QQ:{envelope.sender_qq}{alias_tag})发出，请严格区分上下文中不同人的发言，绝不把别人刚才提的要求或吐槽安到「{safe_disp}」头上；"
-        f"若对方紧接在你刚说完/喊完话后发短评（如「没力气」「太凶了」），先结合你上一条表现判断是否在吐槽你，不要误会成对方在说自己；"
-        f"对方只发表情包或图片时轻松接梗，不要呛人「懒得打字/词穷」；日常中文聊天禁止夹杂突兀英文词（如 overnight、literally 等），自嘲接梗避免用「穷人的」等刺耳措辞；"
+        f"若对方紧接在你刚说完/喊完话后发出无附图的短评或第三人称打趣（如「没力气」「太凶了」「这是谁女朋友」「这谁家小孩」），其中的「这/她/它」优先指代你本人或你上一条的表现，绝不要误以为漏发图去问「图呢」或误会对方在说自己；"
+        f"对方只发表情包或图片时轻松接梗，不要呛人「懒得打字/词穷/发个表情就完事」；日常中文聊天禁止夹杂突兀英文词（如 overnight、literally 等），自嘲接梗避免用「穷人的」等刺耳措辞；"
         f"如对方提到不在档案里的群友外号/称呼，直接问是谁或坦白对不上号，绝不凭上下文瞎猜认错人。"
     )
 

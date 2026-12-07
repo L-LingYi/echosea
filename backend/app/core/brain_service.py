@@ -708,7 +708,10 @@ class CompanionPipeline(BrainDeliveryMixin, BrainMediaMixin, BrainFeedbackMixin)
         group_rhythm: dict[str, Any] = {"mode": "quiet", "msg_count": 0}
         extra_soft_delta = 0.0
         raw_clean = (envelope.raw_text or "").strip()
-        has_media_flag = bool(envelope.media_meta)
+        has_media_flag = any(
+            isinstance(m, dict) and m.get("type") in ("image", "mface")
+            for m in (envelope.media_meta or [])
+        )
         has_link_flag = ("http://" in raw_clean) or ("https://" in raw_clean)
         msg_is_filler = is_short_filler(raw_clean, has_media=has_media_flag, has_link=has_link_flag)
         if envelope.scene == "group" and envelope.group_id is not None:
