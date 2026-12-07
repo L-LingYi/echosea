@@ -326,7 +326,13 @@ class BackupService:
                 for e in episodes
             ],
             "expressions": [
-                {"group_id": x.group_id, "phrase": x.phrase, "meaning": x.meaning, "status": x.status}
+                {
+                    "group_id": x.group_id,
+                    "phrase": x.phrase,
+                    "meaning": x.meaning,
+                    "origin": getattr(x, "origin", "") or "",
+                    "status": x.status,
+                }
                 for x in expressions
             ],
             "stickers": [
@@ -660,11 +666,13 @@ class BackupService:
                         group_id=gid,
                         phrase=phrase,
                         meaning=str(item.get("meaning") or ""),
+                        origin=str(item.get("origin") or ""),
                         status=str(item.get("status") or "pending"),
                     )
                 )
             else:
                 existing.meaning = str(item.get("meaning") or existing.meaning)
+                existing.origin = str(item.get("origin") or getattr(existing, "origin", "") or "")
                 existing.status = str(item.get("status") or existing.status)
             restored["expressions"] += 1
 

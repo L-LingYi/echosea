@@ -1,50 +1,61 @@
-## [2.4.0] - 2026-12-07
-
-### Memory Integrity & Context Routing Engine
-- **Relevance-Gated Entity-Aware RRF + Exposure Decay (`memory_service.py`)**: Added strict relevance floor (`vec_sim >= 0.56` or lexical hit) and removed unconditional high-importance fallback so unrelated old episodes never hijack unrelated topics; added group entity-affinity weighting, recall-count saturation decay, and cross-user isolation in 1-hop associative spread.
-- **Multi-Subject Episodic Memory & Cascade Forget (`db/migrations_v2_4.sql`, `models/db.py`, `memory_service.py`, `api/memory.py`)**: Added `subject_qq`, `participant_qqs`, and `evidence_msg_ids` to `memory_episodes`; upgraded `forget_user_data` to cascade-delete paired `bot_reply` messages, cross-user referenced episodes, historical `known_names`, and stale Redis `mood_drift`.
-- **Provenance-Grounded Reflection (`reflection_service.py`)**: Tagged reflection transcripts with `[M:id]` and added deterministic Python provenance verification rejecting `profile_clues` / `episodes` that cite `bot_reply` or another user's messages.
-- **Structured Intent Routing & Dynamic Profile Gating (`model_hub.py`, `gatekeeper.py`, `prompt_builder.py`)**: Extended Gatekeeper `intent_mode` (`casual_chat` / `comment_content` / `roast_person` / `serious_advice`) to physically isolate speaker profile traits when commenting on screenshots/quotes/links, and rendered explicit `[当事人]` / `[其他群友旧事]` attribution tags on recalled episodes.
-
-## [2.3.14] - 2026-12-07
-### Fixed
-- **Audit API Timeline Accuracy & Version Sync (`audit.py`, `config.py`)**: Bumped `app_version` to `2.3.14`; removed `expanded_reply_text` fallback from `bot_replies` (now exposed cleanly as `quoted_text`) so quoted user messages no longer pollute bot reply records; labeled `bot_reply` rows as `role="assistant"`, prevented multi-bubble sibling rows from duplicating `bot_replies`, and merged mirrored proactive `OutboxDelivery` + `ChatMessage` entries within ±10s.
-- **Voice Command & Multi-Turn Voice Continuity (`gatekeeper.py`, `prompt_builder.py`, `brain_service.py`)**: Prevented explicit voice instructions (`用语音/发语音/念一下`) from being silenced by quote-injected `@other` or peer-yield rules while the bot is recently active in the group; unlocked semantic `<tts>` opt-in on bot-targeted `soft_entry` follow-ups (e.g., `轮到你了` right after a voice exchange).
-- **Multi-Bubble First-Person Consistency & Group Teasing Boundary (`prompt_builder.py`)**: Reinforced unified first-person perspective across split bubbles (preventing mid-reply shifts to third-person `她/人家`) and added an anti-teasing boundary against repeating exclusive group-confession lines on demand.
-- **Regression Tests**: Added `tests/test_v2_3_14_audit_voice_and_perspective.py`.
-
-## [2.3.13] - 2026-12-07
-### Added
-- **Dynamic Post-Bot Deixis Anchor (`prompt_builder.py`)**: Detects short image-less banter/remarks immediately following a bot reply (e.g., `这是谁女朋友`, `这谁家小孩`, `没力气`) and injects a targeted `[紧接回应指代提示]` so the model resolves `这/她/它` to its own prior utterance/persona instead of mistakenly asking for a missing picture.
-- **Cross-Day Daily Hot Digest Deduplication (`proactive_service.py`)**: Compares candidate hot-topic items against the previous 48 hours of sent digests/briefings using character 3-gram overlap + prompt avoidance hints, preventing stale RSS headlines from repeating across consecutive days.
-- **Regression Tests**: Added `tests/test_v2_3_13_deixis_face_and_digest_dedup.py` (213/213 passing).
-
-### Fixed
-- **Open-Group Pure QQ Face Emoji & Short-Filler Guard (`gatekeeper.py`, `brain_service.py`)**: Treated standalone QQ built-in `face` emojis (without text, image, or `@bot`) as silent low-info reactions instead of triggering stiff text replies; aligned open-group `is_short_filler` threshold and rhythm visual-media checks with the attention window.
-
-## [2.3.12] - 2026-12-07
-### Added
-- **Gatekeeper Listening Hold & Fragment De-escalation (`redis_store.py`, `gatekeeper.py`)**: Added a 35s per-group listening hold window when a member asks the bot to let them finish (`听我说完`/`别插嘴`), holding mid-thought follow-ups silent until they wrap up or ask a question; raised `soft_entry` threshold by `+0.14` on short unfinished continuation fragments (`但是...`/`然后...`/`也就是说...`).
-- **Anti-Parrot Repeat Hint & Persona Sleep Guard (`prompt_builder.py`)**: Detects rapid repeated messages from the same speaker and instructs the model to switch to a fresh, warmer angle instead of repeating its previous reply; explicitly forbids breaking persona with lines like `反正我不用睡` or clinging to stale topics from other members.
-- **Regression Tests**: Added `tests/test_v2_3_12_listening_and_memory_guards.py` (210/210 passing).
-
-### Fixed
-- **Anniversary Ad False-Positive & Few-Shot Quality Filter (`reflection_service.py`)**: Narrowed `ANNIVERSARY_CUES` (`认识一` → `认识一年`/`认识一周年`/`认识一百天`/`认识一个月`) and blocked URLs/invite codes/promo copy from ever entering Flashbulb anniversary memory; filtered overused/banned tropes (`小石头`/`搬石头`/`我不用睡` etc.) out of nightly auto-harvested `few_shot` candidates.
-
-## [2.3.10] - 2026-12-05
-### Added
-- **Human-Like Memory (Fuzzy-Trace Theory + A-MEM 1-Hop Associative Recall)**: Added 3-tier memory clarity (`vivid` / `impression` / `fuzzy_gist`) with Flashbulb protection for high-salience/anniversary episodes, plus zero-extra-query 1-hop associative spreading activation across recalled candidates (`[顺带联想]` / `[模糊印象]`).
-- **Human-Like Emotion Coupling (`MoodDriftService`)**: Added asymmetric affective inertia (negative valence cools slower at 1.25× half-life), cross-user hostility bleed shield (8% negative vs 25% positive bleed to global mood), trust-modulated empathy/coax sensitivity, and memory-evoked affective resonance (`apply_memory_resonance()`).
-- **Regression Tests**: Added `tests/test_v2_3_10_ops_polish.py` (8 new tests; 199/199 passing).
-
-### Fixed
-- **Systemic Short-Output Reasoning Guard (`model_hub.py`)**: Auto-disabled DeepSeek/Qwen thinking on short non-reflection calls (`max_tokens <= 200`) and added automatic 1× empty-content retry when `reasoning_content` consumes all completion tokens.
-- **Proactive Outreach Quality (`proactive_service.py`, `memory_service.py`)**: Cleaned RSS/forum title prefixes (`[宽带症候群]` etc.), replaced hard mid-word slicing with smart punctuation/space boundaries, excluded `bot_reply` from `AmbientSummary.topics`, raised proactive `max_tokens` to 180 with `disable_thinking=True`, and adopted silence-over-robotic-fallback when live LLM returns empty.
-- **Voice Consistency & Long-Voice Dedup (`brain_delivery.py`, `brain_service.py`, `prompt_builder.py`)**: Stripped `[emotion]` tags and collapsed multi-segment voice splits into a single clean `ChatMessage`; grounded voice capability in prompt and guarded against synthesizing self-contradictory "发不出语音" text.
-- **Memory Overfitting & Group Attribution (`memory_service.py`, `prompt_builder.py`)**: Switched episode recency prior to true `created_at` age with 18h/6h retrieval-induced cooldown; strengthened multi-speaker attribution, short-reaction context awareness, emoji-only tone, and anti-English code-switching rules.
-
-
 # 更新日志（Changelog）
+
+## v2.5.0 (2026-12-08)
+
+### 新增
+- **前瞻记忆回访 v2（`proactive_service.py`, `memory_service.py`, `prompt_builder.py`, `brain_delivery.py`）**：接入轻量级事件时间抽取（`FUTURE_CUE_RE` 门控 + `reflection` 模型解析 `event_at` 与 `sensitivity`，异常时平滑回退正则），支持在日常对话中先经 `[可以顺口关心的事]` 自然关心结果，并在主动外发前过滤已汇报结果、长期不活跃用户与非私聊熟人敏感事项；支持主流程异步后台抽取防阻塞。
+- **自我记忆一致性（`reflection_service.py`, `memory_service.py`, `prompt_builder.py`）**：夜间反思从群聊自身发言中提炼带有 `[M:id]` 溯源的稳定偏好、经历、观点与承诺写入 `scope="self"` 记忆，并在后续相关话题时召回注入，避免前后自相矛盾。
+- **群梗来历与相关性优先排序（`db/migrations_v2_5.sql`, `reflection_service.py`, `memory_service.py`, `backup_service.py`）**：为 `group_expressions` 新增 `origin` 字段记录热梗出处，上下文注入改为优先匹配近期对话出现的词条并附带来历提示。
+
+### 修复
+- **前瞻回访覆盖死角与防尴尬边界**：修复旧版仅依赖窄正则 `PROMISE_EVENT_RE` 导致生产库长期零触发的问题；放宽 `due_at` 过期窗口至 36 小时并增加同主题 3 天去重与单人待回访上限。
+- **数据迁移同步**：新增 `db/migrations_v2_5.sql` 并在 `main.py` 注册，为 `scheduled_followups` 补充 `event_at`、`sensitivity`、`source`、`evidence_msg_id`、`surfaced_at` 字段。
+
+### 数据修复
+- **生产库机器人历史发言恢复**：此前 v2.4.1 清库操作删除了 `qq_identities` 中机器人自身记录（`qq_id=2164459727`），触发外键 `ON DELETE CASCADE` 导致 `chat_messages` 中机器人历史发言丢失；本次已先完成全量 `pg_dump` 备份，随后从 `outbox_deliveries`（`status='sent'`）无损恢复 491 条历史机器人消息，并在 `AGENTS.md` 新增严禁对 `qq_identities` 执行 `DELETE` 的运维护栏。
+
+## v2.4.1 (2026-12-08)
+
+- **表达库防污染与检索排序修复 (`expression_service.py`, `reflection_service.py`)**: 修复 `expression_bank` 在零向量/零词法命中时因按 `id` 降序兜底而锁定最新 `group_learned` 强语境原话的问题，改按相关性优先、低 `usage_count` 轮换排序且仅在真实命中时计入使用次数；收紧夜间自动学习过滤规则，拦截分享卡片、媒体占位符、纯叠字刷屏及绑定特定卡牌/金额的原话。
+- **记忆主语清晰化与画像规范 (`reflection_service.py`, `prompt_builder.py`)**: 群聊夜间反思强制写入具体群友称呼（禁止泛称「群友」导致记忆串台）并要求 `interaction_style` 保持客观中性；补充机器人自身 `bot_qq` 隔离避免自画像污染 `qq_identities`；在回复提示词中强化优先使用群友常用称呼（`preferred_address`）及自然句式节奏多样性。
+- **L2 群氛围摘要大模型总结与中文分词 (`brain_service.py`, `memory_service.py`)**: 为 `build_ambient_summary` 接入 `reflection` 槽位异步摘要回调，产出 1–2 句凝练群聊氛围总结（异常时平滑回落模板）；改进中文热点词提取以支持连续汉字切词并过滤长篇 AI 绘画提示词噪音。
+- **门卫软介入阈值微调与文档中文化 (`config.py`, `gatekeeper.py`, `.env.example`, `README.md`, `CHANGELOG.md`)**: 将默认 `soft_entry_threshold` 微调至 `0.70`、`group_topic_warmth_floor` 调至 `0.60`，同步更新文档与全中文更新日志，并新增 `tests/test_v2_4_1_dialogue_memory_polish.py` 回归测试。
+
+## v2.4.0 (2026-12-07)
+
+- **记忆相关性门控与实体隔离 RRF + 暴露衰减 (`memory_service.py`)**: 新增严格相关性门槛（向量相似度 `>= 0.56` 或词法命中）并移除无条件高重要度兜底，彻底杜绝无关旧记忆劫持当前话题；引入群聊实体亲和权重、召回次数饱和惩罚与 1-hop 联想跨用户隔离。
+- **多当事人情景记忆与级联忘却 (`db/migrations_v2_4.sql`, `models/db.py`, `memory_service.py`, `api/memory.py`)**: 为 `memory_episodes` 新增 `subject_qq`、`participant_qqs` 与 `evidence_msg_ids` 字段；升级 `forget_user_data` 以级联清理关联的 `bot_reply` 回复、跨用户引用记忆、历史曾用名（`known_names`）及 Redis 情绪漂移缓存。
+- **溯源校验驱动的夜间反思 (`reflection_service.py`)**: 为反思上下文打上 `[M:id]` 消息锚点，增加确定性 Python 溯源校验，拦截引用 `bot_reply` 或他人发言生成的错误 `profile_clues` 与 `episodes`。
+- **结构化意图路由与动态画像隔离 (`model_hub.py`, `gatekeeper.py`, `prompt_builder.py`)**: 扩展门卫 `intent_mode`（`casual_chat` / `comment_content` / `roast_person` / `serious_advice`），在点评截图/引用/链接内容时物理隔离发言人画像特征，并为召回记忆显式标注 `[当事人]` / `[其他群友旧事]` 归属标签。
+
+## v2.3.14 (2026-12-07)
+
+- **审计 API 时间线精度修复与版本同步 (`audit.py`, `config.py`)**: 同步版本号；移除 `bot_replies` 对 `expanded_reply_text` 的错误兜底（改为独立的 `quoted_text` 字段），避免被引用原话污染机器人回复记录；为 `bot_reply` 标注 `role="assistant"`，防止多气泡同轮重复计数并合并 ±10 秒内的镜像主动消息记录。
+- **语音指令穿透与多轮语音延续 (`gatekeeper.py`, `prompt_builder.py`, `brain_service.py`)**: 防止明确的语音要求（如「用语音/发语音/念一下」）在群活跃期被引用带的 `@他人` 或同侪让步规则误拦截；在面向机器人的 `soft_entry` 追问（如语音互动后紧接「轮到你了」）中解锁语义 `<tts>` 触发。
+- **多气泡第一人称视角一致与防起哄边界 (`prompt_builder.py`)**: 强化拆句多气泡时的统一第一人称「我」视角（防止后半句抽离成「她/人家」旁观者口吻），并新增拒绝按群友起哄复读专属表白台词的护栏。
+- **回归测试**: 新增 `tests/test_v2_3_14_audit_voice_and_perspective.py`。
+
+## v2.3.13 (2026-12-07)
+
+- **动态回复后指代锚点 (`prompt_builder.py`)**: 识别紧接机器人发言后的无图短句调侃（如「这是谁女朋友」「这谁家小孩」「没力气」），注入 `[紧接回应指代提示]` 引导将「这/她/它」指向自身前文或人设，避免误以为缺图而反问。
+- **跨天每日热点简报去重 (`proactive_service.py`)**: 将候选热榜条目与过去 48 小时已发送的简报做字符 3-gram 重叠度比对并注入避重提示，防止过期 RSS 标题跨天重复推送。
+- **纯 QQ 内置表情静默与热区对齐 (`gatekeeper.py`, `brain_service.py`)**: 将不带文字、图片或 `@bot` 的独立 QQ 内置 `face` 表情视为低信息反应保持静默（不触发生硬文本回复）；对齐开放群聊 `is_short_filler` 阈值与视觉媒体节奏判断。
+- **回归测试**: 新增 `tests/test_v2_3_13_deixis_face_and_digest_dedup.py`。
+
+## v2.3.12 (2026-12-07)
+
+- **门卫倾听保持窗口与未完残句降权 (`redis_store.py`, `gatekeeper.py`)**: 当群友要求让其说完（如「听我说完/别插嘴」）时开启 35 秒倾听保持窗口，暂停打断其后续分句直至收尾或提问；对未完接续片段（「但是…」「然后…」「也就是说…」）自动将 `soft_entry` 门槛提高 `+0.14`。
+- **防复读提示与作息人设保护 (`prompt_builder.py`)**: 检测同一发言人短时间重复发送相似内容，引导换用更温暖鲜活的角度回应而非复读上一句；明确禁止「反正我不用睡」类破坏拟人作息的发言，也不死抱他人旧话题不放。
+- **纪念日广告误报与 Few-Shot 质量过滤 (`reflection_service.py`)**: 收窄纪念日触发词（`认识一` → `认识一年`/`认识一周年`/`认识一百天`/`认识一个月`）并拦截含链接、邀请码或推广文案的消息进入闪光灯记忆；过滤 `few_shot` 自动收录中的高频套话。
+- **回归测试**: 新增 `tests/test_v2_3_12_listening_and_memory_guards.py`。
+
+## v2.3.10 (2026-12-05)
+
+- **拟人化记忆体系（模糊痕迹理论 + A-MEM 1-Hop 联想召回）**: 新增三级记忆清晰度（`vivid` / `impression` / `fuzzy_gist`）与高显著度/纪念日闪光灯保护，并在零额外数据库查询下对召回候选做 1-hop 联想扩散（`[顺带联想]` / `[模糊印象]`）。
+- **拟人化情绪耦合 (`MoodDriftService`)**: 新增非对称情绪惯性（负向情绪以 1.25 倍半衰期缓慢回落）、跨用户敌意隔离盾（负向情绪仅向全局心境溢出 8%，正向溢出 25%）、信任调制的共情/哄人敏感度，以及由记忆唤起的情绪共振（`apply_memory_resonance()`）。
+- **短输出思考防截断与主动外发打磨 (`model_hub.py`, `proactive_service.py`, `memory_service.py`)**: 在非反思短输出调用（`max_tokens <= 200`）自动关闭深度思考并在推理耗尽 Token 时自动无思考重试 1 次；清理 RSS 标题前缀、智能按标点断句、从 `AmbientSummary.topics` 排除机器人发言，并在模型返回空内容时宁可静默也不用机械兜底话术。
+- **语音一致性与记忆防过拟合 (`brain_delivery.py`, `brain_service.py`, `prompt_builder.py`)**: 剥离多余 `[emotion]` 标签并将多段语音合并为单条纯净记录；情景记忆时效衰减改为真实 `created_at` 间隔并加入 18h/6h 召回冷却，强化多人归属与防中英夹杂规则。
+- **回归测试**: 新增 `tests/test_v2_3_10_ops_polish.py`。
 
 ## v2.3.9 (2026-12-03)
 

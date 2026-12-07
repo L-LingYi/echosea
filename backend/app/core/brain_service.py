@@ -775,16 +775,56 @@ class CompanionPipeline(BrainDeliveryMixin, BrainMediaMixin, BrainFeedbackMixin)
         if decision.action != "blocked_recall":
             recorded_msg = await self.memory_service.record_message(session, envelope, decision)
             if self.proactive_service is not None:
-                try:
-                    await self.proactive_service.extract_and_schedule_followup(session, envelope)
-                except Exception as exc:
-                    logger.debug("Followup extraction skipped: %s", exc)
+                if self._session_factory is not None:
+                    self._schedule_background_followup_extract(envelope)
+                else:
+                    try:
+                        await self.proactive_service.extract_and_schedule_followup(session, envelope)
+                    except Exception as exc:
+                        logger.debug("Followup extraction skipped: %s", exc)
             if envelope.scene == "group" and envelope.group_id:
                 count = self._group_msg_counters.get(envelope.group_id, 0) + 1
                 self._group_msg_counters[envelope.group_id] = count
                 if count >= self.ambient_summary_trigger_count:
                     self._group_msg_counters[envelope.group_id] = 0
-                    await self.memory_service.build_ambient_summary(session, envelope.group_id)
+
+                    async def _summarize_ambient(lines: list[str]) -> str | None:
+                        clean_lines = [
+                            ln[:160]
+                            for ln in lines
+                            if len(ln) <= 220 and not any(k in ln for k in ("基础要求", "构图与镜头", "人物姿势", "参考图一"))
+                        ][-24:]
+                        if not clean_lines:
+                            return None
+                        try:
+                            res = await self.model_hub.chat_complete(
+                                session,
+                                slot="reflection",
+                                messages=[
+                                    {
+                                        "role": "user",
+                                        "content": (
+                                            "请用1-2句简练中文总结以下近期群聊氛围和主要话题（写明核心事件与涉及群友昵称，忽略刷屏表情与长篇提示词，不要列表或前缀）：\n"
+                                            + "\n".join(clean_lines)
+                                        ),
+                                    }
+                                ],
+                                temperature=0.3,
+                                max_tokens=160,
+                                source="ambient_summary",
+                                disable_thinking=True,
+                            )
+                            txt = (res.content or "").strip()
+                            return txt[:300] if txt else None
+                        except Exception as exc:
+                            logger.debug("Ambient LLM summary fallback: %s", exc)
+                            return None
+
+                    await self.memory_service.build_ambient_summary(
+                        session,
+                        envelope.group_id,
+                        summarizer=_summarize_ambient,
+                    )
 
             if (
                 envelope.scene == "group"
@@ -1521,6 +1561,11 @@ class CompanionPipeline(BrainDeliveryMixin, BrainMediaMixin, BrainFeedbackMixin)
                 trigger="llm_semantic" if llm_requested_voice else "rule",
             )
             if sent_items:
+                await self._mark_inline_followups(
+                    session,
+                    memory_ctx.get("l3_pending_followups") or [],
+                    cleaned,
+                )
                 return {
                     "handled": "voice_answer",
                     "request_id": request_id,
@@ -1561,6 +1606,7 @@ class CompanionPipeline(BrainDeliveryMixin, BrainMediaMixin, BrainFeedbackMixin)
             "search_queries": search_queries,
             "sticker_tags": sticker_tags,
             "completion": completion,
+            "pending_followups": memory_ctx.get("l3_pending_followups") or [],
         }
         if (
             defer_multi_bubble
@@ -1601,4 +1647,24 @@ class CompanionPipeline(BrainDeliveryMixin, BrainMediaMixin, BrainFeedbackMixin)
         if decision.target == "other_user":
             return "llm_other_user"
         return "soft_entry_passed" if decision.action == "soft_entry" else "threshold_filtered"
+
+    def _schedule_background_followup_extract(self, envelope: MessageEnvelope) -> None:
+        if self._session_factory is None or self.proactive_service is None:
+            return
+        task = asyncio.create_task(
+            self._bg_extract_followup(envelope),
+            name="bg_followup_extract",
+        )
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+
+    async def _bg_extract_followup(self, envelope: MessageEnvelope) -> None:
+        if self._session_factory is None or self.proactive_service is None:
+            return
+        try:
+            async with self._session_factory() as s:
+                await self.proactive_service.extract_and_schedule_followup(s, envelope)
+                await s.commit()
+        except Exception as exc:
+            logger.debug("Background followup extraction skipped [%s]: %s", type(exc).__name__, exc)
 

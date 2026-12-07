@@ -26,6 +26,7 @@ from app.models.db import (
     GroupExpression,
     MemoryEpisode,
     QQIdentity,
+    ScheduledFollowup,
     SelfLifeState,
 )
 from app.models.schemas import GatekeeperDecision, MessageEnvelope
@@ -80,6 +81,8 @@ class MemoryService:
         }
     )
 
+    _PROMPT_BOILERPLATE_CUES = ("基础要求", "构图与镜头", "人物姿势", "参考图一")
+
     @classmethod
     def _extract_ambient_topics(cls, lines: list[str], max_topics: int = 5) -> list[str]:
         from collections import Counter
@@ -88,13 +91,21 @@ class MemoryService:
         for ln in lines:
             # Strip sender prefix and media bracket placeholders
             body = ln.split(":", 1)[1] if ":" in ln else ln
+            body = body.strip()
+            if len(body) > 160 or any(cue in body for cue in cls._PROMPT_BOILERPLATE_CUES):
+                continue
             body = re.sub(r"\[[^\]]{1,60}\]", " ", body).lower()
-            line_tokens = set(re.findall(r"[a-z0-9_]{2,12}|[\u4e00-\u9fff]{2,6}", body))
+            line_tokens: set[str] = set(re.findall(r"[a-z0-9_]{2,12}|[\u4e00-\u9fff]{2,6}", body))
+            for run in re.findall(r"[\u4e00-\u9fff]{4,}", body):
+                for i in range(len(run) - 1):
+                    sub2 = run[i : i + 2]
+                    if sub2 not in cls._AMBIENT_STOPWORDS:
+                        line_tokens.add(sub2)
             for tok in line_tokens:
                 if tok in cls._AMBIENT_STOPWORDS or tok.isdigit():
                     continue
                 counts[tok] += 1
-        topics = [tok for tok, cnt in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])) if cnt >= 2]
+        topics = [tok for tok, cnt in sorted(counts.items(), key=lambda kv: (-kv[1], -len(kv[0]), kv[0])) if cnt >= 2]
         return topics[:max_topics]
 
     async def build_ambient_summary(
@@ -140,13 +151,18 @@ class MemoryService:
             return None
 
         topics = self._extract_ambient_topics(human_lines or lines, max_topics=5)
+        summary_text: str | None = None
         if summarizer is not None:
             summary_text = await summarizer(lines)
-        else:
+        if not summary_text:
             # Deterministic lightweight extractive summary when no reflection LLM is configured
+            clean_lines = [
+                item for item in lines
+                if len(item) <= 160 and not any(cue in item for cue in self._PROMPT_BOILERPLATE_CUES)
+            ] or lines
             snippet_parts: list[str] = []
             char_budget = 0
-            for item in reversed(lines[-8:]):
+            for item in reversed(clean_lines[-8:]):
                 clipped = item[:80]
                 if snippet_parts and char_budget + len(clipped) + 3 > 300:
                     break
@@ -686,12 +702,57 @@ class MemoryService:
                 select(GroupExpression)
                 .where(GroupExpression.group_id == group_id, GroupExpression.status == "approved")
                 .order_by(GroupExpression.usage_count.desc())
-                .limit(12)
+                .limit(30)
             )
+            raw_slang = list((await session.execute(slang_stmt)).scalars().all())
+            recent_texts = [t for t in (clean_query, *[str(m.raw_text or "") for m in l1_msgs[-8:]]) if t]
+            matched_slang: list[GroupExpression] = []
+            other_slang: list[GroupExpression] = []
+            for e in raw_slang:
+                ph = (e.phrase or "").strip()
+                if ph and any(ph in rt for rt in recent_texts):
+                    matched_slang.append(e)
+                else:
+                    other_slang.append(e)
             approved_slang = [
-                {"phrase": e.phrase, "meaning": e.meaning}
-                for e in (await session.execute(slang_stmt)).scalars().all()
+                {"phrase": e.phrase, "meaning": e.meaning, "origin": str(getattr(e, "origin", "") or "")}
+                for e in [*matched_slang, *other_slang][:8]
             ]
+
+        # L3 Pending Followups & L5 Self Memories (consistent bot identity across chats)
+        l3_pending_followups = await self.get_due_inline_followups(session, sender_qq, scene)
+        l5_self_memories: list[dict[str, Any]] = []
+        if clean_query:
+            self_stmt = (
+                select(MemoryEpisode)
+                .where(
+                    MemoryEpisode.scope == "self",
+                    MemoryEpisode.is_archived.is_(False),
+                    MemoryEpisode.invalidated_at.is_(None),
+                )
+                .order_by(MemoryEpisode.importance.desc(), MemoryEpisode.created_at.desc())
+                .limit(30)
+            )
+            self_rows = list((await session.execute(self_stmt)).scalars().all())
+            if self_rows:
+                ranked_self = self._hybrid_rank_episodes(
+                    self_rows,
+                    clean_query,
+                    query_embedding,
+                    None,
+                    limit=2,
+                    scene="private",
+                    strict_relevance=True,
+                )
+                l5_self_memories = [
+                    {
+                        "id": ep.id,
+                        "title": ep.title,
+                        "content": ep.content,
+                        "created_at": ep.created_at.isoformat() if ep.created_at else None,
+                    }
+                    for ep in ranked_self
+                ]
 
         # L5 Self Life State
         life_stmt = select(SelfLifeState).order_by(SelfLifeState.recorded_at.desc()).limit(1)
@@ -769,9 +830,11 @@ class MemoryService:
             ],
             "l3_contextual_l0": contextual_l0,
             "l3_contextual_l1": contextual_l1,
+            "l3_pending_followups": l3_pending_followups,
             "l4_acquaintance": acquaintance_card,
             "l4_group_slang": approved_slang,
             "l5_self_state": self_state,
+            "l5_self_memories": l5_self_memories,
             "l3_recall_meta": {
                 "mode": recall_mode,
                 "candidate_count": candidate_count,
@@ -779,6 +842,37 @@ class MemoryService:
                 "recalled_episode_ids": [ep.id for ep in episodes if ep.id is not None],
             },
         }
+
+    @staticmethod
+    async def get_due_inline_followups(
+        session: AsyncSession,
+        sender_qq: int,
+        scene: str,
+        now_utc: datetime | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return up to 1 due/ready pending followup for inline natural check-in during active chat."""
+        now = now_utc or datetime.now(timezone.utc)
+        conds = [
+            ScheduledFollowup.qq_id == sender_qq,
+            ScheduledFollowup.status == "pending",
+            or_(
+                ScheduledFollowup.due_at <= now,
+                and_(ScheduledFollowup.event_at.is_not(None), ScheduledFollowup.event_at <= now),
+            ),
+        ]
+        if scene == "group":
+            conds.append(ScheduledFollowup.sensitivity != "sensitive")
+        stmt = select(ScheduledFollowup).where(*conds).order_by(ScheduledFollowup.due_at.asc()).limit(1)
+        rows = list((await session.execute(stmt)).scalars().all())
+        return [
+            {
+                "id": r.id,
+                "topic": r.topic,
+                "context_summary": r.context_summary,
+                "event_at": r.event_at.isoformat() if getattr(r, "event_at", None) else None,
+            }
+            for r in rows
+        ]
 
     async def forget_user_data(
         self,

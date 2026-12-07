@@ -16,9 +16,9 @@ def test_settings_gatekeeper_defaults_match_startup_wiring(monkeypatch):
         monkeypatch.delenv(key, raising=False)
 
     settings = Settings(_env_file=None)
-    assert settings.soft_entry_threshold == pytest.approx(0.66)
+    assert settings.soft_entry_threshold == pytest.approx(0.70)
     assert settings.group_topic_warmth_seconds == pytest.approx(300.0)
-    assert settings.group_topic_warmth_floor == pytest.approx(0.55)
+    assert settings.group_topic_warmth_floor == pytest.approx(0.60)
 
     gk = GatekeeperService(
         store=None,  # type: ignore[arg-type]
@@ -30,10 +30,10 @@ def test_settings_gatekeeper_defaults_match_startup_wiring(monkeypatch):
         group_topic_warmth_seconds=settings.group_topic_warmth_seconds,
         group_topic_warmth_floor=settings.group_topic_warmth_floor,
     )
-    assert gk.soft_entry_threshold == pytest.approx(0.66)
+    assert gk.soft_entry_threshold == pytest.approx(0.70)
     assert gk.group_topic_warmth_seconds == pytest.approx(300.0)
-    assert gk.group_topic_warmth_floor == pytest.approx(0.55)
-    assert gk.compute_group_warmth_threshold(30.0) <= 0.60
+    assert gk.group_topic_warmth_floor == pytest.approx(0.60)
+    assert gk.compute_group_warmth_threshold(30.0) <= 0.64
 
 
 @pytest.mark.parametrize(

@@ -154,13 +154,13 @@ class GatekeeperService:
     def __init__(
         self,
         store: StateStore,
-        soft_entry_threshold: float = 0.66,
+        soft_entry_threshold: float = 0.70,
         max_consecutive_turns: int = 4,
         attention_hot_seconds: float = 60.0,
         attention_decay_seconds: float = 240.0,
         max_attention_turns: int | None = None,
         group_topic_warmth_seconds: float = 300.0,
-        group_topic_warmth_floor: float = 0.55,
+        group_topic_warmth_floor: float = 0.60,
     ) -> None:
         self.store = store
         self.soft_entry_threshold = soft_entry_threshold

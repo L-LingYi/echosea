@@ -6,17 +6,19 @@ Zero spammy morning broadcasts.
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import re
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
 
 from app.config import resolve_timezone
 from app.core.access_control import check_inbound_access, get_access_control, parse_id_list
+from app.core.memory_service import MemoryService
 from app.core.prompt_builder import extract_appraisal_block, format_current_time_anchor, sanitize_anti_ai_flavor
 from app.models.db import (
     AmbientSummary,
@@ -37,6 +39,38 @@ PROMISE_EVENT_RE = re.compile(
     r"[^，。！？\n]{0,14}"
     r"(面试|考试|开飞机|开黑|体检|出差|答辩|相亲|聚餐|出发|上号|汇报|手术|比赛|想玩|约会|加班|熬夜|睡觉|看电影|买|吃火锅|旅游|复诊)"
 )
+
+FUTURE_CUE_RE = re.compile(
+    r"(今晚|今天晚上|明早|明天|后天|大后天|周[一二三四五六日天末]|下周|下个?月|下礼拜|"
+    r"过两天|过几天|月底|月初|待会|等会|一会儿|晚点|\d{1,2}[月号日]|\d{1,2}点)"
+)
+
+
+def _parse_json_obj(text: str | None) -> dict[str, Any]:
+    """Parse first JSON object from an LLM reply (tolerating markdown code fences)."""
+    raw = (text or "").strip()
+    if not raw:
+        return {}
+    if raw.startswith("```"):
+        raw = re.sub(r"^```[a-zA-Z0-9_-]*\s*", "", raw)
+        raw = re.sub(r"\s*```$", "", raw).strip()
+    start = raw.find("{")
+    end = raw.rfind("}")
+    if start == -1 or end == -1 or end <= start:
+        return {}
+    try:
+        parsed = json.loads(raw[start : end + 1])
+        return parsed if isinstance(parsed, dict) else {}
+    except Exception:
+        return {}
+
+
+def _as_utc(dt: datetime) -> datetime:
+    return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+
+
+def _tokens_ge2(text: str) -> set[str]:
+    return {t for t in MemoryService._tokenize_for_recall(text) if len(t) >= 2}
 
 DAILY_DIGEST_SCOPE = ("global", "daily_digest")
 
@@ -290,6 +324,69 @@ class ProactiveOutreachService:
         self.timezone_name = timezone_name
         self.enabled = enabled
 
+    @staticmethod
+    def _parse_event_local(raw_val: str | None, tz: Any) -> tuple[datetime | None, bool]:
+        s = (raw_val or "").strip()
+        if not s:
+            return None, False
+        s_norm = s.replace("/", "-").replace("T", " ")
+        m_dt = re.search(r"(\d{4}-\d{1,2}-\d{1,2})\s+(\d{1,2}):(\d{1,2})", s_norm)
+        if m_dt:
+            try:
+                y, mo, d = (int(p) for p in m_dt.group(1).split("-"))
+                hh, mm = int(m_dt.group(2)), int(m_dt.group(3))
+                return datetime(y, mo, d, hh, mm, tzinfo=tz), False
+            except ValueError:
+                return None, False
+        m_d = re.search(r"(\d{4}-\d{1,2}-\d{1,2})", s_norm)
+        if m_d:
+            try:
+                y, mo, d = (int(p) for p in m_d.group(1).split("-"))
+                return datetime(y, mo, d, 0, 0, tzinfo=tz), True
+            except ValueError:
+                return None, False
+        return None, False
+
+    @staticmethod
+    def _snap_waking_hours(target_local: datetime) -> datetime:
+        if target_local.hour >= 22:
+            return (target_local + timedelta(days=1)).replace(hour=10, minute=15, second=0, microsecond=0)
+        if target_local.hour < 9 or (target_local.hour == 9 and target_local.minute < 30):
+            return target_local.replace(hour=10, minute=0, second=0, microsecond=0)
+        return target_local
+
+    async def _can_schedule_followup(
+        self,
+        session: AsyncSession,
+        qq_id: int,
+        topic: str,
+        now_utc: datetime,
+    ) -> bool:
+        pending_rows = list(
+            (
+                await session.execute(
+                    select(ScheduledFollowup).where(
+                        ScheduledFollowup.qq_id == qq_id,
+                        ScheduledFollowup.status == "pending",
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        if len(pending_rows) >= 3:
+            return False
+        recent_cutoff = now_utc - timedelta(days=3)
+        new_toks = _tokens_ge2(topic)
+        for existing in pending_rows:
+            ex_created = _as_utc(existing.created_at) if existing.created_at else now_utc
+            if ex_created >= recent_cutoff:
+                if existing.topic == topic:
+                    return False
+                if new_toks and (new_toks & _tokens_ge2(existing.topic)):
+                    return False
+        return True
+
     async def extract_and_schedule_followup(
         self,
         session: AsyncSession,
@@ -303,41 +400,132 @@ class ProactiveOutreachService:
         if bot_qq and envelope.sender_qq == bot_qq:
             return None
 
-        m = PROMISE_EVENT_RE.search(envelope.raw_text)
-        if not m:
+        raw_text = envelope.raw_text.strip()
+        if len(raw_text) < 4 or len(raw_text) > 300:
             return None
 
-        time_word, event_word = m.group(1), m.group(2)
-        topic = f"{time_word}{event_word}"[:120]
         now = now_utc or datetime.now(timezone.utc)
         tz = resolve_timezone(self.timezone_name)
         local_dt = now.astimezone(tz)
 
-        if time_word in ("明早", "明天"):
-            target_local = (local_dt + timedelta(days=1)).replace(hour=10, minute=30, second=0, microsecond=0)
-            if time_word == "明天":
-                target_local = target_local.replace(hour=20, minute=0)
-        elif time_word == "周末":
-            target_local = local_dt + timedelta(hours=24)
+        topic = ""
+        event_at_utc: datetime | None = None
+        due_utc: datetime | None = None
+        sensitivity = "normal"
+        source = "regex"
+
+        use_regex_fallback = False
+        has_llm = self.model_hub is not None and hasattr(self.model_hub, "chat_complete")
+
+        if has_llm and FUTURE_CUE_RE.search(raw_text):
+            today_str = local_dt.date().isoformat()
+            sender_rl_key = f"followup:extract:{envelope.sender_qq}"
+            daily_rl_key = f"followup:extract:daily:{today_str}"
+            rate_limited = False
+            daily_cnt = 0
+            if self.store is not None:
+                try:
+                    if await self.store.get_json(sender_rl_key):
+                        rate_limited = True
+                    else:
+                        raw_cnt = await self.store.get_json(daily_rl_key)
+                        daily_cnt = int(raw_cnt or 0)
+                        if daily_cnt >= 60:
+                            rate_limited = True
+                except Exception:
+                    rate_limited = False
+
+            if rate_limited:
+                return None
+
+            quote_line = (
+                f"\n引用/回复上文：{envelope.expanded_reply_text.strip()[:160]}"
+                if getattr(envelope, "expanded_reply_text", None)
+                else ""
+            )
+            prompt = (
+                "请判断发言人是否在说自己接下来有具体计划/事件，事后值得像熟人一样顺口关心结果。只输出纯 JSON，不要任何多余文字。\n"
+                f"当前时间：{format_current_time_anchor(local_dt, self.timezone_name)}\n"
+                f"发言人：{envelope.display_name}\n"
+                f"消息：{raw_text}{quote_line}\n\n"
+                "规则：\n"
+                "1. 仅当【发言人本人】有明确即将发生的事件或计划且事后有结果可关心（如考试、面试、看病/复诊、出差/旅游、快递快到、比赛、约好晚点打游戏等）时 follow=true。\n"
+                "2. 疑问句喊别人（如“今晚有开飞机的嘛”）、否定（如“明天上午没课”）、假设闲聊、别人或机器人的事、日常固定作息（睡觉/吃饭）一律 follow=false。\n"
+                "3. sensitivity：涉及生病看医/感情分手/家庭纠纷/经济困难填 sensitive，其余填 normal。\n"
+                "4. topic 限 12 字以内简短概括（如“周三面试”）；event_local 填 YYYY-MM-DD HH:MM 或 YYYY-MM-DD（无法确定具体日期留空）。\n"
+                '输出格式：{"follow":false,"topic":"","event_local":"","sensitivity":"normal"}'
+            )
+            parsed: dict[str, Any] = {}
+            try:
+                if self.store is not None:
+                    await self.store.set_json(sender_rl_key, True, ttl_seconds=600)
+                    await self.store.set_json(daily_rl_key, daily_cnt + 1, ttl_seconds=90000)
+                comp = await self.model_hub.chat_complete(
+                    session=session,
+                    slot="reflection",
+                    messages=[{"role": "user", "content": prompt}],
+                    temperature=0.1,
+                    max_tokens=200,
+                    source="followup_extract",
+                    disable_thinking=True,
+                )
+                parsed = _parse_json_obj(getattr(comp, "content", ""))
+            except Exception:
+                parsed = {}
+
+            if not parsed:
+                use_regex_fallback = True
+            else:
+                if not bool(parsed.get("follow")):
+                    return None
+                topic = str(parsed.get("topic") or "").strip()[:120]
+                if not topic:
+                    return None
+                raw_sens = str(parsed.get("sensitivity") or "normal").strip().lower()
+                sensitivity = "sensitive" if raw_sens == "sensitive" else "normal"
+                ev_local, date_only = self._parse_event_local(str(parsed.get("event_local") or ""), tz)
+                if ev_local is None:
+                    return None
+                ev_utc = ev_local.astimezone(timezone.utc)
+                if date_only:
+                    if ev_local.date() < local_dt.date() or ev_local.date() > (local_dt + timedelta(days=21)).date():
+                        return None
+                    target_local = ev_local.replace(hour=20, minute=0, second=0, microsecond=0)
+                    if target_local <= local_dt + timedelta(minutes=30):
+                        target_local = (local_dt + timedelta(days=1)).replace(hour=10, minute=15, second=0, microsecond=0)
+                else:
+                    if ev_utc <= now + timedelta(minutes=30) or ev_utc >= now + timedelta(days=21):
+                        return None
+                    target_local = ev_local + timedelta(hours=3)
+                target_local = self._snap_waking_hours(target_local)
+                event_at_utc = ev_utc
+                due_utc = target_local.astimezone(timezone.utc)
+                source = "llm"
         else:
-            target_local = local_dt + timedelta(hours=5)
+            use_regex_fallback = True
 
-        # Snap to waking hours [09:30, 21:30]
-        if target_local.hour >= 22:
-            target_local = (target_local + timedelta(days=1)).replace(hour=10, minute=15, second=0, microsecond=0)
-        elif target_local.hour < 9:
-            target_local = target_local.replace(hour=10, minute=0, second=0, microsecond=0)
+        if use_regex_fallback:
+            m = PROMISE_EVENT_RE.search(raw_text)
+            if not m:
+                return None
+            time_word, event_word = m.group(1), m.group(2)
+            topic = f"{time_word}{event_word}"[:120]
+            if time_word in ("明早", "明天"):
+                target_local = (local_dt + timedelta(days=1)).replace(hour=10, minute=30, second=0, microsecond=0)
+                if time_word == "明天":
+                    target_local = target_local.replace(hour=20, minute=0)
+            elif time_word == "周末":
+                target_local = local_dt + timedelta(hours=24)
+            else:
+                target_local = local_dt + timedelta(hours=5)
+            target_local = self._snap_waking_hours(target_local)
+            due_utc = target_local.astimezone(timezone.utc)
+            event_at_utc = None
+            source = "regex"
 
-        due_utc = target_local.astimezone(timezone.utc)
-
-        # Deduplicate pending/recent same-user topic within 24h
-        recent_cutoff = now - timedelta(hours=24)
-        dup_stmt = select(ScheduledFollowup.id).where(
-            ScheduledFollowup.qq_id == envelope.sender_qq,
-            ScheduledFollowup.topic == topic,
-            ScheduledFollowup.created_at >= recent_cutoff,
-        )
-        if (await session.execute(dup_stmt)).scalar_one_or_none() is not None:
+        if not topic or due_utc is None:
+            return None
+        if not await self._can_schedule_followup(session, envelope.sender_qq, topic, now):
             return None
 
         row = ScheduledFollowup(
@@ -345,9 +533,14 @@ class ProactiveOutreachService:
             group_id=envelope.group_id,
             qq_id=envelope.sender_qq,
             topic=topic,
-            context_summary=f"{envelope.display_name} 提到「{envelope.raw_text.strip()[:120]}」",
+            context_summary=f"{envelope.display_name} 提到「{raw_text[:120]}」",
+            event_at=event_at_utc,
             due_at=due_utc,
+            sensitivity=sensitivity,
+            source=source,
+            evidence_msg_id=getattr(envelope, "message_id", None),
             status="pending",
+            created_at=now,
         )
         session.add(row)
         await session.flush()
@@ -408,7 +601,7 @@ class ProactiveOutreachService:
                     select(ScheduledFollowup)
                     .where(ScheduledFollowup.status == "pending", ScheduledFollowup.due_at <= now)
                     .order_by(ScheduledFollowup.due_at.asc())
-                    .limit(5)
+                    .limit(10)
                 )
             )
             .scalars()
@@ -417,28 +610,106 @@ class ProactiveOutreachService:
         sent_count = 0
         today_str = local_dt.date().isoformat()
         for row in due_rows:
-            if (now - (row.due_at.replace(tzinfo=timezone.utc) if row.due_at.tzinfo is None else row.due_at)).total_seconds() > 43200:
+            due_dt = _as_utc(row.due_at)
+            ev_dt = _as_utc(row.event_at) if getattr(row, "event_at", None) is not None else None
+            created_dt = _as_utc(row.created_at) if row.created_at else due_dt
+
+            if ev_dt is not None and now < ev_dt + timedelta(hours=1):
+                continue
+            if (now - due_dt).total_seconds() > 36 * 3600:
                 row.status = "expired"
                 continue
+
+            # Cancel if user hasn't spoken anywhere in the last 14 days
+            active_cutoff = now - timedelta(days=14)
+            has_recent_msg = (
+                await session.execute(
+                    select(ChatMessage.id)
+                    .where(
+                        ChatMessage.sender_qq == row.qq_id,
+                        ChatMessage.is_recalled.is_(False),
+                        ChatMessage.created_at >= active_cutoff,
+                    )
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            if has_recent_msg is None:
+                row.status = "cancelled"
+                continue
+
+            # Cancel if user already reported/discussed the topic outcome after event/creation
+            since_dt = ev_dt if ev_dt is not None else created_dt
+            topic_toks = _tokens_ge2(row.topic)
+            if topic_toks:
+                after_msgs = (
+                    await session.execute(
+                        select(ChatMessage.raw_text)
+                        .where(
+                            ChatMessage.sender_qq == row.qq_id,
+                            ChatMessage.is_recalled.is_(False),
+                            ChatMessage.created_at > since_dt,
+                        )
+                        .order_by(ChatMessage.created_at.desc())
+                        .limit(40)
+                    )
+                ).scalars().all()
+                if any(topic_toks & _tokens_ge2(str(txt or "")) for txt in after_msgs):
+                    row.status = "cancelled"
+                    continue
+
+            ident = await session.get(QQIdentity, row.qq_id)
+            target_scene = row.scene
             target_id = row.group_id if row.scene == "group" and row.group_id else row.qq_id
-            cap_key = f"proactive:daily:{row.scene}:{target_id}:{today_str}"
+
+            if getattr(row, "sensitivity", "normal") == "sensitive":
+                rel_level = int(ident.relationship_level or 0) if ident else 0
+                has_dm_history = (
+                    await session.execute(
+                        select(ChatMessage.id)
+                        .where(
+                            ChatMessage.scene == "private",
+                            or_(ChatMessage.peer_qq == row.qq_id, ChatMessage.sender_qq == row.qq_id),
+                        )
+                        .limit(1)
+                    )
+                ).scalar_one_or_none()
+                if rel_level >= 3 and has_dm_history is not None:
+                    target_scene = "private"
+                    target_id = row.qq_id
+                else:
+                    row.status = "cancelled"
+                    continue
+
+            cap_key = f"proactive:daily:{target_scene}:{target_id}:{today_str}"
             if await self.store.get_json(cap_key):
                 continue
 
-            ident = await session.get(QQIdentity, row.qq_id)
             name = (ident.group_cards or {}).get(str(row.group_id)) if (ident and row.group_id) else None
             disp = str(name or (ident.nickname if ident else "") or row.qq_id).strip()
 
-            fallback_line = f"对了{disp}，之前说「{row.topic}」咋样了呀？"
+            fallback_line = f"{disp}，之前说「{row.topic}」咋样啦"
             text_to_send = fallback_line
+            ev_hint = ev_dt.astimezone(tz).strftime("%Y-%m-%d %H:%M") if ev_dt is not None else "未知具体时刻"
             if self.model_hub is not None:
                 try:
                     comp = await self.model_hub.chat_complete(
                         session=session,
                         slot="main_brain",
                         messages=[
-                            {"role": "system", "content": "你是小呆呆，用一句 10-25 字自然随口的话回访群友之前提到的事，带点轻松关心和微甜熟络感，不要客服腔。"},
-                            {"role": "user", "content": f"当前时间：{format_current_time_anchor(local_dt, self.timezone_name)}\n对方昵称：{disp}\n之前内容：{row.context_summary}"},
+                            {
+                                "role": "system",
+                                "content": "你是小呆呆，像熟人一样随口问一句对方之前提到的事结果如何，8-25字，口语，别用“对了”开头的套话，不要客服腔，不要感叹号堆叠。",
+                            },
+                            {
+                                "role": "user",
+                                "content": (
+                                    f"当前时间：{format_current_time_anchor(local_dt, self.timezone_name)}\n"
+                                    f"对方昵称：{disp}\n"
+                                    f"事项：{row.topic}\n"
+                                    f"原事件时间：{ev_hint}\n"
+                                    f"之前内容：{row.context_summary}"
+                                ),
+                            },
                         ],
                         temperature=0.95,
                         max_tokens=180,
@@ -450,15 +721,25 @@ class ProactiveOutreachService:
                 except Exception:
                     text_to_send = fallback_line
 
-            delivery = await self.adapter.send_message(session, row.scene, target_id, text_to_send)
+            delivery = await self.adapter.send_message(session, target_scene, target_id, text_to_send)
             if delivery.status == "sent":
                 row.status = "sent"
                 row.sent_at = now
                 await self.store.set_json(cap_key, True, ttl_seconds=90000)
-                await self._record_proactive_message(session, row.scene, target_id, text_to_send, delivery.onebot_message_id)
+                await self._record_proactive_message(session, target_scene, target_id, text_to_send, delivery.onebot_message_id)
                 sent_count += 1
         await session.flush()
         return sent_count
+
+    @staticmethod
+    async def get_due_inline_followups(
+        session: AsyncSession,
+        sender_qq: int,
+        scene: str,
+        now_utc: datetime | None = None,
+    ) -> list[dict[str, Any]]:
+        """Delegate to MemoryService.get_due_inline_followups for due/ready inline check-ins."""
+        return await MemoryService.get_due_inline_followups(session, sender_qq, scene, now_utc=now_utc)
 
     async def run_cold_group_bubbles(
         self,

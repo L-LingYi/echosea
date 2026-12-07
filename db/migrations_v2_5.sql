@@ -1,0 +1,10 @@
+-- EchoSea v2.5.0: 前瞻记忆回访 + 群梗来历
+ALTER TABLE scheduled_followups
+    ADD COLUMN IF NOT EXISTS event_at TIMESTAMPTZ NULL,
+    ADD COLUMN IF NOT EXISTS sensitivity VARCHAR(16) NOT NULL DEFAULT 'normal',
+    ADD COLUMN IF NOT EXISTS source VARCHAR(16) NOT NULL DEFAULT 'regex',
+    ADD COLUMN IF NOT EXISTS evidence_msg_id VARCHAR(64) NULL,
+    ADD COLUMN IF NOT EXISTS surfaced_at TIMESTAMPTZ NULL;
+
+ALTER TABLE group_expressions
+    ADD COLUMN IF NOT EXISTS origin TEXT NOT NULL DEFAULT '';

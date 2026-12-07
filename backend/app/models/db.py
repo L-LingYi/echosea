@@ -136,6 +136,7 @@ class GroupExpression(Base):
     group_id: Mapped[int] = mapped_column(BigInteger, index=True, nullable=False)
     phrase: Mapped[str] = mapped_column(String(128), nullable=False)
     meaning: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    origin: Mapped[str] = mapped_column(Text, default="", nullable=False)
     status: Mapped[str] = mapped_column(String(16), default="pending", nullable=False)  # pending | approved | rejected
     usage_count: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
     source_qq: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
@@ -467,10 +468,15 @@ class ScheduledFollowup(Base):
     qq_id: Mapped[int] = mapped_column(BigInteger, index=True, nullable=False)
     topic: Mapped[str] = mapped_column(String(160), nullable=False)
     context_summary: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    event_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     due_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True, nullable=False)
-    status: Mapped[str] = mapped_column(String(24), default="pending", nullable=False)  # pending | sent | expired | cancelled
+    sensitivity: Mapped[str] = mapped_column(String(16), default="normal", nullable=False)  # normal | sensitive
+    source: Mapped[str] = mapped_column(String(16), default="regex", nullable=False)  # regex | llm
+    evidence_msg_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    status: Mapped[str] = mapped_column(String(24), default="pending", nullable=False)  # pending | sent | surfaced | expired | cancelled
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
     sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    surfaced_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 class ActionAuditLog(Base):

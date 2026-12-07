@@ -29,7 +29,7 @@ class Settings(BaseSettings):
 
     # Core App
     app_name: str = "EchoSea（回声海）"
-    app_version: str = "2.4.0"
+    app_version: str = "2.5.0"
     app_timezone: str = Field(default="Asia/Shanghai", validation_alias=AliasChoices("app_timezone", "tz"))
     environment: str = "production"
     log_level: str = "INFO"
@@ -70,7 +70,7 @@ class Settings(BaseSettings):
     global_rate_limit_per_minute: int = 40
     daily_budget_usd: float = 0.0
     budget_alert_ratio: float = 0.8
-    soft_entry_threshold: float = 0.66
+    soft_entry_threshold: float = 0.70
     ideal_gatekeeper_ms: int = 5000           # Soft SLA: warn on dashboard if gatekeeper exceeds this (never drops)
     ideal_reply_ms: int = 15000               # Soft SLA: warn on dashboard if total reply exceeds this
     gatekeeper_fallback_timeout_seconds: float = 18.0  # Gatekeeper safety cap -> fallback to rules + alert (never hangs 120s)
@@ -79,7 +79,7 @@ class Settings(BaseSettings):
     attention_hot_seconds: float = 60.0       # 0-60s: hot follow-up window after strong wake-up
     attention_decay_seconds: float = 240.0    # 60-240s (4 min): linear attention decay back to normal threshold
     group_topic_warmth_seconds: float = 300.0 # 0-300s (5 min): group-level topic warmth after bot speaks so other members riffing on bot's topic don't drop
-    group_topic_warmth_floor: float = 0.55    # Starting threshold right after bot speaks (decays linearly back to soft_entry_threshold)
+    group_topic_warmth_floor: float = 0.60    # Starting threshold right after bot speaks (decays linearly back to soft_entry_threshold)
     smart_quote_min_intervening: int = 3      # Quote only when >=3 newer group msgs pushed target up
     smart_quote_min_delay_seconds: float = 25.0  # Or when generation took >=25s
     ambient_summary_trigger_count: int = 20

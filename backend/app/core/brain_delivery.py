@@ -5,13 +5,15 @@ import asyncio
 import logging
 import random
 import time
+from datetime import datetime, timezone
 from typing import Any
 
 from sqlalchemy import func as _sql_func
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.db import ChatMessage, PersonaVersion, QQIdentity, StickerAsset
+from app.core.memory_service import MemoryService
+from app.models.db import ChatMessage, PersonaVersion, QQIdentity, ScheduledFollowup, StickerAsset
 from app.models.schemas import GatekeeperDecision, MessageEnvelope
 
 logger = logging.getLogger(__name__)
@@ -310,6 +312,11 @@ class BrainDeliveryMixin:
                     envelope.group_id,
                     ttl_seconds=max(180, int(self.gatekeeper.group_topic_warmth_seconds) + 30),
                 )
+            await self._mark_inline_followups(
+                session,
+                payload.get("pending_followups") or [],
+                " ".join(sent_bubbles),
+            )
 
         await self.event_bus.emit(
             "on_reply_sent",
@@ -328,6 +335,34 @@ class BrainDeliveryMixin:
             "provider": completion.provider_name,
             "used_fallback": completion.used_fallback,
         }
+
+    async def _mark_inline_followups(
+        self,
+        session: AsyncSession,
+        pending_followups: list[dict[str, Any]],
+        reply_text: str,
+    ) -> None:
+        """Mark inline-surfaced followups as surfaced, and promote to sent if reply actually asked about it."""
+        if not pending_followups:
+            return
+        try:
+            now_utc = datetime.now(timezone.utc)
+            reply_toks = {t for t in MemoryService._tokenize_for_recall(reply_text) if len(t) >= 2}
+            for fup in pending_followups:
+                fid = fup.get("id") if isinstance(fup, dict) else None
+                if not fid:
+                    continue
+                row = await session.get(ScheduledFollowup, int(fid))
+                if row is None or row.status != "pending":
+                    continue
+                row.surfaced_at = now_utc
+                topic_toks = {t for t in MemoryService._tokenize_for_recall(row.topic) if len(t) >= 2}
+                if topic_toks and (topic_toks & reply_toks):
+                    row.status = "sent"
+                    row.sent_at = now_utc
+            await session.flush()
+        except Exception as exc:
+            logger.debug("Mark inline followups skipped [%s]: %s", type(exc).__name__, exc)
 
     async def _record_bot_chat_messages(
         self,

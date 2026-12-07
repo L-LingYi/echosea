@@ -61,11 +61,11 @@ def test_roast_and_dating_modes_and_tone_hint():
 
 def test_gatekeeper_calibrated_thresholds_and_clean_seeds():
     gk = GatekeeperService(store=None)  # type: ignore[arg-type]
-    assert gk.soft_entry_threshold == 0.66
-    assert gk.group_topic_warmth_floor == 0.55
+    assert gk.soft_entry_threshold == 0.70
+    assert gk.group_topic_warmth_floor == 0.60
     assert gk.group_topic_warmth_seconds == 300.0
-    assert gk.compute_group_warmth_threshold(31.0) <= 0.60
-    assert gk.compute_group_warmth_threshold(160.0) <= 0.65
+    assert gk.compute_group_warmth_threshold(31.0) <= 0.64
+    assert gk.compute_group_warmth_threshold(160.0) <= 0.67
     assert PROMISE_EVENT_RE.search("最近想玩这个游戏") is not None
     for item in DEFAULT_SEED_EXPRESSIONS:
         for bad in ("呀", "嘛", "咯", "好家伙", "笑死"):

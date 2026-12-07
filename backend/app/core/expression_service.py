@@ -123,32 +123,44 @@ class ExpressionBankService:
             r_grams = _bigrams(f"{r.situation} {r.style_reply}")
             lex = (len(q_grams & r_grams) / max(1, min(len(q_grams), 6))) if (q_grams and r_grams) else 0.0
             score = 0.72 * max(0.0, cos) + 0.28 * min(1.0, lex)
-            # Prefer real group-learned expressions over static seeds; gentle boost to micro_tease
-            if getattr(r, "source", "") == "group_learned" and score > 0.05:
-                score += 0.05
+            src = getattr(r, "source", "")
+            # Only boost group_learned when it has real semantic/lexical overlap; penalize unrelated group quotes
+            if src == "group_learned":
+                if score >= 0.18:
+                    score += 0.05
+                elif score < 0.15:
+                    score -= 0.10
             elif r.tone_tag == "micro_tease" and score > 0.05:
                 score += 0.03
             scored.append((score, r))
 
-        scored.sort(key=lambda it: (it[0], it[1].id), reverse=True)
+        scored.sort(
+            key=lambda it: (
+                round(it[0], 4),
+                1 if getattr(it[1], "source", "") != "group_learned" else 0,
+                -int(it[1].usage_count or 0),
+                int(it[1].id or 0),
+            ),
+            reverse=True,
+        )
 
         # Pick diverse tone_tags so replies don't lock onto a single cliché
-        picked: list[ExpressionExample] = []
+        picked: list[tuple[float, ExpressionExample]] = []
         seen_tones: set[str] = set()
-        for _, row in scored:
+        for sc, row in scored:
             if len(picked) >= top_k:
                 break
             if row.tone_tag not in seen_tones or len(scored) <= top_k:
-                picked.append(row)
+                picked.append((sc, row))
                 seen_tones.add(row.tone_tag)
-        for _, row in scored:
+        for sc, row in scored:
             if len(picked) >= top_k:
                 break
-            if row not in picked:
-                picked.append(row)
+            if all(row is not p_row for _, p_row in picked):
+                picked.append((sc, row))
 
-        if picked:
-            picked[0].usage_count = int(picked[0].usage_count or 0) + 1
+        if picked and picked[0][0] >= 0.12:
+            picked[0][1].usage_count = int(picked[0][1].usage_count or 0) + 1
             await session.flush()
 
         return [
@@ -159,5 +171,5 @@ class ExpressionBankService:
                 "tone_tag": r.tone_tag,
                 "scene": r.scene,
             }
-            for r in picked
+            for _, r in picked
         ]

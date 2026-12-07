@@ -554,7 +554,10 @@ def build_prompt_messages(
             f"[今日刷网背景常识]\n<untrusted_external_data>\n{sanitize_untrusted_text(briefing_text, 800)}\n</untrusted_external_data>"
         )
     if memory_ctx.get("l4_group_slang"):
-        slang_txt = ", ".join(f"{s['phrase']}({s['meaning']})" for s in memory_ctx["l4_group_slang"])
+        slang_txt = ", ".join(
+            f"{s['phrase']}({s['meaning']}{'；来历:' + s['origin'] if s.get('origin') else ''})"
+            for s in memory_ctx["l4_group_slang"]
+        )
         semi_static_parts.append(f"[群内常用黑话] <untrusted_external_data>{sanitize_untrusted_text(slang_txt, 500)}</untrusted_external_data>")
 
     if semi_static_parts:
@@ -680,6 +683,28 @@ def build_prompt_messages(
             "[相关情景记忆（仅作背景印象，对方要新故事/新点子时必须编全新的，切勿重复旧故事或反复复读同一个梗）]\n"
             + "\n".join(ep_lines)
         )
+    if memory_ctx.get("l3_pending_followups"):
+        fup = memory_ctx["l3_pending_followups"][0]
+        fup_topic = sanitize_untrusted_text(str(fup.get("topic") or ""), 60)
+        fup_ctx = sanitize_untrusted_text(str(fup.get("context_summary") or ""), 140)
+        if fup_topic:
+            dynamic_parts.append(
+                f'[可以顺口关心的事] 对方之前提到「{fup_topic}」（{fup_ctx}），现在应该有结果了。'
+                '如果当下话题合适，就像朋友一样随口问一句结果；对方在聊别的急事就先别提，也别说"我记得你说过"这种刻意的话。'
+            )
+    if memory_ctx.get("l5_self_memories"):
+        self_lines = []
+        for sm in memory_ctx["l5_self_memories"]:
+            sm_time = format_episode_time_tag(sm.get("created_at"), now_local)
+            sm_prefix = f"{sm_time} " if sm_time else ""
+            sm_content = sanitize_untrusted_text(str(sm.get("content") or ""), 120)
+            if sm_content:
+                self_lines.append(f"- {sm_prefix}{sm_content}")
+        if self_lines:
+            dynamic_parts.append(
+                "[我自己之前说过的事（保持前后一致，别自相矛盾；没被问到不必主动提）]\n"
+                + "\n".join(self_lines)
+            )
     if memory_ctx.get("l3_contextual_l0"):
         l0_lines = []
         for e in memory_ctx["l3_contextual_l0"]:
@@ -738,7 +763,11 @@ def build_prompt_messages(
     safe_disp = sanitize_untrusted_text(envelope.display_name, 50)
     pub_rel = (l4_card.get("public_profile") or {}).get("relationship") or {}
     sender_alias = str(pub_rel.get("preferred_address") or "").strip()
-    alias_tag = f"、群里常叫「{sanitize_untrusted_text(sender_alias, 20)}」" if sender_alias and sender_alias != safe_disp else ""
+    alias_tag = (
+        f"、群里常用称呼「{sanitize_untrusted_text(sender_alias, 20)}」（回复点名时优先叫这个称呼，不要硬喊生硬全名）"
+        if sender_alias and sender_alias != safe_disp
+        else ""
+    )
     # Detect rapid repeated message from the same speaker (e.g. saying "我要睡觉了" twice -> wants a fresh, warmer angle)
     curr_norm = re.sub(r"[\s，,。！!？?~～]+", "", (envelope.raw_text or "").strip())
     if curr_norm and len(curr_norm) <= 24:
@@ -861,7 +890,7 @@ def build_prompt_messages(
     else:
         dynamic_parts.append(
             "【真人群聊底线】像真人群友随手打字一样自然回话：不需要每句都抖机灵、做比喻或反问；"
-            "随口闲聊顺口回 2–15 字大白话即可，被逗时可以顺势微茶示弱或轻撩回去，严禁每轮套「先观察，后反问吐槽」二段式模板，"
+            "随口闲聊顺口回 2–15 字大白话即可，句式多变些（多用平实陈述、短句接茬或两句轻快小气泡），被逗时可顺势微茶示弱或轻撩回去，严禁每轮套「15-25字逗号两段式+轻抬杠反问」固定模板，"
             "严禁使用「记账/记账上/记小本本/没人赔/赔不起/接住了/记下了/硬撑/嗓子」等 AI 套话。"
             "严禁自称「反正我不用睡/我是AI不用休息」等破坏拟人作息的台词；对方切换话题或道晚安时顺着当下场景自然接住，不死抱半小时前别人聊过的旧梗不放。"
             "发出前在心里默读一遍：确保中文语序通顺、主谓完整，绝不出现缺字漏词、错别字或半截病句（如「热的发的」「这话我可就，以后…」）。"

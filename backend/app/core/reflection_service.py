@@ -23,7 +23,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
 
-from app.config import local_now
+from app.config import get_settings, local_now
 from app.core.memory_service import MemoryService
 from app.core.model_hub import ModelHubService
 from app.core.profile_schema import (
@@ -221,6 +221,7 @@ class ReflectionService:
                 "few_shot_candidates": few_shot_candidates,
                 "episodes_decayed": metabolism["decayed"],
                 "episodes_archived": metabolism["archived"],
+                "self_facts_created": 0,
                 "stickers_approved": sticker_review["approved"],
                 "stickers_rejected": sticker_review["rejected"],
                 **audit,
@@ -238,6 +239,9 @@ class ReflectionService:
         # 7. Extract episodic milestones & interaction anniversaries
         episodes_created = await self._extract_episodes(session, msgs, llm_extracted, group_id, today_local)
 
+        # 7.5. Extract bot self-consistency facts (scope='self')
+        self_facts_created = await self._extract_self_facts(session, msgs, llm_extracted, today_local)
+
         # 8. Record any LLM core persona advice strictly as pending suggestions (NEVER mutate system_prompt!)
         persona_advices_created = await self._record_persona_advices(session, llm_extracted)
 
@@ -247,6 +251,7 @@ class ReflectionService:
             "profiles_updated": profiles_updated,
             "slang_discovered": slang_discovered,
             "episodes_created": episodes_created,
+            "self_facts_created": self_facts_created,
             "cold_drops_finalized": cold_drops_finalized,
             "thresholds_tuned": thresholds_tuned,
             "few_shot_candidates": few_shot_candidates,
@@ -477,6 +482,9 @@ class ReflectionService:
             return ident, profiles_by_track[key]
 
         bot_qqs = {int(m.sender_qq) for m in msgs if m.gatekeeper_decision == "bot_reply" and m.sender_qq}
+        cfg_bot_qq = int(getattr(get_settings(), "bot_qq", 0) or 0)
+        if cfg_bot_qq:
+            bot_qqs.add(cfg_bot_qq)
         for m in msgs:
             if m.gatekeeper_decision == "bot_reply" or m.sender_qq in bot_qqs:
                 continue
@@ -765,6 +773,7 @@ class ReflectionService:
 
         slang_counter: Counter[tuple[int, str]] = Counter()
         slang_meanings: dict[tuple[int, str], str] = {}
+        slang_origins: dict[tuple[int, str], str] = {}
         for m in msgs:
             if m.scene == "group" and m.group_id and m.gatekeeper_decision != "bot_reply":
                 for match in SLANG_PATTERN.finditer(m.raw_text):
@@ -777,10 +786,13 @@ class ReflectionService:
             gid = int(item.get("group_id") or group_id or 0)
             phrase = str(item.get("phrase", "")).strip()
             meaning = str(item.get("meaning") or "").strip()[:80]
+            origin = str(item.get("origin") or "").strip()[:120]
             if gid and _is_valid_slang(phrase):
                 slang_counter[(gid, phrase)] += 2
                 if meaning:
                     slang_meanings[(gid, phrase)] = meaning
+                if origin:
+                    slang_origins[(gid, phrase)] = origin
 
         slang_discovered = 0
         for (gid, phrase), count in slang_counter.items():
@@ -789,12 +801,14 @@ class ReflectionService:
             ex_stmt = select(GroupExpression).where(GroupExpression.group_id == gid, GroupExpression.phrase == phrase)
             ex = (await session.execute(ex_stmt)).scalar_one_or_none()
             meaning = slang_meanings.get((gid, phrase)) or "离线反思自动发现（待审核）"
+            origin_val = slang_origins.get((gid, phrase), "")
             if ex is None:
                 session.add(
                     GroupExpression(
                         group_id=gid,
                         phrase=phrase,
                         meaning=meaning,
+                        origin=origin_val,
                         status="pending",
                         usage_count=count,
                     )
@@ -804,6 +818,8 @@ class ReflectionService:
                 ex.usage_count += count
                 if ex.meaning == "离线反思自动发现（待审核）" and slang_meanings.get((gid, phrase)):
                     ex.meaning = slang_meanings[(gid, phrase)]
+                if not getattr(ex, "origin", "") and origin_val:
+                    ex.origin = origin_val
                 if (
                     ex.status == "pending"
                     and int(ex.usage_count or 0) >= 3
@@ -845,11 +861,46 @@ class ReflectionService:
             a_txt = (curr.raw_text or "").strip()
             if not (6 <= len(q_txt) <= 45 and 4 <= len(a_txt) <= 18):
                 continue
-            if any(tok in q_txt or tok in a_txt for tok in ("http://", "https://", "[CQ:", "用语音", "发语音", "读一段", "锐评", "测试", "哪位", "群友吗", "高级引导")):
+            if any(
+                tok in q_txt or tok in a_txt
+                for tok in (
+                    "http://",
+                    "https://",
+                    "[CQ:",
+                    "[分享卡片",
+                    "[图片",
+                    "[语音",
+                    "[视频",
+                    "[转发",
+                    "用语音",
+                    "发语音",
+                    "读一段",
+                    "锐评",
+                    "测试",
+                    "哪位",
+                    "群友吗",
+                    "高级引导",
+                    "账户余额",
+                    "实体卡",
+                    "兑换码",
+                    "卡包",
+                    "抽到",
+                    "超梦",
+                    "永杰",
+                    "500块",
+                )
+            ):
+                continue
+            # Reject repetitive filler prompts like "啊啊啊啊啊啊" or "哈哈哈哈哈"
+            stripped_q = re.sub(r"[\s\W_]+", "", q_txt)
+            if len(stripped_q) < 4 or len(set(stripped_q)) < 3:
                 continue
             # Reject low-info repetitive fillers like "很好很好", "哈哈哈哈", "好的好的"
             stripped_a = re.sub(r"[\s\W_]+", "", a_txt)
             if len(stripped_a) < 4 or len(set(stripped_a)) <= 2:
+                continue
+            # Reject excessive consecutive punctuation or specific monetary amounts locked to one chat
+            if re.search(r"([!！?？~～])\1{2,}", a_txt) or re.search(r"\d+(?:块|元)", a_txt):
                 continue
             if a_txt in existing_replies:
                 continue
@@ -877,6 +928,9 @@ class ReflectionService:
     ) -> int:
         episodes_created = 0
         bot_qqs = {int(m.sender_qq) for m in msgs if m.gatekeeper_decision == "bot_reply" and m.sender_qq}
+        cfg_bot_qq = int(getattr(get_settings(), "bot_qq", 0) or 0)
+        if cfg_bot_qq:
+            bot_qqs.add(cfg_bot_qq)
         group_ids_in_msgs = sorted({int(m.group_id) for m in msgs if m.scene == "group" and m.group_id})
         default_group_id = group_id or (group_ids_in_msgs[0] if len(group_ids_in_msgs) == 1 else None)
         group_sender_qqs = {
@@ -1020,6 +1074,64 @@ class ReflectionService:
             )
             episodes_created += 1
         return episodes_created
+
+    async def _extract_self_facts(
+        self,
+        session: AsyncSession,
+        msgs: list[ChatMessage],
+        llm_extracted: dict[str, Any],
+        today_local: Any,
+    ) -> int:
+        """Persist bot-stated self-consistency facts (scope='self') strictly backed by bot_reply group messages."""
+        msg_by_id = {int(m.id): m for m in msgs if getattr(m, "id", None) is not None}
+        created = 0
+        for item in llm_extracted.get("self_facts") or []:
+            if created >= 5:
+                break
+            if not isinstance(item, dict):
+                continue
+            raw_ev = item.get("evidence_msg_ids")
+            if not isinstance(raw_ev, list):
+                continue
+            ev_ids = [
+                int(x)
+                for x in raw_ev
+                if str(x).isdigit()
+                and int(x) in msg_by_id
+                and msg_by_id[int(x)].gatekeeper_decision == "bot_reply"
+                and msg_by_id[int(x)].scene == "group"
+            ]
+            if not ev_ids:
+                continue
+            fact = str(item.get("fact") or "").strip()
+            if not (4 <= len(fact) <= 80):
+                continue
+            if re.search(r"\d{6,}|\[CQ:|http", fact, re.IGNORECASE):
+                continue
+            kind = str(item.get("kind") or "preference").strip().lower()
+            if kind not in ("preference", "experience", "opinion", "promise"):
+                kind = "preference"
+            emb = None
+            try:
+                emb = await self.model_hub.embed_text(session, fact)
+            except Exception:
+                emb = None
+            await self.memory_service.upsert_episode_with_resolution(
+                session,
+                scope="self",
+                group_id=None,
+                qq_id=None,
+                title=f"[{kind}]",
+                content=fact,
+                importance=0.75 if kind == "promise" else 0.6,
+                event_date=today_local,
+                embedding=emb,
+                model_hub=self.model_hub,
+                privacy_tier="L0",
+                evidence_msg_ids=ev_ids,
+            )
+            created += 1
+        return created
 
     async def _audit_bot_expression_habits(self, session: AsyncSession, now_utc: datetime) -> dict[str, int]:
         """Sample recent 20 bot replies for verbosity & repetitive openers; emit 48h hints & pending banned_phrases."""
@@ -1233,13 +1345,15 @@ class ReflectionService:
             prompt = (
                 "请从以下【群聊】记录提炼纯 JSON（不要输出 markdown 代码块或额外解释；严禁写入手机号/住址/工资等隐私）：\n"
                 "约束：\n"
-                "1. profile_clues 只能依据该 qq_id 对应 [群友] 本人的发言原话提炼，必须填写 evidence_msg_ids（对应 [M:id] 里的纯数字），严禁依据 [我/机器人] 的吐槽或其他群友起哄给目标打标签。\n"
-                "2. episodes 仅限提炼 [群友] 共同事件，必须填写 subject_qq（事件核心当事人QQ）、participant_qqs（所有涉及群友QQ数组）及 evidence_msg_ids（仅限 [群友] 的 [M:id]），严禁把 [我/机器人] 当成群友画像或写入 episodes。\n"
-                "3. slang_candidates 仅收录群内反复出现且有辨识度的黑话/热梗（2-8字）及简短释义，严禁收录机器人名字、单个emoji或普通完整句子。\n"
+                "1. profile_clues 只能依据该 qq_id 对应 [群友] 本人的发言原话提炼，必须填写 evidence_msg_ids（对应 [M:id] 里的纯数字），严禁依据 [我/机器人] 的吐槽或其他群友起哄给目标打标签；interaction_style 必须保持客观中性（如“爱分享联机游戏”），严禁带贬损、吐槽或负面定性标签。\n"
+                "2. episodes 仅限提炼 [群友] 共同事件，必须填写 subject_qq（事件核心当事人QQ）、participant_qqs（所有涉及群友QQ数组）及 evidence_msg_ids（仅限 [群友] 的 [M:id]），content 必须写明具体群友称呼或昵称，严禁泛称“群友”导致人物张冠李戴，也严禁把 [我/机器人] 当成群友画像或写入 episodes。\n"
+                "3. slang_candidates 仅收录群内反复出现且有辨识度的黑话/热梗（2-8字）及简短释义与来历，严禁收录机器人名字、单个emoji或普通完整句子。\n"
                 "4. persona_advices 仅针对 [我/机器人] 自身的回复语气/节奏/习惯提出改进建议（若机器人本轮几乎未发言或无明显问题则输出空数组 []），严禁评价或建议人类群友如何发言。\n"
+                "5. self_facts 仅提炼 [我/机器人] 在群里亲口说出的关于自己的稳定偏好/经历/观点/对某人的承诺（需在后续对话保持一致），evidence_msg_ids 必须填 [我/机器人] 自己的 [M:id]，严禁把对别人的玩笑或客套话算进去；没有则输出空数组 []。\n"
                 '{"profile_clues":[{"qq_id":123,"evidence_msg_ids":[101],"category":"interests","value":"...","recent_state":"","ttl_days":10,"interaction_style":"","boundary":""}],'
-                '"slang_candidates":[{"group_id":123,"phrase":"...","meaning":"简短释义"}],'
+                '"slang_candidates":[{"group_id":123,"phrase":"...","meaning":"简短释义","origin":"≤30字来历：谁在什么情境下说出来/怎么火的"}],'
                 '"episodes":[{"group_id":123,"qq_id":123,"subject_qq":123,"participant_qqs":[123],"evidence_msg_ids":[101],"title":"...","content":"...","importance":0.7,"emotion_valence":0.0,"emotional_salience":0.4,"is_anniversary":false}],'
+                '"self_facts":[{"evidence_msg_ids":[101],"kind":"preference|experience|opinion|promise","fact":"≤40字，第一人称，如\'我最近在追《葬送的芙莉莲》\'"}],'
                 '"persona_advices":[{"title":"...","advice":"...","reason":"..."}]}\n\n'
                 + transcript
             )
