@@ -135,7 +135,7 @@ def test_audit_timeline_separates_quoted_text_dedups_proactive_and_multi_bubble(
         r = client.get("/api/audit/snapshot?hours=24", headers={"Authorization": f"Bearer {token}"})
         assert r.status_code == 200
         snap = r.json()
-        assert snap["meta"]["version"] == "2.5.0"
+        assert snap["meta"]["version"] == "2.6.0"
 
         msgs = snap["messages_sample"]
         q_entry = next(m for m in msgs if "喜欢声音你不用语音" in m["text"])

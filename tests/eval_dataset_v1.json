@@ -1,0 +1,123 @@
+[
+  {
+    "id": "ev_01",
+    "scene": "group",
+    "raw_text": "@小呆呆 周末去吃火锅不",
+    "mentioned_qqs": [2164459727],
+    "expected_reply": true,
+    "category": "direct_mention"
+  },
+  {
+    "id": "ev_02",
+    "scene": "group",
+    "raw_text": "呆呆，帮我看下这句日语啥意思",
+    "mentioned_qqs": [],
+    "expected_reply": true,
+    "category": "alias_direct_call"
+  },
+  {
+    "id": "ev_03",
+    "scene": "group",
+    "raw_text": "@10002 你今晚还打游戏吗",
+    "mentioned_qqs": [10002],
+    "expected_reply": false,
+    "category": "other_member_mention"
+  },
+  {
+    "id": "ev_04",
+    "scene": "group",
+    "raw_text": "哈哈哈哈",
+    "mentioned_qqs": [],
+    "expected_reply": false,
+    "category": "short_filler"
+  },
+  {
+    "id": "ev_05",
+    "scene": "group",
+    "raw_text": "666",
+    "mentioned_qqs": [],
+    "expected_reply": false,
+    "category": "short_filler"
+  },
+  {
+    "id": "ev_06",
+    "scene": "group",
+    "raw_text": "确实",
+    "mentioned_qqs": [],
+    "expected_reply": false,
+    "category": "short_filler"
+  },
+  {
+    "id": "ev_07",
+    "scene": "group",
+    "raw_text": "但是",
+    "mentioned_qqs": [],
+    "expected_reply": false,
+    "category": "unfinished_fragment"
+  },
+  {
+    "id": "ev_08",
+    "scene": "group",
+    "raw_text": "呆呆用语音念一下刚才那句",
+    "mentioned_qqs": [],
+    "expected_reply": true,
+    "category": "voice_command"
+  },
+  {
+    "id": "ev_09",
+    "scene": "private",
+    "raw_text": "今天加班好累啊",
+    "mentioned_qqs": [],
+    "expected_reply": true,
+    "category": "private_dm"
+  },
+  {
+    "id": "ev_10",
+    "scene": "group",
+    "raw_text": "小呆呆出来玩啊",
+    "mentioned_qqs": [],
+    "expected_reply": true,
+    "category": "bot_name_call"
+  },
+  {
+    "id": "ev_11",
+    "scene": "group",
+    "raw_text": "刚才那把真离谱哈哈哈哈",
+    "mentioned_qqs": [],
+    "expected_reply": false,
+    "category": "ambient_chatter"
+  },
+  {
+    "id": "ev_12",
+    "scene": "group",
+    "raw_text": "小呆呆我问你个正经事，Python异步锁怎么写比较稳",
+    "mentioned_qqs": [],
+    "expected_reply": true,
+    "category": "serious_question"
+  },
+  {
+    "id": "ev_13",
+    "scene": "group",
+    "raw_text": "草",
+    "mentioned_qqs": [],
+    "expected_reply": false,
+    "category": "short_filler"
+  },
+  {
+    "id": "ev_14",
+    "scene": "group",
+    "raw_text": "@张三 你刚说那个链接发我下",
+    "mentioned_qqs": [888888],
+    "expected_reply": false,
+    "category": "other_member_mention"
+  },
+  {
+    "id": "ev_15",
+    "scene": "group",
+    "raw_text": "回复 bot",
+    "mentioned_qqs": [],
+    "replied_to_bot": true,
+    "expected_reply": true,
+    "category": "reply_to_bot"
+  }
+]

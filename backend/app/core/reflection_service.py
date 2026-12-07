@@ -326,6 +326,9 @@ class ReflectionService:
                 continue
             success_rate = stats["engaged"] / total
             reject_rate = stats["rejected"] / total
+            alpha = 2.0 + float(stats["engaged"])
+            beta = 2.0 + float(stats["cold_drop"]) + 2.0 * float(stats["rejected"])
+            p_mean = alpha / (alpha + beta)
 
             cfg_stmt = select(SystemConfig).where(
                 SystemConfig.scope_type == "group",
@@ -336,11 +339,11 @@ class ReflectionService:
             if cfg.get("last_threshold_tuned_date") == today_str:
                 continue
 
-            cur_thr = float(cfg.get("soft_entry_threshold", 0.66))
+            cur_thr = float(cfg.get("soft_entry_threshold", 0.70))
             delta = 0.0
-            if success_rate >= 0.55 and reject_rate <= 0.05:
+            if p_mean >= 0.55 and reject_rate <= 0.05:
                 delta = -THRESHOLD_STEP
-            elif success_rate < 0.30 or reject_rate >= 0.15:
+            elif p_mean < 0.38 or reject_rate >= 0.15:
                 delta = THRESHOLD_STEP
 
             if delta == 0.0:
@@ -349,6 +352,7 @@ class ReflectionService:
             cfg["soft_entry_threshold"] = new_thr
             cfg["last_threshold_tuned_date"] = today_str
             cfg["last_7d_feedback"] = {**stats, "total": total, "success_rate": round(success_rate, 3)}
+            cfg["bandit_posterior"] = {"alpha": round(alpha, 2), "beta": round(beta, 2), "p_mean": round(p_mean, 4)}
             if cfg_row is None:
                 session.add(SystemConfig(scope_type="group", scope_id=str(gid), config_json=cfg))
             else:

@@ -1,5 +1,13 @@
 # 更新日志（Changelog）
 
+## v2.6.0 (2026-12-08)
+
+### 新增
+- **ACT-R 间隔重现记忆激活 (`db/migrations_v2_6.sql`, `models/db.py`, `memory_service.py`)**：为 `memory_episodes` 新增 `recall_timestamps` 字段，每次有效召回强化记录时间戳（保留最近 16 次）；用 ACT-R 基线激活公式 \(\ln(\sum t_j^{-d})\) 映射到 \((0,1)\) 取代简单指数近因度，并参与 30 天低激活普通过往归档判定。
+- **Beta-Bernoulli 自适应插话调参 (`reflection_service.py`)**：将 7 日群聊 `soft_entry` 反馈（`engaged` / `cold_drop` / `rejected`）映射为 Beta 后验均值 \(p_{\text{mean}} = (2 + \text{engaged}) / (4 + \text{engaged} + \text{cold\_drop} + 2\cdot\text{rejected})\)，写入 `bandit_posterior` 并替代硬编码固定阈值比对。
+- **离线对话质量评测与回放数据集 (`eval_service.py`, `tests/eval_dataset_v1.json`)**：提供 `DialogueEvalService`（违禁词/Markdown 噪点/口语长度/人称漂移/感叹号刷屏规则评分、门卫精确率/召回率/F1 回放统计及 LLM 成对盲测裁判）与 15 条标准中文 QQ 群/私聊回放用例。
+- **群聊名场面阶段月报 (`report_service.py`, `api/memory.py`)**：新增 `GroupReportService` 与只读管理接口 `GET /api/memory/groups/{group_id}/report`，严格隔离 `private_dm` 与 `private_profile`，安全汇总活跃群友、带出处的群黑话、公开名场面及总结文案。
+
 ## v2.5.0 (2026-12-08)
 
 ### 新增

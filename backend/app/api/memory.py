@@ -7,6 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_admin, get_db, get_runtime
 from app.core.profile_schema import normalize_profile, relationship_tier
+from app.core.report_service import GroupReportService
 from app.models.db import AmbientSummary, ChatMessage, GroupExpression, MemoryEpisode, QQIdentity, SelfLifeState
 from app.models.schemas import (
     EpisodePrivacyUpdateRequest,
@@ -613,3 +614,26 @@ async def consciousness_sea_graph(
             "groups": len(groups_seen),
         },
     }
+
+
+@router.get("/groups/{group_id}/report")
+async def get_group_report(
+    group_id: int,
+    days: int = Query(default=30, ge=1, le=365),
+    use_llm: bool = False,
+    _admin=Depends(get_current_admin),
+    session: AsyncSession = Depends(get_db),
+    runtime=Depends(get_runtime),
+):
+    """Read-only periodic group highlight report (strictly public group data only)."""
+    bot_qqs = await _resolve_bot_qqs(session, runtime)
+    hub = getattr(runtime, "model_hub", None) if use_llm else None
+    tz_name = getattr(getattr(runtime, "settings", None), "app_timezone", "Asia/Shanghai")
+    return await GroupReportService().build_group_report(
+        session,
+        group_id,
+        days=days,
+        model_hub=hub,
+        timezone_name=tz_name,
+        bot_qqs=bot_qqs,
+    )

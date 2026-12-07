@@ -25,7 +25,7 @@ from app.security import encrypt_secret
 
 def test_v220_settings_and_persona_defaults():
     settings = Settings()
-    assert settings.app_version == "2.5.0"
+    assert settings.app_version == "2.6.0"
     assert settings.main_brain_temperature == pytest.approx(0.82)
     assert settings.main_brain_frequency_penalty == pytest.approx(0.20)
     assert settings.link_preview_enabled is True

@@ -1,6 +1,6 @@
 # EchoSea（回声海）
 
-[![Version](https://img.shields.io/badge/version-v2.5.0-0F766E?style=flat-square)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-v2.6.0-0F766E?style=flat-square)](CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-3776AB?style=flat-square)](requirements.txt)
 [![OneBot v11](https://img.shields.io/badge/OneBot-v11%20%7C%20SnowLuma-0284C7?style=flat-square)](#snowluma-网关对接)
@@ -48,6 +48,7 @@ EchoSea 围绕「群聊优先、兼顾私聊」的真实社交节奏设计，内
   - **L2 边缘旁听**：定时与按条数触发的群聊氛围 LLM 滚动摘要与中文热点词提炼。
   - **L3 情景与纪念日（v2.4.0+）**：相关性门控与实体隔离 EASM-RRF 检索（防无关旧事劫持与跨人串台）、模糊痕迹清晰度分层、1-hop 联想扩散、30 天代谢归档与多当事人溯源绑定。
   - **前瞻记忆回访、自我记忆一致性与群梗来历（v2.5.0）**：在 `reflection` 模型辅助下识别群友即将发生的具体事件并在对话内顺口关心或经防尴尬过滤后错峰回访；夜间反思提炼机器人自身立意/偏好/承诺（`scope="self"`）避免前后矛盾；记录群黑话来历并在上下文优先注入当前相关的热梗。
+  - **ACT-R 记忆激活、Beta 赌博机调参与群聊月报（v2.6.0）**：用间隔重现时间衰减激活曲线替代单点时间衰减与机械重置；采用 Beta-Bernoulli 后验依据群友接话/冷场/拒绝反馈自适应微调插话门槛；内置离线对话回放评测框架与只读 `GET /api/memory/groups/{group_id}/report` 群名场面阶段报告。
   - **L4 熟人卡与群黑话**：SQL 级群聊 / 私聊严格半隔离（私聊隐私绝不带入群聊），支持群黑话待审入库、真实群聊表达防脏过滤自学习与一键级联忘却清理。
   - **L5 自我状态与三速异步情感核心（v2.3.9）**：全局慢变心境 + 分人快变情绪 + 14 天慢速信任层，后台每 15 分钟纯数学推进社交电量与作息底色，结合 `<appraisal>` 隐式认知评估链实现“有边界的温暖”。
 - **凌晨离线反思引擎**：基于 `[M:id]` 消息溯源校验定时从 L1/L2 对话流中提炼群友公开画像、新黑话与纪念日，绝不绕过审核直接篡改核心人设。

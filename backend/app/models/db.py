@@ -122,6 +122,7 @@ class MemoryEpisode(Base):
     embedding_json: Mapped[list[float] | None] = mapped_column(JSON, nullable=True)
     recall_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     last_recalled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    recall_timestamps: Mapped[list[float]] = mapped_column(JSON, default=list, nullable=False)
     is_archived: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     invalidated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, index=True)
     superseded_by_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)

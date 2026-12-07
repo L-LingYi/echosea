@@ -202,6 +202,41 @@ class MemoryService:
         return tokens
 
     @staticmethod
+    def _compute_actr_activation(
+        ep: Any,
+        now_utc: datetime,
+        decay_d: float = 0.5,
+    ) -> float:
+        """Compute ACT-R base-level activation mapped to (0, 1) via spaced repetition timestamps."""
+        now_ts = (now_utc.replace(tzinfo=timezone.utc) if now_utc.tzinfo is None else now_utc).timestamp()
+        access_ts: list[float] = []
+
+        created_dt = getattr(ep, "created_at", None) or now_utc
+        if created_dt.tzinfo is None:
+            created_dt = created_dt.replace(tzinfo=timezone.utc)
+        access_ts.append(created_dt.timestamp())
+
+        raw_ts_list = getattr(ep, "recall_timestamps", None) or []
+        valid_ts = [float(x) for x in raw_ts_list if isinstance(x, (int, float)) and 0 < float(x) <= now_ts]
+        if valid_ts:
+            access_ts.extend(valid_ts)
+        else:
+            last_rc = getattr(ep, "last_recalled_at", None)
+            if last_rc is not None:
+                if last_rc.tzinfo is None:
+                    last_rc = last_rc.replace(tzinfo=timezone.utc)
+                lts = last_rc.timestamp()
+                if 0 < lts <= now_ts:
+                    access_ts.append(lts)
+
+        power_sum = 0.0
+        for ts in access_ts:
+            t_h = max(0.5, (now_ts - ts) / 3600.0)
+            power_sum += t_h ** (-decay_d)
+        base_level = math.log(max(1e-9, power_sum))
+        return 1.0 / (1.0 + math.exp(-(base_level + 1.5)))
+
+    @staticmethod
     def _cosine_similarity(vec_a: list[float] | None, vec_b: list[float] | None) -> float:
         if not vec_a or not vec_b or len(vec_a) != len(vec_b):
             return 0.0
@@ -244,11 +279,7 @@ class MemoryService:
             if vec <= 0.0 and query_embedding:
                 vec = self._cosine_similarity(query_embedding, ep.embedding_json)
             imp = float(ep.importance or 0.5)
-            created_dt = ep.created_at or now_utc
-            if created_dt.tzinfo is None:
-                created_dt = created_dt.replace(tzinfo=timezone.utc)
-            age_days = max(0.0, (now_utc - created_dt).total_seconds() / 86400.0)
-            recency = math.exp(-age_days / 30.0)
+            actr = self._compute_actr_activation(ep, now_utc)
             salience = max(0.0, min(1.0, float(getattr(ep, "emotional_salience", 0.0) or 0.0)))
             ep_val = max(-1.0, min(1.0, float(getattr(ep, "emotion_valence", 0.0) or 0.0)))
             congruence = 0.0
@@ -256,7 +287,7 @@ class MemoryService:
                 prod = ep_val * float(current_valence)
                 if prod > 0:
                     congruence = min(1.0, prod * (0.5 + 0.5 * salience))
-            scored.append((idx, lex, vec, imp, recency, salience, congruence))
+            scored.append((idx, lex, vec, imp, actr, salience, congruence))
 
         rrf: dict[int, float] = {i: 0.0 for i in range(len(candidates))}
         k = 60.0
@@ -353,6 +384,7 @@ class MemoryService:
         if not unique_ids:
             return 0
         now_utc = datetime.now(timezone.utc)
+        now_ts = round(now_utc.timestamp(), 2)
         rows = list((await session.execute(select(MemoryEpisode).where(MemoryEpisode.id.in_(unique_ids)))).scalars().all())
         for ep in rows:
             prev_rc = ep.last_recalled_at
@@ -360,6 +392,10 @@ class MemoryService:
                 prev_rc = prev_rc.replace(tzinfo=timezone.utc)
             ep.recall_count = int(ep.recall_count or 0) + 1
             ep.last_recalled_at = now_utc
+            ts_list = [float(x) for x in (getattr(ep, "recall_timestamps", None) or []) if isinstance(x, (int, float))]
+            if not ts_list or (now_ts - ts_list[-1]) >= 60.0:
+                ts_list.append(now_ts)
+                ep.recall_timestamps = ts_list[-16:]
             if prev_rc is None or (now_utc - prev_rc).total_seconds() >= 21600.0:
                 ep.importance = min(0.95, round(float(ep.importance or 0.5) + 0.03, 4))
             ep.is_archived = False
@@ -392,7 +428,12 @@ class MemoryService:
             decay_factor = 0.88 if sal >= 0.7 else 0.75
             ep.importance = max(0.05, round(float(ep.importance or 0.5) * decay_factor, 4))
             decayed += 1
-            if ep.importance <= 0.35 or (int(ep.recall_count or 0) == 0 and ep.importance <= 0.50):
+            actr = self._compute_actr_activation(ep, now)
+            if (
+                ep.importance <= 0.35
+                or (int(ep.recall_count or 0) == 0 and ep.importance <= 0.50)
+                or (actr < 0.18 and ep.importance < 0.65 and sal < 0.7)
+            ):
                 ep.is_archived = True
                 archived += 1
         await session.flush()
