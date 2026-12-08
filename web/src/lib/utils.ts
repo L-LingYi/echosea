@@ -51,7 +51,7 @@ export const SLOT_DESCRIPTIONS: Record<string, string> = {
   reflection: '夜间记忆沉淀、图片画面摘要与表情包自动打标',
   embedding: '情景记忆、黑话与表达池语义向量化',
   tts: '豆包语音合成口播输出',
-  web_search: '自主联网搜索槽位（未配时回落本地 SearXNG / 免 API）',
+  web_search: '自主联网搜索槽位（支持 DeepSeek 官方搜索 / Tavily / SearXNG，未配时回落免 API）',
   asr: '群友 QQ 语音条自动转文字解码',
 };
 
@@ -64,6 +64,7 @@ export const PROTO_LABELS: Record<string, string> = {
   openai_compatible: 'OpenAI 兼容',
   typesafe_systemone: 'TypeSafe System One',
   doubao_tts: '豆包 TTS',
+  deepseek_search: 'DeepSeek 官方搜索',
   tavily: 'Tavily / 搜索',
   whisper_asr: 'ASR 语音识别',
 };

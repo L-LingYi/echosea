@@ -15,7 +15,7 @@ import re
 import time
 import socket
 import xml.etree.ElementTree as ET
-from datetime import date
+from datetime import date, datetime, timezone
 from html.parser import HTMLParser
 from typing import Any, Awaitable, Callable
 from urllib.parse import parse_qs, quote_plus, unquote, urljoin, urlparse
@@ -50,6 +50,48 @@ _BROWSER_HEADERS = {
     ),
     "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
 }
+
+
+WEB_SEARCH_PRESET_MODELS: list[dict[str, str]] = [
+    {
+        "id": "deepseek-search",
+        "label": "DeepSeek 官方搜索 (/v1/tools/search · 推荐)",
+        "base_url": "https://api.deepseek.com/v1/tools/search",
+        "meta": "deepseek_search",
+    },
+    {
+        "id": "tavily-search",
+        "label": "Tavily Search API",
+        "base_url": "https://api.tavily.com/search",
+        "meta": "tavily",
+    },
+    {
+        "id": "searxng",
+        "label": "自建 SearXNG JSON 搜索",
+        "base_url": "http://searxng:8080/search",
+        "meta": "searxng",
+    },
+]
+
+
+def build_deepseek_search_url(base_url: str) -> str:
+    """Normalize DeepSeek official Search API URL to .../v1/tools/search."""
+    clean = (base_url or "https://api.deepseek.com/v1/tools/search").strip().rstrip("/")
+    if clean.endswith("/tools/search"):
+        return clean
+    if clean.endswith("/v1"):
+        return f"{clean}/tools/search"
+    return f"{clean}/v1/tools/search"
+
+
+def is_deepseek_search_provider(provider: Any) -> bool:
+    """Detect whether a configured ModelProvider targets DeepSeek's native /v1/tools/search API."""
+    proto = str(getattr(provider, "protocol", "") or "").strip().lower()
+    url = str(getattr(provider, "base_url", "") or "").strip().lower()
+    slot = str(getattr(provider, "slot", "") or "").strip().lower()
+    if proto == "deepseek_search":
+        return True
+    return "/tools/search" in url or (slot == "web_search" and "api.deepseek.com" in url)
 
 
 def needs_fast_web_search(text: str) -> bool:
@@ -327,16 +369,72 @@ class WebPerceptionService:
     def _format_search_items(items: list[dict[str, Any]], max_results: int = 5) -> str:
         lines: list[str] = []
         for idx, it in enumerate(items[:max_results], start=1):
+            if not isinstance(it, dict):
+                continue
             title = str(it.get("title") or "").strip()
-            snippet = str(it.get("content") or it.get("snippet") or "").strip()
+            snippet = str(it.get("summary") or it.get("content") or it.get("snippet") or "").strip()
             url = str(it.get("url") or "").strip()
+            date_str = str(it.get("date") or "").strip()
+            site_name = str(it.get("site_name") or "").strip()
             if not (title or snippet):
                 continue
-            row = f"{idx}. {title}: {snippet}" if snippet else f"{idx}. {title}"
+            meta_bits = [b for b in (site_name, date_str) if b]
+            meta_prefix = f"[{' · '.join(meta_bits)}] " if meta_bits else ""
+            row = f"{idx}. {meta_prefix}{title}: {snippet}" if snippet else f"{idx}. {meta_prefix}{title}"
             if url:
                 row += f" ({url})"
             lines.append(row)
         return "\n".join(lines)
+
+    @staticmethod
+    async def query_deepseek_search(
+        base_url: str,
+        api_key: str,
+        query: str,
+        *,
+        max_results: int = 5,
+        headers: dict[str, str] | None = None,
+        extra_body: dict[str, Any] | None = None,
+        timeout: float = 8.0,
+        http_client: httpx.AsyncClient | None = None,
+    ) -> list[dict[str, str]]:
+        """Call DeepSeek official Search API (POST /v1/tools/search) and normalize results."""
+        search_url = build_deepseek_search_url(base_url)
+        req_headers = {"Content-Type": "application/json", "Accept": "application/json"}
+        if headers:
+            req_headers.update(headers)
+        if api_key:
+            req_headers["Authorization"] = f"Bearer {api_key}"
+        clamped_max = max(1, min(10, int(max_results or 5)))
+        payload: dict[str, Any] = {"query": query, "max_results": clamped_max}
+        if isinstance(extra_body, dict):
+            payload.update(extra_body)
+        t_val = max(2.0, float(timeout or 8.0))
+        req_timeout = httpx.Timeout(t_val, connect=min(3.0, t_val))
+        if http_client is not None:
+            resp = await http_client.post(search_url, headers=req_headers, json=payload, timeout=req_timeout)
+            resp.raise_for_status()
+            data = resp.json()
+        else:
+            async with httpx.AsyncClient(timeout=req_timeout) as client:
+                resp = await client.post(search_url, headers=req_headers, json=payload)
+                resp.raise_for_status()
+                data = resp.json()
+        raw_items = data.get("results") or data.get("data") or []
+        results: list[dict[str, str]] = []
+        for r in raw_items[:clamped_max]:
+            if not isinstance(r, dict):
+                continue
+            results.append(
+                {
+                    "title": str(r.get("title") or "").strip(),
+                    "url": str(r.get("url") or "").strip(),
+                    "summary": str(r.get("summary") or r.get("content") or r.get("snippet") or "").strip(),
+                    "date": str(r.get("date") or "").strip(),
+                    "site_name": str(r.get("site_name") or "").strip(),
+                }
+            )
+        return results
 
     async def _query_searxng(
         self,
@@ -369,8 +467,9 @@ class WebPerceptionService:
     async def _free_web_search(self, query: str, max_results: int = 5) -> list[dict[str, str]]:
         """Zero-API-key built-in search fallback (Bing CN HTML -> DuckDuckGo HTML)."""
         encoded = quote_plus(query)
+        attempt_timeout = min(float(self.search_timeout_seconds), 4.5)
         async with httpx.AsyncClient(
-            timeout=httpx.Timeout(self.search_timeout_seconds, connect=3.0),
+            timeout=httpx.Timeout(attempt_timeout, connect=min(2.5, attempt_timeout)),
             follow_redirects=True,
             headers=_BROWSER_HEADERS,
         ) as client:
@@ -426,36 +525,66 @@ class WebPerceptionService:
                 headers.update({str(k): str(v) for k, v in extra["extra_headers"].items()})
             if api_key:
                 headers["Authorization"] = f"Bearer {api_key}"
+            req_max_results = max_results
+            if extra.get("max_results") is not None:
+                try:
+                    req_max_results = max(1, min(10, int(extra["max_results"])))
+                except (TypeError, ValueError):
+                    req_max_results = max_results
+            req_timeout = max(2.0, float(provider.timeout_seconds or self.search_timeout_seconds))
+            t0 = time.perf_counter()
             try:
-                is_get = (
-                    str(extra.get("method", "")).upper() == "GET"
-                    or "searx" in provider.name.lower()
-                    or "searx" in provider.base_url.lower()
-                    or (provider.base_url.rstrip("/").endswith("/search") and not api_key)
-                )
-                if is_get:
-                    items = await self._query_searxng(
+                if is_deepseek_search_provider(provider):
+                    items = await self.query_deepseek_search(
                         provider.base_url,
+                        api_key,
                         query,
-                        max_results=max_results,
+                        max_results=req_max_results,
                         headers=headers,
-                        timeout=float(provider.timeout_seconds),
+                        extra_body=extra.get("extra_body") if isinstance(extra.get("extra_body"), dict) else None,
+                        timeout=req_timeout,
                     )
                 else:
-                    async with httpx.AsyncClient(timeout=provider.timeout_seconds) as client:
-                        resp = await client.post(
+                    is_get = (
+                        str(extra.get("method", "")).upper() == "GET"
+                        or provider.protocol == "searxng"
+                        or "searx" in provider.name.lower()
+                        or "searx" in provider.base_url.lower()
+                        or (provider.base_url.rstrip("/").endswith("/search") and not api_key)
+                    )
+                    if is_get:
+                        items = await self._query_searxng(
                             provider.base_url,
+                            query,
+                            max_results=req_max_results,
                             headers=headers,
-                            json={"query": query, "max_results": max_results},
+                            timeout=req_timeout,
                         )
-                        resp.raise_for_status()
-                        data = resp.json()
-                        items = data.get("results") or data.get("data") or []
-                formatted = self._format_search_items(items, max_results=max_results)
+                    else:
+                        payload_body: dict[str, Any] = {"query": query, "max_results": req_max_results}
+                        if isinstance(extra.get("extra_body"), dict):
+                            payload_body.update(extra["extra_body"])
+                        async with httpx.AsyncClient(timeout=httpx.Timeout(req_timeout, connect=min(3.0, req_timeout))) as client:
+                            resp = await client.post(
+                                provider.base_url,
+                                headers=headers,
+                                json=payload_body,
+                            )
+                            resp.raise_for_status()
+                            data = resp.json()
+                            items = data.get("results") or data.get("data") or []
+                elapsed_ms = int((time.perf_counter() - t0) * 1000)
+                provider.last_health_status = "healthy"
+                provider.last_health_ms = elapsed_ms
+                provider.last_checked_at = datetime.now(timezone.utc)
+                formatted = self._format_search_items(items, max_results=req_max_results)
                 if formatted:
                     return formatted
             except Exception as exc:
-                logger.warning("Configured web_search provider '%s' failed for '%s': %s", provider.name, query, exc)
+                provider.last_health_status = "error"
+                provider.last_health_ms = int((time.perf_counter() - t0) * 1000)
+                provider.last_checked_at = datetime.now(timezone.utc)
+                logger.warning("Configured web_search provider '%s' failed for '%s': [%s] %s", provider.name, query, type(exc).__name__, exc)
 
         # Tier 2: Bundled / local SearXNG container (no API key required)
         if self.searxng_url:

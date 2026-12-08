@@ -521,10 +521,14 @@ class ModelHubService:
             },
             "should_chime_in": {
                 "type": "noul",
-                "instructions": "Would a brief witty reply or banter from the companion bot feel natural and non-intrusive here?",
+                "instructions": (
+                    "Would a brief witty reply or banter from the companion bot feel natural and non-intrusive here? "
+                    "Return false for isolated contextless fragments (like '不到啊'/'不知道') with no clear referent in recent chat, "
+                    "and true when the same member who just interacted with the bot sends a direct emotional/second-person follow-up (like '因为我想你了')."
+                ),
                 "criteria": {
                     "true": "A short, natural reply or banter from the bot fits the moment well.",
-                    "false": "The bot should stay quiet because members are talking to each other or chiming in would feel awkward.",
+                    "false": "The bot should stay quiet because members are talking to each other, the message is a contextless fragment, or chiming in would feel awkward.",
                 },
             },
             "intent_mode": {
@@ -562,7 +566,7 @@ class ModelHubService:
                     messages = [
                         {
                             "role": "system",
-                            "content": '你是群聊归属门卫。务必结合最近几条群聊上下文判断最新消息里的“你”是在对刚发言的群友说话(other_user)还是对机器人说话(bot/group_open)。若明显是群友间互聊，必须判 target="other_user" 且 score<=0.2。仅输出 JSON：{"target":"bot|other_user|third_person_about_bot|group_open","score":0.0-1.0,"intent_mode":"casual_chat|comment_content|roast_person|serious_advice","reason":"简短原因"}（发图/引用内容求评价选comment_content，明确评某人/评群友才选roast_person）',
+                            "content": '你是群聊归属门卫。务必结合最近几条群聊上下文判断最新消息里的“你”是在对刚发言的群友说话(other_user)还是对机器人说话(bot/group_open)。若明显是群友间互聊，必须判 target="other_user" 且 score<=0.2；若群聊沉寂已久且最新消息是缺乏上下文指代的孤立极短残句（如“不到啊”“差不多”），判 score<=0.25；若同一群友刚和机器人互动完并紧接发出带“你”的承接/情感句（如“因为我想你了”），判 target="bot" 且给高分。仅输出 JSON：{"target":"bot|other_user|third_person_about_bot|group_open","score":0.0-1.0,"intent_mode":"casual_chat|comment_content|roast_person|serious_advice","reason":"简短原因"}（发图/引用内容求评价选comment_content，明确评某人/评群友才选roast_person）',
                         },
                         {"role": "user", "content": state_text},
                     ]
@@ -781,6 +785,66 @@ class ModelHubService:
                     http_client=self._http_client,
                 )
                 reply = f"tts_ready({provider.model_name}, {dur:.1f}s, {len(audio_bytes)}B)"
+            elif provider.slot == "web_search" or provider.protocol in ("deepseek_search", "tavily", "searxng"):
+                from app.core.web_perception_service import WebPerceptionService, is_deepseek_search_provider
+
+                extra = provider.extra_config or {}
+                req_headers = {"Content-Type": "application/json"}
+                if isinstance(extra.get("extra_headers"), dict):
+                    req_headers.update({str(k): str(v) for k, v in extra["extra_headers"].items()})
+                if api_key:
+                    req_headers["Authorization"] = f"Bearer {api_key}"
+                probe_timeout = min(10.0, max(2.0, float(provider.timeout_seconds or 10)))
+                if is_deepseek_search_provider(provider):
+                    items = await WebPerceptionService.query_deepseek_search(
+                        provider.base_url,
+                        api_key,
+                        "DeepSeek",
+                        max_results=1,
+                        headers=req_headers,
+                        extra_body=extra.get("extra_body") if isinstance(extra.get("extra_body"), dict) else None,
+                        timeout=probe_timeout,
+                        http_client=self._http_client,
+                    )
+                elif (
+                    str(extra.get("method", "")).upper() == "GET"
+                    or provider.protocol == "searxng"
+                    or "searx" in provider.name.lower()
+                    or "searx" in provider.base_url.lower()
+                ):
+                    s_url = (
+                        provider.base_url
+                        if provider.base_url.rstrip("/").endswith("/search")
+                        else f"{provider.base_url.rstrip('/')}/search"
+                    )
+                    resp = await self._http_client.get(
+                        s_url,
+                        params={"q": "DeepSeek", "format": "json", "language": "zh-CN"},
+                        headers=req_headers,
+                        timeout=probe_timeout,
+                    )
+                    resp.raise_for_status()
+                    data = resp.json()
+                    items = data.get("results") or data.get("data") or []
+                else:
+                    payload_search: dict[str, Any] = {"query": "DeepSeek", "max_results": 1}
+                    if isinstance(extra.get("extra_body"), dict):
+                        payload_search.update(extra["extra_body"])
+                    resp = await self._http_client.post(
+                        provider.base_url,
+                        headers=req_headers,
+                        json=payload_search,
+                        timeout=probe_timeout,
+                    )
+                    resp.raise_for_status()
+                    data = resp.json()
+                    items = data.get("results") or data.get("data") or []
+                first_title = (
+                    str((items[0] or {}).get("title") or "").strip()[:36]
+                    if items and isinstance(items[0], dict)
+                    else ""
+                )
+                reply = f"search_ready({len(items)} results{': ' + first_title if first_title else ''})"
             elif self._http_caller is not None:
                 res = await self._http_caller(provider, api_key, [{"role": "user", "content": "ping"}], 0.0, 16)
                 reply = res.get("choices", [{}])[0].get("message", {}).get("content", "ok")
@@ -868,6 +932,16 @@ class ModelHubService:
                 "source": "preset",
                 "message": "豆包语音合成 3.0（doubao-seed-tts-3.0）请使用 https://voice.cn-beijing.volces.com/api/v3/text-to-speech 与 multi_*_v3_uranus_bigtts 音色；下方已列出官方推荐音色（声音复刻可填 S_ 开头音色 ID）",
                 "models": DOUBAO_TTS_PRESET_VOICES,
+            }
+
+        if slot == "web_search" or protocol in ("deepseek_search", "tavily", "searxng"):
+            from app.core.web_perception_service import WEB_SEARCH_PRESET_MODELS
+
+            return {
+                "ok": True,
+                "source": "preset",
+                "message": "推荐使用 DeepSeek 官方搜索（POST https://api.deepseek.com/v1/tools/search，协议选 deepseek_search），填写 DeepSeek API Key 即可热生效",
+                "models": WEB_SEARCH_PRESET_MODELS,
             }
 
         models_url = url

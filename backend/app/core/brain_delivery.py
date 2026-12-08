@@ -158,6 +158,16 @@ class BrainDeliveryMixin:
                 session=session, envelope=envelope, persona=persona, request_id=request_id,
                 target_id=target_id, sent_items=record_items or sent_items[:1], should_quote=False,
             )
+            if envelope.scene == "group" and envelope.group_id is not None:
+                await self.store.record_user_attention(
+                    envelope.group_id,
+                    envelope.sender_qq,
+                    ttl_seconds=int(self.gatekeeper.attention_decay_seconds) + 20,
+                )
+                await self.store.record_group_bot_activity(
+                    envelope.group_id,
+                    ttl_seconds=max(180, int(self.gatekeeper.group_topic_warmth_seconds) + 30),
+                )
         return tts_res, sent_items, last_out
 
     async def _finalize_reply_delivery(
@@ -185,6 +195,7 @@ class BrainDeliveryMixin:
         sent_bubbles: list[str] = []
         sent_bubble_records: list[tuple[str, str | None]] = []
         cancelled_stale = False
+        has_promised_followup = bool(filler_delivery) or bool(search_queries)
 
         for idx, bubble in enumerate(bubbles):
             if generation_id is not None and group_id is not None:
@@ -195,12 +206,16 @@ class BrainDeliveryMixin:
                     delay = self._compute_bubble_delay(bubble)
                     if delay > 0.0:
                         await asyncio.sleep(delay)
-                if self._group_generations.get(group_id) != generation_id:
-                    cancelled_stale = True
-                    break
                 if await self.store.is_recalled(envelope.message_id):
                     cancelled_stale = True
                     break
+                if self._group_generations.get(group_id) != generation_id:
+                    if has_promised_followup or (decision.action == "direct_pass" and idx == 0):
+                        if idx == 0 and envelope.scene == "group":
+                            should_quote = True
+                    else:
+                        cancelled_stale = True
+                        break
 
             reply_id = envelope.message_id if (idx == 0 and should_quote) else None
             delivery = await self.adapter.send_message(
@@ -308,6 +323,11 @@ class BrainDeliveryMixin:
                 should_quote=should_quote,
             )
             if envelope.scene == "group" and envelope.group_id is not None:
+                await self.store.record_user_attention(
+                    envelope.group_id,
+                    envelope.sender_qq,
+                    ttl_seconds=int(self.gatekeeper.attention_decay_seconds) + 20,
+                )
                 await self.store.record_group_bot_activity(
                     envelope.group_id,
                     ttl_seconds=max(180, int(self.gatekeeper.group_topic_warmth_seconds) + 30),

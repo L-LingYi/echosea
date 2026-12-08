@@ -33,7 +33,7 @@ WEB_SEARCH_TOOLS: list[dict[str, Any]] = [
             "name": "web_search",
             "description": (
                 "搜索互联网获取最新消息、热梗科普、实时数据或你不确定的事实。"
-                "日常闲聊或已有常识即可回答的问题不要调用。"
+                "日常闲聊或已有常识即可回答的问题不要调用；一般发起 1 次精准关键词搜索即可，最多不超过 2 次，避免重复拆词多次抓取。"
             ),
             "parameters": {
                 "type": "object",
@@ -75,10 +75,16 @@ class SearchOrchestrator:
         model_hub: ModelHubService,
         web_perception: WebPerceptionService | None,
         timezone_name: str = "Asia/Shanghai",
+        max_search_calls: int = 2,
+        max_total_tool_calls: int = 3,
+        search_budget_seconds: float = 10.0,
     ) -> None:
         self.model_hub = model_hub
         self.web_perception = web_perception
         self.timezone_name = timezone_name
+        self.max_search_calls = max(1, int(max_search_calls))
+        self.max_total_tool_calls = max(self.max_search_calls, int(max_total_tool_calls))
+        self.search_budget_seconds = max(3.0, float(search_budget_seconds))
 
     def active_search_tools(self) -> list[dict[str, Any]] | None:
         if self.web_perception is None:
@@ -131,31 +137,47 @@ class SearchOrchestrator:
         current = initial_completion
         queries: list[str] = []
         collected_snippets: list[str] = []
+        query_cache: dict[str, str] = {}
+        search_call_count = 0
+        total_tool_calls = 0
         t_search = time.perf_counter()
 
         for round_idx in range(2):
             if not current.tool_calls or self.web_perception is None:
                 break
+            round_calls = list(current.tool_calls[:2])
             assistant_msg = dict(current.raw_message) if current.raw_message else {}
             assistant_msg.setdefault("role", "assistant")
             assistant_msg.setdefault("content", current.content or None)
-            assistant_msg["tool_calls"] = current.tool_calls
+            assistant_msg["tool_calls"] = round_calls
             search_messages.append(assistant_msg)
 
-            for tc_idx, tc in enumerate(current.tool_calls[:3]):
+            for tc_idx, tc in enumerate(round_calls):
                 fn = tc.get("function") or {}
                 fn_name = str(fn.get("name") or "")
                 args = self.parse_tool_args(fn.get("arguments"))
                 tc_id = str(tc.get("id") or f"call_{round_idx}_{tc_idx}")
 
-                if fn_name == "web_search":
+                if total_tool_calls >= self.max_total_tool_calls:
+                    tool_output = "已达到本轮联网工具调用上限，请基于已有检索结果直接自然总结回答。"
+                elif fn_name == "web_search":
                     q = str(args.get("query") or envelope.raw_text).strip()
-                    queries.append(q)
-                    res = await self.web_perception.fast_search(session, q)
-                    tool_output = res or "未找到相关公开搜索结果，请如实告知没查到确切信息，不要编造。"
+                    norm_q = re.sub(r"\s+", " ", q).lower()
+                    if norm_q in query_cache:
+                        tool_output = query_cache[norm_q]
+                    elif search_call_count >= self.max_search_calls:
+                        tool_output = "已达到本轮搜索次数上限，请基于已有搜索结果直接自然总结回答。"
+                    else:
+                        queries.append(q)
+                        search_call_count += 1
+                        total_tool_calls += 1
+                        res = await self.web_perception.fast_search(session, q)
+                        tool_output = res or "未找到相关公开搜索结果，请如实告知没查到确切信息，不要编造。"
+                        query_cache[norm_q] = tool_output
                 elif fn_name == "fetch_webpage":
                     url = str(args.get("url") or "").strip()
                     queries.append(url)
+                    total_tool_calls += 1
                     tool_output = await self.web_perception.fetch_webpage(url)
                 else:
                     tool_output = f"未知工具: {fn_name}"
@@ -171,7 +193,14 @@ class SearchOrchestrator:
                     }
                 )
 
-            next_tools = self.active_search_tools() if round_idx == 0 else None
+            elapsed_search_s = time.perf_counter() - t_search
+            can_follow_up = (
+                round_idx == 0
+                and search_call_count < self.max_search_calls
+                and total_tool_calls < self.max_total_tool_calls
+                and elapsed_search_s < (self.search_budget_seconds * 0.6)
+            )
+            next_tools = self.active_search_tools() if can_follow_up else None
             try:
                 current = await self.model_hub.chat_complete(
                     session=session,
@@ -184,6 +213,7 @@ class SearchOrchestrator:
                     request_id=request_id,
                     session_scope=search_session_scope,
                     tools=next_tools,
+                    disable_thinking=True,
                 )
             except Exception as exc:
                 logger.warning(
@@ -211,6 +241,7 @@ class SearchOrchestrator:
                     source="production",
                     request_id=request_id,
                     session_scope=search_session_scope,
+                    disable_thinking=True,
                 )
                 break
 

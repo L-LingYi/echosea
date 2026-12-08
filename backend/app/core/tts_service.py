@@ -319,8 +319,48 @@ _RECITE_IMPERATIVE_RE = re.compile(
 _QUOTE_STYLE_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"用([^，,。！!？?]{1,14}?)(?:的)?(?:语气|口吻|声线|感觉)"), ""),
     (re.compile(r"(?:带点|带着|带)([^，,。！!？?]{1,12}?)(?:的)?(?:语气|感觉|地|的)?(?:念|读|朗读|朗诵)"), ""),
+    (re.compile(r"(粤语|广东话|四川话|东北话|上海话|台湾腔|港普|闽南语|河南话|陕西话|山东话|方言)"), ""),
     (re.compile(r"(有感情|深情|温柔|轻柔|轻声|悄悄|小声|耳语|委屈|难过|伤心|悲伤|开心|轻快|俏皮|调侃|偷笑|傲娇|生气|气鼓鼓|慵懒|犯困|慢悠悠|放慢|豪迈|激昂|铿锵|热血|燃|搞笑|搞怪|阴阳怪气|冷酷|御姐|撒娇|害羞)"), ""),
 ]
+
+_DIALECT_OR_LANG_GROUP = r"粤语|广东话|四川话|东北话|上海话|台湾腔|港普|闽南语|河南话|陕西话|山东话|方言|日语|日文|英语|英文|韩语"
+_DIALECT_EXPLICIT_RE = re.compile(
+    rf"(?:用|拿)({_DIALECT_OR_LANG_GROUP})(?:来|再)?(?:说|讲|念|读|复述|配音|翻|翻译)(?:一下|一遍|一句|个)?(?:\s*[，,：:、\s]\s*|[「“\"'])?(.+)"
+)
+_DIALECT_SHORTHAND_RE = re.compile(
+    r"^(?:(?:小呆呆|呆呆|小呆|再|来个|换)\s*[,，：:\s]*)?"
+    r"(粤语|广东话|四川话|东北话|上海话|台湾腔|港普|闽南语|河南话|陕西话|山东话)(?:说|讲|版)?\s*[，,：:、]\s*(.+)$"
+)
+_DIALECT_NEG_PREFIX_RE = re.compile(
+    rf"(?:别|不要|不用|不会|没|干嘛|为啥|为什么|怎么|是不是|能不能|会不会|刚|刚才|之前|已经).{{0,6}}(?:用|拿)?(?:{_DIALECT_OR_LANG_GROUP})"
+)
+_DIALECT_META_TAIL_RE = re.compile(
+    r"^(?:吗|呢|呀|吧|话|话吗|什么|啥|过|了|太难|好难|听不懂|怎么学|是什么|啥意思|好听|不好听|真难)"
+)
+
+
+def extract_dialect_recite_request(text: str) -> tuple[str, str] | None:
+    """Detect explicit dialect/language line-recite requests like '用粤语说，我来跟你玩' or '粤语，我来跟你玩'."""
+    raw = (text or "").strip()
+    if not raw:
+        return None
+    cleaned = re.sub(r"^@\S+\s*", "", raw).strip()
+    if not cleaned or _DIALECT_NEG_PREFIX_RE.search(cleaned):
+        return None
+    for pat in (_DIALECT_EXPLICIT_RE, _DIALECT_SHORTHAND_RE):
+        m = pat.search(cleaned)
+        if not m:
+            continue
+        dialect = (m.group(1) or "").strip()
+        phrase = (m.group(2) or "").strip().strip("「」“”\"' ")
+        if not dialect or len(phrase) < 2:
+            continue
+        if _DIALECT_META_TAIL_RE.search(phrase):
+            continue
+        if phrase.endswith(("吗", "吗？", "吗?")) and not any(q in cleaned for q in ("，", ",", "：", ":", "「", "“", '"')):
+            continue
+        return dialect, phrase
+    return None
 
 
 def extract_quote_voice_style(instruction: str) -> str | None:
@@ -353,6 +393,7 @@ def detect_voice_intent(text: str, has_reply_quote: bool = False) -> str:
         any(k in t for k in ANSWER_VOICE_KEYWORDS)
         or _VOICE_REQUEST_RE.search(t)
         or _RECITE_IMPERATIVE_RE.search(scrubbed)
+        or extract_dialect_recite_request(t) is not None
     ):
         return "answer_voice"
     return "default"
@@ -403,6 +444,8 @@ def resolve_v3_context_text(style_tag: str | None, emotion: str = "neutral") -> 
                 return tag
             return f"{tag}，注意自然呼吸与停顿，不要播音腔"
         v1 = resolve_v1_emotion(tag, fallback="neutral")
+        if any(k in tag for k in ("粤语", "广东话", "四川话", "东北话", "上海话", "台湾腔", "港普", "闽南语", "河南话", "陕西话", "山东话", "方言")):
+            return f"用自然地道的「{tag}」口音演绎说出来，语调鲜活自然、带真实气口，不要播音腔"
         if any(k in tag for k in ("豪迈", "激昂", "铿锵", "慷慨", "磅礴", "豪放", "昂扬", "抑扬顿挫")):
             return f"用「{tag}」的语气演绎，抑扬顿挫、重音饱满、句间气口自然停顿"
         if v1 in ("sleepy", "relaxed") or any(k in tag for k in ("轻柔", "温柔", "放缓", "放慢", "轻声", "低语", "耳语", "呢喃")):

@@ -28,7 +28,7 @@ from app.core.brain_feedback import BrainFeedbackMixin
 from app.core.brain_media import BrainMediaMixin
 from app.core.event_bus import PluginEventBus
 from app.core.expression_service import ExpressionBankService
-from app.core.gatekeeper import GatekeeperService, is_short_filler
+from app.core.gatekeeper import GatekeeperService, is_pure_face_only, is_short_filler
 from app.core.identity_service import IdentityService
 from app.core.memory_service import MemoryService
 from app.core.model_hub import ModelHubService
@@ -501,7 +501,12 @@ class CompanionPipeline(BrainDeliveryMixin, BrainMediaMixin, BrainFeedbackMixin)
         request_id: str | None = None,
     ) -> dict[str, Any]:
         if envelope.scene == "group" and envelope.group_id is not None:
-            my_gen = self._next_group_generation(envelope.group_id)
+            bot_mentioned_pre = bool(envelope.self_qq and envelope.self_qq in envelope.mentioned_qqs)
+            replied_to_bot_pre = bool(envelope.self_qq and envelope.quoted_sender_qq == envelope.self_qq)
+            if is_pure_face_only(envelope.raw_text, envelope.media_meta) and not bot_mentioned_pre and not replied_to_bot_pre:
+                my_gen = self._group_generations.get(envelope.group_id, 0)
+            else:
+                my_gen = self._next_group_generation(envelope.group_id)
             async with self._get_group_lock(envelope.group_id):
                 res = await self._process_envelope_locked(
                     session,
@@ -1422,6 +1427,29 @@ class CompanionPipeline(BrainDeliveryMixin, BrainMediaMixin, BrainFeedbackMixin)
             except Exception as exc:
                 logger.debug("Appraisal state update skipped: %s", exc)
         text_without_tags, sticker_tags = extract_sticker_tags(reply_without_appraisal)
+        if decision.action == "soft_entry" and not filler_delivery:
+            raw_opt = (text_without_tags or "").strip()
+            is_explicit_silent = bool(
+                re.fullmatch(r"[\[\【(（]?\s*(?:SILENT|SKIP|跳过|静默|不回复)\s*[\]\】)）]?", raw_opt, re.IGNORECASE)
+            )
+            is_lost_context_chime = bool(
+                re.search(r"(?:在接哪句|一下没跟上|没跟上你的话|没看懂你在说啥|没听懂你在接哪句|不知道你在接哪句)", raw_opt)
+            )
+            if is_explicit_silent or is_lost_context_chime:
+                await self._trace(
+                    session,
+                    request_id,
+                    envelope.scene,
+                    envelope.group_id,
+                    "main_brain",
+                    "soft_entry_self_silent",
+                    meta={"reason": "explicit_silent" if is_explicit_silent else "lost_context_guard"},
+                )
+                return {
+                    "handled": "soft_entry_self_silent",
+                    "request_id": request_id,
+                    "decision": decision.model_dump(),
+                }
         llm_requested_voice = False
         if voice_intent == "default" and (decision.action == "direct_pass" or (decision.action == "soft_entry" and decision.target == "bot")) and self.tts_service is not None:
             m_tts = _TTS_TAG_BLOCK_RE.search(text_without_tags or "")

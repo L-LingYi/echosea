@@ -103,6 +103,45 @@ def is_short_filler(text: str, *, has_media: bool = False, has_link: bool = Fals
     return False
 
 
+_CONTEXTLESS_SHORT_FRAGMENT_RE = re.compile(
+    r"^(?:不到|不道|我不道|不知道|不晓得|没呀|没有|没啊|没呢|不是吧|对啊|是啊|行吧|算了|还好|还行|一般吧|"
+    r"差不多|应该吧|可能吧|好像吧|那行|那好|就这样|先这样|没事|没啥|随便|都可以|无所谓|看情况|不好说|说不清|"
+    r"难说|不至于|未必|不一定|我也|我不|也没|都没|还不)[啊呀吧呢嘛咯哦啦哈~～!！.。]*$"
+)
+_DIRECT_SECOND_PERSON_FOLLOWUP_RE = re.compile(
+    r"(?:想你|爱你|喜欢你|怪你|哄你|陪你|找你|问你|给你|对你|跟你|信你|看你|等[着]?你|听你|"
+    r"因为.{0,8}你|所以.{0,8}你|可是.{0,8}你|但是.{0,8}你|那你|就你|你不|你在|你是|你怎么|你咋|你呢|你说你|你刚才|你刚说)"
+)
+
+
+def is_contextless_short_fragment(
+    text: str,
+    *,
+    has_media: bool = False,
+    has_link: bool = False,
+    has_quote: bool = False,
+) -> bool:
+    """Detect isolated ultra-short elliptical fragments (e.g. '不到啊') lacking context in a cold group."""
+    if has_media or has_link or has_quote:
+        return False
+    clean = (text or "").strip()
+    if not clean or len(clean) > 6:
+        return False
+    if any(ch in clean for ch in ("?", "？")):
+        return False
+    return bool(_CONTEXTLESS_SHORT_FRAGMENT_RE.match(clean))
+
+
+def is_direct_second_person_followup(text: str) -> bool:
+    """Detect direct second-person emotional or continuation replies (e.g. '因为我想你了') right after bot interaction."""
+    clean = (text or "").strip()
+    if not clean or "你" not in clean:
+        return False
+    if any(cue in clean for cue in GOODBYE_CUES):
+        return False
+    return bool(_DIRECT_SECOND_PERSON_FOLLOWUP_RE.search(clean))
+
+
 GOODBYE_CUES = ("没事了", "好了", "退下", "拜拜", "先忙了", "不用了", "闭嘴", "行了")
 
 LISTENING_HOLD_CUES = (
@@ -533,6 +572,11 @@ class GatekeeperService:
                         or float(last_human.get("ts", 0.0)) > float(attention_meta.get("ts", 0.0))
                     )
                 )
+                direct_2p_followup = (
+                    not interrupted_by_other
+                    and not is_short_filler(text, has_media=has_media_image, has_link=has_link)
+                    and is_direct_second_person_followup(text)
+                )
                 if interrupted_by_other:
                     if last_human.get("has_hook"):
                         # Third party asked a question, sent an image, or replied to someone -> revoke hot discount
@@ -541,10 +585,14 @@ class GatekeeperService:
                     else:
                         eff_threshold = min(base_thr, round(eff_threshold + 0.25, 3))
                         base = 0.45
+                elif direct_2p_followup:
+                    # Recent same-speaker direct second-person emotional/continuation line (e.g. "因为我想你了")
+                    eff_threshold = min(eff_threshold, max(0.35, round(eff_threshold - 0.12, 3)), 0.44)
+                    base = max(base, 0.68)
 
                 decision = await self._evaluate_soft_entry(
                     envelope=envelope,
-                    target="bot" if (attention_age <= self.attention_hot_seconds and not interrupted_by_other) else "group_open",
+                    target="bot" if ((attention_age <= self.attention_hot_seconds or direct_2p_followup) and not interrupted_by_other) else "group_open",
                     base_score=base,
                     llm_scorer=llm_scorer,
                     threshold_override=eff_threshold,
@@ -578,16 +626,34 @@ class GatekeeperService:
 
         open_base_score = 0.35
         open_thr = warmth_threshold
+        open_target = "group_open"
         has_link = ("http://" in text) or ("https://" in text)
+        has_quote_flag = bool(envelope.reply_to_msg_id or envelope.expanded_reply_text)
+        last_human_is_other = bool(last_human and int(last_human.get("qq", 0)) != envelope.sender_qq)
         if is_short_filler(text, has_media=has_media_image, has_link=has_link):
             base_thr_val = self.soft_entry_threshold if soft_entry_threshold is None else soft_entry_threshold
             open_thr = max(base_thr_val, 0.86)
             open_base_score = 0.20
+        elif group_warmth_age is None and is_contextless_short_fragment(
+            text, has_media=has_media_image, has_link=has_link, has_quote=has_quote_flag
+        ):
+            base_thr_val = self.soft_entry_threshold if soft_entry_threshold is None else soft_entry_threshold
+            open_thr = max(base_thr_val, 0.85)
+            open_base_score = 0.22
+        elif (
+            group_warmth_age is not None
+            and warmth_threshold is not None
+            and not last_human_is_other
+            and is_direct_second_person_followup(text)
+        ):
+            open_thr = min(0.45, max(0.40, round(warmth_threshold - 0.18, 3)))
+            open_base_score = 0.62
+            open_target = "bot"
 
         # Open group message -> evaluate soft-entry with strict air-guardrail
         return await self._evaluate_soft_entry(
             envelope=envelope,
-            target="group_open",
+            target=open_target,
             base_score=open_base_score,
             llm_scorer=llm_scorer,
             threshold_override=open_thr,

@@ -6,6 +6,7 @@ Zero spammy morning broadcasts.
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import logging
 import re
@@ -741,13 +742,60 @@ class ProactiveOutreachService:
         """Delegate to MemoryService.get_due_inline_followups for due/ready inline check-ins."""
         return await MemoryService.get_due_inline_followups(session, sender_qq, scene, now_utc=now_utc)
 
+    _PROACTIVE_BOUNDARY_RE = re.compile(
+        r"(?:被窝|赖床|钻进被|伸出被|从兜里掏|手指头.{0,8}(?:冷|冻|伸|掏|僵)|"
+        r"冻得.{0,8}(?:手|脚|僵|不想动)|嗓子疼|我去睡觉|先睡了|睡午觉|补觉)"
+    )
+    _COLD_WEATHER_TROPE_CUES = ("冷天", "降温", "冻得", "好冷", "太冷", "手指头", "被窝", "兜里", "热乎")
+
+    @classmethod
+    def is_proactive_boundary_violation(cls, text: str) -> bool:
+        """Reject human-physiology/sleep clichés (e.g. cold fingers / staying under blanket) that violate persona."""
+        return bool(cls._PROACTIVE_BOUNDARY_RE.search((text or "").strip()))
+
+    @classmethod
+    def _extract_char_bigrams(cls, text: str) -> set[str]:
+        clean = re.sub(r"[^\u4e00-\u9fffA-Za-z0-9]+", "", (text or "").lower())
+        if len(clean) < 2:
+            return {clean} if clean else set()
+        return {clean[i : i + 2] for i in range(len(clean) - 1)}
+
+    @classmethod
+    def is_proactive_duplicate(
+        cls,
+        candidate: str,
+        recent_texts: list[str],
+        threshold: float = 0.32,
+    ) -> bool:
+        """Detect cross-group / same-group topic or phrasing duplication over recent proactive bubbles."""
+        cand = (candidate or "").strip()
+        if not cand or not recent_texts:
+            return False
+        cand_bg = cls._extract_char_bigrams(cand)
+        cand_cold_hits = sum(1 for c in cls._COLD_WEATHER_TROPE_CUES if c in cand)
+        for prev in recent_texts:
+            prev_clean = (prev or "").strip()
+            if not prev_clean:
+                continue
+            if cand == prev_clean:
+                return True
+            prev_bg = cls._extract_char_bigrams(prev_clean)
+            if cand_bg and prev_bg:
+                shared = len(cand_bg & prev_bg)
+                ratio = shared / max(1, min(len(cand_bg), len(prev_bg)))
+                if shared >= 3 and ratio >= threshold:
+                    return True
+            if cand_cold_hits >= 2 and sum(1 for c in cls._COLD_WEATHER_TROPE_CUES if c in prev_clean) >= 2:
+                return True
+        return False
+
     async def run_cold_group_bubbles(
         self,
         session: AsyncSession,
         now_utc: datetime | None = None,
         min_silence_seconds: float = 14400.0,
     ) -> int:
-        """Send at most 1/day casual topic bubble in a long-silent group if today's briefing matches group interests."""
+        """Send at most 1/day casual topic bubble in a long-silent group with cross-group dedup & persona boundaries."""
         if not self.enabled:
             return 0
         now = now_utc or datetime.now(timezone.utc)
@@ -770,6 +818,21 @@ class ProactiveOutreachService:
                 .group_by(ChatMessage.group_id)
             )
         ).all()
+
+        recent_history_key = "proactive:cold:recent_history"
+        raw_history = await self.store.get_json(recent_history_key)
+        history_cutoff_ts = now.timestamp() - 48 * 3600
+        recent_history: list[dict[str, Any]] = [
+            item
+            for item in (raw_history if isinstance(raw_history, list) else [])
+            if isinstance(item, dict) and float(item.get("ts") or 0.0) >= history_cutoff_ts
+        ][-12:]
+        used_titles: set[str] = {
+            str(it.get("title") or "").strip().lower() for it in recent_history if str(it.get("title") or "").strip()
+        }
+        recent_texts: list[str] = [
+            str(it.get("text") or "").strip() for it in recent_history if str(it.get("text") or "").strip()
+        ]
 
         today_str = local_dt.date().isoformat()
         sent = 0
@@ -806,10 +869,13 @@ class ProactiveOutreachService:
             best_score = 0.0
             if topic_tokens:
                 for item in briefing.source_items:
-                    title = str(item.get("title") or "").lower()
-                    hits = sum(1 for tok in topic_tokens if tok in title)
+                    title_raw = str(item.get("title") or "")
+                    title_low = title_raw.lower()
+                    hits = sum(1 for tok in topic_tokens if tok in title_low)
                     if hits > 0:
                         score = min(1.0, 0.45 + 0.25 * (hits - 1))
+                        if title_low.strip() in used_titles:
+                            score -= 0.25
                         if score > best_score:
                             best_score = score
                             best_item = item
@@ -834,49 +900,89 @@ class ProactiveOutreachService:
                         return cut[:pos].rstrip("，：: -—")
                 return cut.rstrip("，：: -—")
 
+            used_title = ""
             if best_item is not None and best_score >= 0.45:
                 title = _clean_headline(str(best_item.get("title") or ""), max_len=48)
+                used_title = title
                 prompt_hint = f"新闻标题：{title}"
                 fallback_bubble = f"刚刷到个有意思的，{title}，你们有关注这茬没"
-            elif recent_amb_topic:
+            elif recent_amb_topic and recent_amb_topic.lower() not in used_titles:
                 title = _clean_headline(recent_amb_topic, max_len=32)
+                used_title = title
                 prompt_hint = f"群里前阵子聊过的话题：{title}（自然顺着带一句或问下进展，带点熟络轻撩感）"
                 fallback_bubble = f"对了，之前聊的{title}后来咋样了"
             elif briefing.source_items:
-                title = _clean_headline(str(briefing.source_items[0].get("title") or ""), max_len=44)
+                picked_item = next(
+                    (
+                        it
+                        for it in briefing.source_items
+                        if _clean_headline(str(it.get("title") or ""), max_len=44).lower() not in used_titles
+                    ),
+                    briefing.source_items[0],
+                )
+                title = _clean_headline(str(picked_item.get("title") or ""), max_len=44)
                 if not title:
                     continue
+                used_title = title
                 prompt_hint = f"今日热榜新闻：{title}"
                 fallback_bubble = f"刚刷到「{title}」，有点意思"
             else:
                 continue
 
+            recent_avoid_block = ""
+            if recent_texts:
+                avoid_lines = "\n".join(f"- {t[:60]}" for t in recent_texts[-5:])
+                recent_avoid_block = f"\n近期在各群已发过的话题/句式（严禁撞题、复用相同开头或关键词）：\n{avoid_lines}"
+
+            sys_prompt = (
+                "你是小呆呆，群里安静了一阵，你随口抛个轻松话题搭话。"
+                "要求：用 1 句 10-28 字自然中文口语吐槽或搭话，贴近具体新闻/兴趣或大家聊过的梗，"
+                "禁止用「群里安静半天了」「你们都在摸鱼吗」「早安/大家在干嘛」等模板腔，"
+                "严禁编造怕冷冻手、赖在被窝、手指头伸不出兜/被窝、困了去睡觉或嗓子疼等人类生理套话，"
+                "禁止原封不动照搬新闻标题或夹杂英文词，也绝不要和近期发过的话题撞词。"
+            )
+            user_prompt = f"当前时间：{format_current_time_anchor(local_dt, self.timezone_name)}\n{prompt_hint}{recent_avoid_block}"
+
             bubble = ""
             if self.model_hub is not None:
                 try:
-                    comp = await self.model_hub.chat_complete(
-                        session=session,
-                        slot="main_brain",
-                        messages=[
-                            {
-                                "role": "system",
-                                "content": (
-                                    "你是小呆呆，群里安静了一阵，你随口抛个轻松话题搭话。"
-                                    "要求：用 1 句 10-28 字自然中文口语吐槽或搭话，贴近日常生活或大家聊过的梗，"
-                                    "禁止用「群里安静半天了」「你们都在摸鱼吗」「早安/大家在干嘛」等模板腔，"
-                                    "禁止原封不动照搬新闻标题或夹杂英文词。"
-                                ),
-                            },
-                            {"role": "user", "content": f"当前时间：{format_current_time_anchor(local_dt, self.timezone_name)}\n{prompt_hint}"},
-                        ],
-                        temperature=0.95,
-                        max_tokens=180,
-                        source="production",
-                        disable_thinking=True,
-                    )
-                    cand = (comp.content or "").strip()
-                    if cand and len(cand) <= 70:
-                        bubble = cand
+                    msgs = [
+                        {"role": "system", "content": sys_prompt},
+                        {"role": "user", "content": user_prompt},
+                    ]
+                    for attempt in range(2):
+                        comp = await self.model_hub.chat_complete(
+                            session=session,
+                            slot="main_brain",
+                            messages=msgs,
+                            temperature=0.95,
+                            max_tokens=180,
+                            source="production",
+                            disable_thinking=True,
+                        )
+                        cand = (comp.content or "").strip()
+                        if not cand or len(cand) > 70:
+                            bubble = ""
+                            break
+                        bad_boundary = self.is_proactive_boundary_violation(cand)
+                        bad_dup = self.is_proactive_duplicate(cand, recent_texts)
+                        if not bad_boundary and not bad_dup:
+                            bubble = cand
+                            break
+                        if attempt == 0:
+                            msgs = [
+                                *msgs,
+                                {"role": "assistant", "content": cand},
+                                {
+                                    "role": "user",
+                                    "content": (
+                                        "刚才这句与近期发过的内容撞词，或带了拟人怕冷/被窝/睡觉套话。"
+                                        "请彻底换一个全新话题角度重写 1 句 10-28 字自然口语，直接输出正文。"
+                                    ),
+                                },
+                            ]
+                        else:
+                            bubble = ""
                 except RuntimeError as exc:
                     if "No enabled model provider" in str(exc):
                         bubble = fallback_bubble
@@ -887,11 +993,23 @@ class ProactiveOutreachService:
                 if not bubble:
                     continue
             else:
+                if self.is_proactive_boundary_violation(fallback_bubble) or self.is_proactive_duplicate(fallback_bubble, recent_texts):
+                    continue
                 bubble = fallback_bubble
 
             delivery = await self.adapter.send_message(session, "group", int(gid), bubble)
             if delivery.status == "sent":
                 await self.store.set_json(daily_key, True, ttl_seconds=90000)
+                if used_title:
+                    used_titles.add(used_title.lower())
+                recent_texts.append(bubble)
+                recent_history.append(
+                    {"ts": now.timestamp(), "group_id": int(gid), "title": used_title, "text": bubble}
+                )
+                await self.store.set_json(recent_history_key, recent_history[-12:], ttl_seconds=172800)
+                rec_act = getattr(self.store, "record_group_bot_activity", None)
+                if inspect.iscoroutinefunction(rec_act):
+                    await rec_act(int(gid), ttl_seconds=330)
                 await self._record_proactive_message(session, "group", int(gid), bubble, delivery.onebot_message_id)
                 sent += 1
         return sent

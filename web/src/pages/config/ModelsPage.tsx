@@ -111,16 +111,33 @@ export function ModelsPage() {
     form.reset({
       slot: defaultSlot,
       role: 'primary',
-      protocol: defaultSlot === 'gatekeeper' ? 'openai_compatible' : defaultSlot === 'tts' ? 'doubao_tts' : 'openai_compatible',
-      name: '',
-      base_url: defaultSlot === 'tts' ? 'https://voice.cn-beijing.volces.com/api/v3/text-to-speech' : 'https://api.openai.com/v1',
-      model_name: defaultSlot === 'tts' ? 'multi_female_tuanzi_v3_uranus_bigtts' : '',
+      protocol:
+        defaultSlot === 'tts'
+          ? 'doubao_tts'
+          : defaultSlot === 'web_search'
+            ? 'deepseek_search'
+            : defaultSlot === 'asr'
+              ? 'whisper_asr'
+              : 'openai_compatible',
+      name: defaultSlot === 'web_search' ? 'DeepSeek 官方搜索' : '',
+      base_url:
+        defaultSlot === 'tts'
+          ? 'https://voice.cn-beijing.volces.com/api/v3/text-to-speech'
+          : defaultSlot === 'web_search'
+            ? 'https://api.deepseek.com/v1/tools/search'
+            : 'https://api.openai.com/v1',
+      model_name:
+        defaultSlot === 'tts'
+          ? 'multi_female_tuanzi_v3_uranus_bigtts'
+          : defaultSlot === 'web_search'
+            ? 'deepseek-search'
+            : '',
       api_key: '',
       tts_appid: '',
       tts_voice_type: '',
       tts_resource_id: 'doubao-seed-tts-3.0',
       tts_max_concurrency: 1,
-      timeout_seconds: 30,
+      timeout_seconds: defaultSlot === 'web_search' ? 10 : 30,
       rate_limit_rpm: 60,
       extra_json: '',
     });
@@ -533,6 +550,7 @@ export function ModelsPage() {
               <option value="openai_compatible">OpenAI 兼容</option>
               <option value="typesafe_systemone">TypeSafe AI System One (Jev)</option>
               <option value="doubao_tts">豆包 TTS</option>
+              <option value="deepseek_search">DeepSeek 官方搜索 (/v1/tools/search)</option>
               <option value="tavily">Tavily / 搜索</option>
               <option value="whisper_asr">Whisper ASR</option>
             </NativeSelect>
@@ -606,6 +624,13 @@ export function ModelsPage() {
                           }
                           if (m.base_url) {
                             form.setValue('base_url', m.base_url, { shouldValidate: true });
+                          }
+                        } else if (watchSlot === 'web_search') {
+                          if (m.base_url) {
+                            form.setValue('base_url', m.base_url, { shouldValidate: true });
+                          }
+                          if (m.meta && ['deepseek_search', 'tavily'].includes(m.meta)) {
+                            form.setValue('protocol', m.meta);
                           }
                         }
                       }}

@@ -1,5 +1,18 @@
 # 更新日志（Changelog）
 
+## v2.6.2 (2026-12-08)
+
+### 新增与适配
+- **DeepSeek 官方 Search API 原生适配 (`web_perception_service.py`, `model_hub.py`, `web/src/pages/config/ModelsPage.tsx`, `web/src/lib/utils.ts`)**：新增 `deepseek_search` 协议适配 `POST /v1/tools/search`（自动路径规范化、解析 `results[].summary/title/url/date/site_name`、支持 `extra_config.max_results` 与超时回退），补齐 `web_search` 槽位测活（`probe_provider`）与预设模型发现（`discover_models`），并同步更新前端模型控制中心配置入口与静态产物。
+
+### 修复与优化
+- **联网搜索结果防 `cancelled_stale` 误取消与耗时收敛 (`brain_service.py`, `brain_delivery.py`, `search_orchestrator.py`)**：纯 QQ 表情不再递增群内生成代次；对已发送过渡气泡或执行过搜索的承诺回复以及 `direct_pass` 首条气泡禁用代次静默丢弃（期间有插话时自动引用原消息回复）；单会话 `web_search` 限次去重（最多 2 次）并对汇总阶段关闭思考模式。
+- **方言台词复述语音触发、贯口识别与粤语跨时段隔离 (`tts_service.py`, `prompt_builder.py`)**：精准识别「用粤语说 xxx / 粤语，xxx」台词复述指令并稳定走 `answer_voice` 与方言口音指令；为「来一段报菜名」等贯口/段子点播注入表演指令；自动折叠超过 45 分钟的历史粤语消息并重置普通话语境，避免跨时段串味。
+- **认真提问就事论事与冷场无指代 `soft_entry` 静默保护 (`prompt_builder.py`, `gatekeeper.py`, `brain_service.py`, `model_hub.py`)**：将具体故障/原因提问（「为什么没图/报错」等）从情感推拉模式剥离，路由至就事论事解答模式；在冷场群提高「不到啊」等孤立极短残句准入门槛，并支持 `soft_entry` 主脑输出 `[SILENT]` 或拦截「没跟上你在接哪句」类尴尬插话。
+- **短时连续互动直球情感句接住机制 (`brain_delivery.py`, `gatekeeper.py`, `model_hub.py`)**：群聊文本/语音回复发出后同步刷新发言人个人注意力窗口；对近期刚互动且未被第三方打断的强第二人称承接/情感句（「因为我想你了」）适度放宽阈值并归属 `bot`，同时保持 `other_user` 严格静默。
+- **主动暖群跨群去重与人设边界 (`proactive_service.py`)**：为 `run_cold_group_bubbles` 增加 48 小时跨群/本群历史主题轮换与 2-gram 查重，禁止「怕冷冻手/伸不出被窝或兜里/睡觉」等拟人生理套话，违规或撞词时自动改写重试。
+- **回归测试**：新增 `tests/test_v2_6_2_bot_fixes_and_deepseek_search.py`（10 项回归用例，全量 255 项单测通过）。
+
 ## v2.6.1 (2026-12-08)
 
 ### 修复与优化
