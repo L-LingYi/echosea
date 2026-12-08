@@ -1,4 +1,4 @@
-"""Group & Private Whitelist/Blacklist Access Control (Complete Inbound Interception) + Action Blacklist."""
+"""Group & Private Whitelist/Blacklist Access Control (Inbound + Unified Outbound Guard) + Action Blacklist."""
 from __future__ import annotations
 
 import re
@@ -169,5 +169,46 @@ def check_inbound_access(
         if uid <= 0 or uid not in set(cfg.get("private_whitelist") or []):
             return False, "private_not_in_whitelist"
     elif uid > 0 and uid in set(cfg.get("private_blacklist") or []):
+        return False, "private_blacklisted"
+    return True, "ok"
+
+
+def check_outbound_access(
+    cfg: dict[str, Any],
+    *,
+    scene: str,
+    target_id: int | None,
+    admin_qq: int = 0,
+) -> tuple[bool, str]:
+    """Evaluate whether an outbound message/action to `scene:target_id` is allowed by access_control.
+
+    - Group chats strictly enforce `group_mode`:
+      - `disabled` -> always blocked (`group_disabled`)
+      - `whitelist` -> only allowed when `target_id` is in `group_whitelist` (`group_not_in_whitelist`)
+      - `blacklist` -> blocked when `target_id` is in `group_blacklist` (`group_blacklisted`)
+    - Private chats honor `exempt_admin_qq` when `target_id == admin_qq > 0`, then enforce `private_mode`.
+    """
+    tid = int(target_id or 0)
+    if scene == "group":
+        mode = str(cfg.get("group_mode") or "blacklist")
+        if mode == "disabled":
+            return False, "group_disabled"
+        if mode == "whitelist":
+            if tid <= 0 or tid not in set(cfg.get("group_whitelist") or []):
+                return False, "group_not_in_whitelist"
+        elif tid > 0 and tid in set(cfg.get("group_blacklist") or []):
+            return False, "group_blacklisted"
+        return True, "ok"
+
+    # Private chat
+    if bool(cfg.get("exempt_admin_qq", True)) and admin_qq > 0 and tid == int(admin_qq):
+        return True, "admin_exempt"
+    mode = str(cfg.get("private_mode") or "blacklist")
+    if mode == "disabled":
+        return False, "private_disabled"
+    if mode == "whitelist":
+        if tid <= 0 or tid not in set(cfg.get("private_whitelist") or []):
+            return False, "private_not_in_whitelist"
+    elif tid > 0 and tid in set(cfg.get("private_blacklist") or []):
         return False, "private_blacklisted"
     return True, "ok"

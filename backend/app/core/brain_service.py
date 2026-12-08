@@ -61,7 +61,13 @@ from app.core.social_action_service import (
     get_social_autonomy_config,
 )
 from app.core.sticker_service import POSITIVE_REACTION_CUES, StickerService, extract_sticker_tags
-from app.core.tts_service import DoubaoTTSService, detect_voice_intent, extract_quote_voice_style, strip_tts_emotion_tags
+from app.core.tts_service import (
+    DoubaoTTSService,
+    detect_voice_intent,
+    extract_quote_voice_style,
+    extract_requested_speech_language,
+    strip_tts_emotion_tags,
+)
 from app.core.web_perception_service import WebPerceptionService
 from app.models.db import (
     ChatMessage, SelfLifeState,
@@ -905,8 +911,48 @@ class CompanionPipeline(BrainDeliveryMixin, BrainMediaMixin, BrainFeedbackMixin)
         if not await self.store.check_rate_limit("global", self.global_rate_limit_per_min):
             return {"handled": "rate_limited_global", "request_id": request_id, "decision": decision.model_dump()}
 
-        # 6. Doubao TTS 3-Intent Shortcut ('read_quote')
+        # 6. Doubao TTS Language Capability Check + 3-Intent Shortcut ('read_quote')
         voice_intent = detect_voice_intent(envelope.raw_text, has_reply_quote=bool(envelope.expanded_reply_text))
+        unsupported_tts_language: dict[str, Any] | None = None
+        requested_speech_lang = extract_requested_speech_language(
+            envelope.raw_text,
+            has_reply_quote=bool(envelope.expanded_reply_text),
+        )
+        if (
+            requested_speech_lang is not None
+            and self.tts_service is not None
+            and hasattr(self.tts_service, "check_language_support")
+        ):
+            lang_check = await self.tts_service.check_language_support(session, requested_speech_lang["code"])
+            if not lang_check.get("supported", True):
+                unsupported_tts_language = {
+                    **requested_speech_lang,
+                    "supported_languages": list(lang_check.get("supported_languages") or []),
+                    "supported_labels": list(lang_check.get("supported_language_labels") or []),
+                    "source": str(lang_check.get("source") or "provider_default"),
+                }
+                voice_intent = "force_text"
+                logger.info(
+                    "TTS requested language '%s' (%s) unsupported by active provider (supported=%s, source=%s); routing to natural text refusal",
+                    requested_speech_lang["raw"],
+                    requested_speech_lang["code"],
+                    unsupported_tts_language["supported_languages"],
+                    unsupported_tts_language["source"],
+                )
+                await self._trace(
+                    session,
+                    request_id,
+                    envelope.scene,
+                    envelope.group_id,
+                    "tts_language",
+                    "unsupported",
+                    meta={
+                        "requested_code": requested_speech_lang["code"],
+                        "requested_label": requested_speech_lang["raw"],
+                        "supported_languages": unsupported_tts_language["supported_languages"],
+                        "source": unsupported_tts_language["source"],
+                    },
+                )
         quoted_text = envelope.quoted_text or envelope.expanded_reply_text
         if voice_intent == "read_quote" and quoted_text and self.tts_service is not None:
             quote_style = extract_quote_voice_style(envelope.raw_text)
@@ -1225,6 +1271,7 @@ class CompanionPipeline(BrainDeliveryMixin, BrainMediaMixin, BrainFeedbackMixin)
             group_air_hint=group_air_hint,
             enable_appraisal=(decision.action == "direct_pass" or envelope.scene == "private"),
             timezone_name=self.timezone_name,
+            unsupported_tts_language=unsupported_tts_language,
         )
 
         # 8. Invoke Main Brain via Model Control Center (with autonomous Search + Social QQ Tool Calling)
@@ -1451,7 +1498,11 @@ class CompanionPipeline(BrainDeliveryMixin, BrainMediaMixin, BrainFeedbackMixin)
                     "decision": decision.model_dump(),
                 }
         llm_requested_voice = False
-        if voice_intent == "default" and (decision.action == "direct_pass" or (decision.action == "soft_entry" and decision.target == "bot")) and self.tts_service is not None:
+        if unsupported_tts_language is not None:
+            m_tts_strip = _TTS_TAG_BLOCK_RE.search(text_without_tags or "")
+            if m_tts_strip and m_tts_strip.group(1).strip():
+                text_without_tags = m_tts_strip.group(1).strip()
+        elif voice_intent == "default" and (decision.action == "direct_pass" or (decision.action == "soft_entry" and decision.target == "bot")) and self.tts_service is not None:
             m_tts = _TTS_TAG_BLOCK_RE.search(text_without_tags or "")
             if m_tts and m_tts.group(1).strip():
                 llm_requested_voice = True
@@ -1578,6 +1629,7 @@ class CompanionPipeline(BrainDeliveryMixin, BrainMediaMixin, BrainFeedbackMixin)
         )
         if (
             (voice_intent == "answer_voice" or llm_requested_voice)
+            and unsupported_tts_language is None
             and self.tts_service is not None
             and not _voice_refusal_hallucination
         ):
@@ -1614,7 +1666,7 @@ class CompanionPipeline(BrainDeliveryMixin, BrainMediaMixin, BrainFeedbackMixin)
                 }
 
         # 11. Natural Bubble Splitting + Casual Punctuation Cleanup + Smart Buried-Only Quoting
-        if voice_intent == "answer_voice" or llm_requested_voice:
+        if voice_intent == "answer_voice" or llm_requested_voice or unsupported_tts_language is not None:
             cleaned = strip_tts_emotion_tags(cleaned) or cleaned
         should_quote = False
         if envelope.scene == "group" and envelope.group_id is not None:

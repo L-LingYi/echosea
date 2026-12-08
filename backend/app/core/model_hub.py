@@ -21,6 +21,7 @@ from urllib.parse import urlsplit
 import httpx
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm.attributes import flag_modified
 
 from app.core.alert_service import AlertService
 from app.core.circuit_breaker import ProviderCircuitBreaker
@@ -127,16 +128,20 @@ class ModelHubService:
         existing = (await session.execute(stmt)).scalar_one_or_none()
         raw_key = data.get("api_key", "")
 
+        from app.core.tts_service import normalize_tts_extra_config
+
         if existing is None:
+            proto = data.get("protocol", "openai_compatible")
+            norm_extra = normalize_tts_extra_config(data["slot"], proto, data.get("extra_config") or {})
             provider = ModelProvider(
                 slot=data["slot"],
                 role=data["role"],
                 name=data["name"],
-                protocol=data.get("protocol", "openai_compatible"),
+                protocol=proto,
                 base_url=data["base_url"].rstrip("/"),
                 model_name=data["model_name"],
                 api_key_enc=encrypt_secret(raw_key, self.master_key),
-                extra_config=data.get("extra_config") or {},
+                extra_config=norm_extra,
                 rate_limit_rpm=data.get("rate_limit_rpm", 60),
                 timeout_seconds=data.get("timeout_seconds", 30),
                 price_input_per_1m=data.get("price_input_per_1m", 0.0),
@@ -154,7 +159,10 @@ class ModelHubService:
         if raw_key:
             existing.api_key_enc = encrypt_secret(raw_key, self.master_key)
         if data.get("extra_config") is not None:
-            existing.extra_config = data["extra_config"]
+            existing.extra_config = normalize_tts_extra_config(
+                existing.slot, existing.protocol, data["extra_config"]
+            )
+            flag_modified(existing, "extra_config")
         existing.rate_limit_rpm = data.get("rate_limit_rpm", existing.rate_limit_rpm)
         existing.timeout_seconds = data.get("timeout_seconds", existing.timeout_seconds)
         existing.price_input_per_1m = data.get("price_input_per_1m", existing.price_input_per_1m)
@@ -171,7 +179,7 @@ class ModelHubService:
         except Exception:
             plain = ""
         cd = self.get_cooldown_state(provider.id)
-        return {
+        view = {
             "id": provider.id,
             "slot": provider.slot,
             "role": provider.role,
@@ -191,6 +199,14 @@ class ModelHubService:
             "last_checked_at": provider.last_checked_at,
             **cd,
         }
+        if provider.slot == "tts" or provider.protocol == "doubao_tts":
+            from app.core.tts_service import resolve_tts_language_capabilities
+
+            caps = resolve_tts_language_capabilities(provider)
+            view["supported_languages"] = caps["supported_languages"]
+            view["supported_language_labels"] = caps["supported_language_labels"]
+            view["language_capability_source"] = caps["source"]
+        return view
 
     async def get_today_spend_usd(self, session: AsyncSession, start_of_day: datetime | None = None) -> float:
         if start_of_day is None:
@@ -742,6 +758,7 @@ class ModelHubService:
 
         api_key = decrypt_secret(provider.api_key_enc, self.master_key)
         t0 = time.perf_counter()
+        probe_extra_payload: dict[str, Any] = {}
         try:
             if provider.protocol == "typesafe_systemone":
                 q = {"is_ping": {"type": "noul", "instructions": "Is this a ping health check?"}}
@@ -774,17 +791,48 @@ class ModelHubService:
                     resp.raise_for_status()
                 reply = f"asr_ready({provider.model_name}, http={resp.status_code})"
             elif provider.slot == "tts" or provider.protocol == "doubao_tts":
-                from app.core.tts_service import DoubaoTTSService
+                from app.core.tts_service import (
+                    DoubaoTTSService,
+                    _is_volcengine_tts_provider,
+                    normalize_supported_languages,
+                    resolve_tts_language_capabilities,
+                )
 
-                audio_bytes, dur = await DoubaoTTSService._call_doubao_api(
+                extra_cur = dict(provider.extra_config or {})
+                cap_info = await DoubaoTTSService.discover_language_capabilities(
                     provider,
                     api_key,
-                    "你好",
-                    "neutral",
-                    1.0,
                     http_client=self._http_client,
                 )
-                reply = f"tts_ready({provider.model_name}, {dur:.1f}s, {len(audio_bytes)}B)"
+                if _is_volcengine_tts_provider(provider) or cap_info["source"] != "api":
+                    audio_bytes, dur = await DoubaoTTSService._call_doubao_api(
+                        provider,
+                        api_key,
+                        "你好",
+                        "neutral",
+                        1.0,
+                        http_client=self._http_client,
+                    )
+                    reply = f"tts_ready({provider.model_name}, {dur:.1f}s, {len(audio_bytes)}B)"
+                else:
+                    reply = f"tts_ready({provider.model_name}, langs={','.join(cap_info['supported_languages'][:6])})"
+
+                # Persist discovered/default language capabilities unless admin manually overrode them
+                existing_langs = normalize_supported_languages(extra_cur.get("supported_languages"))
+                existing_src = str(extra_cur.get("language_capability_source") or "").strip().lower()
+                is_manual = bool(existing_langs) and existing_src not in ("api", "provider_default")
+                if not is_manual:
+                    extra_cur["supported_languages"] = cap_info["supported_languages"]
+                    extra_cur["language_capability_source"] = cap_info["source"]
+                    extra_cur["language_capability_updated_at"] = datetime.now(timezone.utc).isoformat()
+                    provider.extra_config = extra_cur
+                    flag_modified(provider, "extra_config")
+                effective_caps = resolve_tts_language_capabilities(provider)
+                probe_extra_payload = {
+                    "supported_languages": effective_caps["supported_languages"],
+                    "supported_language_labels": effective_caps["supported_language_labels"],
+                    "language_capability_source": effective_caps["source"],
+                }
             elif provider.slot == "web_search" or provider.protocol in ("deepseek_search", "tavily", "searxng"):
                 from app.core.web_perception_service import WebPerceptionService, is_deepseek_search_provider
 
@@ -871,7 +919,7 @@ class ModelHubService:
                 )
             )
             await session.flush()
-            return {"ok": True, "latency_ms": ms, "sample_reply": str(reply)[:80]}
+            return {"ok": True, "latency_ms": ms, "sample_reply": str(reply)[:80], **probe_extra_payload}
         except Exception as exc:
             ms = int((time.perf_counter() - t0) * 1000)
             provider.last_health_status = "error"

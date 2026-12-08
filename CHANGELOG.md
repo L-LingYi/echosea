@@ -1,5 +1,18 @@
 # 更新日志（Changelog）
 
+## v2.6.3 (2026-12-08)
+
+### 安全与访问控制修复
+- **彻底修复群白名单主动发信越界漏洞与统一出站 ACL 兜底 (`access_control.py`, `proactive_service.py`, `social_action_service.py`, `snowluma_adapter.py`, `main.py`)**：
+  - 新增 `check_outbound_access()`，在主动冷群暖场（`run_cold_group_bubbles`）、定时回访（`run_due_followups`）、每日热点速览（`_resolve_digest_target_groups`）及社交动作（撤回轻调侃 `maybe_tease_group_recall`、`send_poke`、活跃群发现 `list_known_active_groups`）中严格校验群/私聊访问控制，并在日志清晰输出跳过原因。
+  - 在 `SnowLumaAdapter` 统一出站入口（`send_message` / `send_group_ping` / `send_voice` / `send_sticker`）加装出站 ACL 兜底防线，防止任何历史 `chat_messages` 非白名单群号被误发消息，同时保留 `exempt_admin_qq` 与管理员系统告警通道（`bypass_acl=True`）不受影响。
+
+### 新增与优化
+- **TTS 多语言/方言能力主动发现与不支持语种自然拒答 (`tts_service.py`, `model_hub.py`, `api/providers.py`, `prompt_builder.py`, `brain_service.py`, `web/src/pages/config/ModelsPage.tsx`)**：
+  - 新增规范化语种/方言能力表与主动探测机制：`probe_provider` 对提供 `/voices`、`/capabilities` 或 `X-TTS-Supported-Languages` 响应头的 TTS 网关自动拉取并缓存支持语种（`language_capability_source="api"`）；对无公开语种查询接口的 `doubao_tts` 按火山引擎官方文档（`6561/1598757`）回退至准确保守默认（如 `seed-icl-2.0` 默认 `["zh-CN", "en"]`，不支持方言及其他外语跨语种合成），并支持管理员在 WebUI「模型路由控制中心」查看、快捷增删与手动覆写（手动配置优先于探测与默认）。
+  - 运行时识别粤语/四川话/东北话/上海话/闽南语及日/韩/法/德/俄/西/阿/泰/藏/维吾尔语/自定义语种的开口说/念/唱/语音请求：支持语种正常合成语音；不支持语种跳过 TTS 合成并注入 `[语音语种能力限制]`，由小呆呆以符合人设的自然大白话纯文字坦白不会说，避免普通话硬念翻车语音。
+- **回归测试**：新增 `tests/test_v2_6_3_whitelist_and_tts_lang.py`（9 项回归用例，全量 264 项后端单测与前端构建通过）。
+
 ## v2.6.2 (2026-12-08)
 
 ### 新增与适配

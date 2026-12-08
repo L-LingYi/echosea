@@ -171,6 +171,7 @@ def create_app(
             access_token=settings.snowluma_access_token,
             http_access_token=settings.snowluma_http_access_token,
             bot_qq=settings.bot_qq,
+            admin_qq=settings.admin_qq,
         )
         multimodal_service = MultimodalService(image_fetcher=image_fetcher)
         sticker_service = StickerService()
@@ -277,7 +278,7 @@ def create_app(
 
         async def _send_admin_qq(admin_qq: int, text: str) -> bool:
             async with db_mgr.session_factory() as s:
-                delivery = await adapter.send_message(s, "private", admin_qq, text)
+                delivery = await adapter.send_message(s, "private", admin_qq, text, bypass_acl=True)
                 await s.commit()
                 return delivery.status == "sent"
 

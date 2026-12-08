@@ -518,6 +518,7 @@ def build_prompt_messages(
     enable_appraisal: bool = False,
     current_time: datetime | None = None,
     timezone_name: str = "Asia/Shanghai",
+    unsupported_tts_language: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Prompt Cache optimized layout:
     1. Static prefix (positive persona + identity + search tool policy + untrusted boundary) FIRST
@@ -649,13 +650,16 @@ def build_prompt_messages(
             + sanitize_untrusted_text("\n".join(link_previews[:2]), 500)
             + "\n</untrusted_external_data>"
         )
-    dialect_recite = extract_dialect_recite_request(raw_user_for_mode)
+    dialect_recite = None if unsupported_tts_language is not None else extract_dialect_recite_request(raw_user_for_mode)
     is_perf_recite = is_performance_recite_request(raw_user_for_mode)
     is_practical_q = is_practical_question_request(raw_user_for_mode)
     current_wants_cantonese = (
-        contains_cantonese_dialect(raw_user_for_mode)
-        or any(k in raw_user_for_mode for k in ("粤语", "广东话", "白话", "港普"))
-        or (dialect_recite is not None and dialect_recite[0] in ("粤语", "广东话", "港普"))
+        unsupported_tts_language is None
+        and (
+            contains_cantonese_dialect(raw_user_for_mode)
+            or any(k in raw_user_for_mode for k in ("粤语", "广东话", "白话", "港普"))
+            or (dialect_recite is not None and dialect_recite[0] in ("粤语", "广东话", "港普"))
+        )
     )
     had_stale_dialect_context = False
 
@@ -908,7 +912,21 @@ def build_prompt_messages(
             "如果这条消息太短、缺少上下文指代导致你根本看不出对方在接哪句话或聊啥事，请直接只输出 `[SILENT]` 保持静默，绝不要硬发「你在接哪句啊/我一下没跟上/啥意思」这类尴尬插话。"
         )
 
-    if dialect_recite is not None:
+    if unsupported_tts_language is not None:
+        req_label = str(
+            unsupported_tts_language.get("raw")
+            or unsupported_tts_language.get("label")
+            or unsupported_tts_language.get("code")
+            or "这种语言"
+        ).strip()
+        sup_labels = [str(x).strip() for x in (unsupported_tts_language.get("supported_labels") or []) if str(x).strip()]
+        sup_str = "、".join(sup_labels) if sup_labels else "中文(普通话)"
+        dynamic_parts.append(
+            f"[语音语种能力限制] 对方想让你用「{req_label}」开口说话、念台词或发语音，但你当前接入的语音音色仅支持：{sup_str}，还不会说「{req_label}」。"
+            f"请直接用纯文字、自然口语、符合小呆呆人设的大白话坦白自己不会说{req_label}（例如「{req_label}我真不会讲，强行念出来怕你笑死」「{req_label}语音我还不会呢，普通话倒是可以」之类轻松自然的说法）。"
+            f"严禁强行用{req_label}方言字或外语硬念，严禁编造自己会说，严禁使用客服报错腔或提及接口/模型/TTS配置，严禁输出 <tts> 标签。"
+        )
+    elif dialect_recite is not None:
         dialect_name, target_phrase = dialect_recite
         dynamic_parts.append(
             f"[方言/台词复述指令] 对方明确让你用「{dialect_name}」说出指定台词「{sanitize_untrusted_text(target_phrase, 120)}」。"
@@ -921,8 +939,14 @@ def build_prompt_messages(
             "请直接顺口表演或念出对应的经典内容，不要被引用气泡里的其他旧话题带偏，也不要答非所问地胡乱凑普通家常菜。"
         )
 
-    voice_intent = detect_voice_intent(envelope.raw_text, bool(envelope.expanded_reply_text))
-    if voice_intent == "answer_voice":
+    voice_intent = (
+        "force_text"
+        if unsupported_tts_language is not None
+        else detect_voice_intent(envelope.raw_text, bool(envelope.expanded_reply_text))
+    )
+    if unsupported_tts_language is not None:
+        dynamic_parts.append("【输出协议】当前语种不在语音支持范围内，请直接用纯文字自然回复自己不会这种语言/方言，严禁输出 <tts> 语音标签。")
+    elif voice_intent == "answer_voice":
         scene_voice_tip = (
             "当前是私聊语音，声线可以更近场、松弛亲切，带一点对熟人随口说话的呼吸感；"
             if envelope.scene == "private"

@@ -805,9 +805,10 @@ async def test_proactive_cold_bubbles_cross_group_dedup_and_persona_boundary():
     session.flush = AsyncMock()
     res_brief = MagicMock(); res_brief.scalar_one_or_none.return_value = briefing
     res_groups = MagicMock(); res_groups.all.return_value = [(759047760, old_ts), (486135657, old_ts)]
+    res_acl = MagicMock(); res_acl.scalar_one_or_none.return_value = None
     res_empty = MagicMock(); res_empty.scalars.return_value.all.return_value = []
     session.execute = AsyncMock(
-        side_effect=[res_brief, res_groups, res_empty, res_empty, res_empty, res_empty]
+        side_effect=[res_brief, res_groups, res_acl, res_empty, res_empty, res_empty, res_empty]
     )
 
     now_day = datetime(2026, 12, 8, 6, 0, 0, tzinfo=timezone.utc)

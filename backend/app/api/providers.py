@@ -4,6 +4,7 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm.attributes import flag_modified
 
 from app.api.deps import get_current_admin, get_db, get_runtime
 from app.models.db import ModelProvider
@@ -59,7 +60,12 @@ async def patch_provider(
     if updates.get("api_key"):
         provider.api_key_enc = encrypt_secret(str(updates["api_key"]), runtime.settings.master_encryption_key)
     if "extra_config" in updates and updates["extra_config"] is not None:
-        provider.extra_config = updates["extra_config"]
+        from app.core.tts_service import normalize_tts_extra_config
+
+        provider.extra_config = normalize_tts_extra_config(
+            provider.slot, provider.protocol, updates["extra_config"]
+        )
+        flag_modified(provider, "extra_config")
     await session.flush()
     return runtime.model_hub.to_safe_view(provider)
 

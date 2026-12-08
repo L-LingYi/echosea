@@ -18,7 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
 
 from app.config import resolve_timezone
-from app.core.access_control import check_inbound_access, get_access_control, parse_id_list
+from app.core.access_control import check_outbound_access, get_access_control, parse_id_list
 from app.core.memory_service import MemoryService
 from app.core.prompt_builder import extract_appraisal_block, format_current_time_anchor, sanitize_anti_ai_flavor
 from app.models.db import (
@@ -608,6 +608,8 @@ class ProactiveOutreachService:
             .scalars()
             .all()
         )
+        access_cfg = await get_access_control(session)
+        admin_qq = int(getattr(self.adapter, "admin_qq", 0) or 0)
         sent_count = 0
         today_str = local_dt.date().isoformat()
         for row in due_rows:
@@ -680,6 +682,22 @@ class ProactiveOutreachService:
                 else:
                     row.status = "cancelled"
                     continue
+
+            acl_ok, acl_reason = check_outbound_access(
+                access_cfg,
+                scene=target_scene,
+                target_id=int(target_id or 0),
+                admin_qq=admin_qq,
+            )
+            if not acl_ok:
+                logger.info(
+                    "Skipping scheduled followup #%s for %s:%s due to access_control (%s)",
+                    row.id,
+                    target_scene,
+                    target_id,
+                    acl_reason,
+                )
+                continue
 
             cap_key = f"proactive:daily:{target_scene}:{target_id}:{today_str}"
             if await self.store.get_json(cap_key):
@@ -834,10 +852,25 @@ class ProactiveOutreachService:
             str(it.get("text") or "").strip() for it in recent_history if str(it.get("text") or "").strip()
         ]
 
+        access_cfg = await get_access_control(session)
+        admin_qq = int(getattr(self.adapter, "admin_qq", 0) or 0)
         today_str = local_dt.date().isoformat()
         sent = 0
         for gid, last_at in group_rows:
             if not gid or last_at is None:
+                continue
+            acl_ok, acl_reason = check_outbound_access(
+                access_cfg,
+                scene="group",
+                target_id=int(gid),
+                admin_qq=admin_qq,
+            )
+            if not acl_ok:
+                logger.info(
+                    "Skipping cold-group bubble for group %s due to access_control (%s)",
+                    gid,
+                    acl_reason,
+                )
                 continue
             last_utc = last_at.replace(tzinfo=timezone.utc) if last_at.tzinfo is None else last_at.astimezone(timezone.utc)
             if (now - last_utc).total_seconds() < min_silence_seconds:
@@ -1274,15 +1307,24 @@ class ProactiveOutreachService:
             return []
 
         access_cfg = await get_access_control(session)
+        admin_qq = int(getattr(self.adapter, "admin_qq", 0) or 0)
         allowed: list[int] = []
         seen: set[int] = set()
         for gid in candidates:
             if gid in seen:
                 continue
             seen.add(gid)
-            ok, _ = check_inbound_access(access_cfg, scene="group", group_id=gid, sender_qq=0)
+            ok, reason = check_outbound_access(
+                access_cfg, scene="group", target_id=gid, admin_qq=admin_qq
+            )
             if ok:
                 allowed.append(gid)
+            else:
+                logger.info(
+                    "Skipping daily digest for group %s due to access_control (%s)",
+                    gid,
+                    reason,
+                )
         return allowed
 
     async def run_daily_hot_digest(

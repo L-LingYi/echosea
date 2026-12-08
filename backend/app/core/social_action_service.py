@@ -19,7 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
 
 from app.config import local_now
-from app.core.access_control import check_inbound_access, get_access_control
+from app.core.access_control import check_inbound_access, check_outbound_access, get_access_control
 from app.core.redis_store import StateStore
 from app.core.safety_guard import sanitize_untrusted_text
 from app.core.snowluma_adapter import SnowLumaAdapter
@@ -656,8 +656,10 @@ class SocialActionService:
         for gid in acl_cfg.get("group_whitelist") or []:
             ig = int(gid)
             if ig > 0 and ig not in seen:
-                seen.add(ig)
-                candidates.append(ig)
+                ok_g, _ = check_outbound_access(acl_cfg, scene="group", target_id=ig, admin_qq=self.admin_qq)
+                if ok_g:
+                    seen.add(ig)
+                    candidates.append(ig)
         recent_rows = (
             await session.execute(
                 select(ChatMessage.group_id)
@@ -671,7 +673,7 @@ class SocialActionService:
                 continue
             ig = int(gid)
             if ig > 0 and ig not in seen:
-                ok_g, _ = check_inbound_access(acl_cfg, scene="group", group_id=ig, sender_qq=self.admin_qq or 0, admin_qq=self.admin_qq)
+                ok_g, _ = check_outbound_access(acl_cfg, scene="group", target_id=ig, admin_qq=self.admin_qq)
                 if ok_g:
                     seen.add(ig)
                     candidates.append(ig)
@@ -920,6 +922,18 @@ class SocialActionService:
             gid = int(args["group_id"]) if args.get("group_id") else origin_group_id
             if target_qq <= 0:
                 return False, {"ok": False, "error": "缺少有效 target_qq"}
+            if gid:
+                allowed_grp, acl_reason = check_outbound_access(
+                    acl, scene="group", target_id=int(gid), admin_qq=self.admin_qq
+                )
+                if not allowed_grp:
+                    return False, {"ok": False, "error": f"目标群不在允许范围内 ({acl_reason})"}
+            else:
+                allowed_dm, acl_reason = check_outbound_access(
+                    acl, scene="private", target_id=int(target_qq), admin_qq=self.admin_qq
+                )
+                if not allowed_dm:
+                    return False, {"ok": False, "error": f"目标私聊不在允许范围内 ({acl_reason})"}
             scope = f"group:{gid}" if gid else f"private:{target_qq}"
             target_ident = await session.get(QQIdentity, target_qq)
             target_rel = int(target_ident.relationship_level or 0) if target_ident else 0
@@ -1399,6 +1413,16 @@ class SocialActionService:
             return None
 
         acl = await get_access_control(session)
+        grp_ok, grp_reason = check_outbound_access(
+            acl, scene="group", target_id=int(group_id), admin_qq=self.admin_qq
+        )
+        if not grp_ok:
+            logger.info(
+                "Skipping recall tease for group %s due to access_control (%s)",
+                group_id,
+                grp_reason,
+            )
+            return None
         if int(user_qq) in set(acl.get("action_blacklist") or []):
             return None
 

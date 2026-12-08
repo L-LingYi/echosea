@@ -63,9 +63,10 @@ async def test_proactive_cold_bubble_skips_instead_of_robotic_fallback_when_llm_
     session = MagicMock()
     res_brief = MagicMock(); res_brief.scalar_one_or_none.return_value = briefing
     res_groups = MagicMock(); res_groups.all.return_value = [(123456, old_ts)]
+    res_acl = MagicMock(); res_acl.scalar_one_or_none.return_value = None
     res_amb = MagicMock(); res_amb.scalars.return_value.all.return_value = []
     res_expr = MagicMock(); res_expr.scalars.return_value.all.return_value = []
-    session.execute = AsyncMock(side_effect=[res_brief, res_groups, res_amb, res_expr])
+    session.execute = AsyncMock(side_effect=[res_brief, res_groups, res_acl, res_amb, res_expr])
 
     now_day = datetime(2026, 12, 5, 6, 0, 0, tzinfo=timezone.utc)
     sent = await svc.run_cold_group_bubbles(session, now_utc=now_day)

@@ -116,6 +116,374 @@ def resolve_doubao_v3_resource_id(model_name: str, extra: dict[str, Any] | None)
         return "seed-icl-2.0"
     return "seed-tts-3.0"
 
+
+# ---------------------------------------------------------------------------
+# TTS Supported Language / Dialect Registry & Capability Discovery
+# ---------------------------------------------------------------------------
+
+TTS_LANGUAGE_CATALOG: dict[str, tuple[str, tuple[str, ...]]] = {
+    "zh-CN": (
+        "中文(普通话)",
+        ("zh-cn", "zh", "zh-hans", "cmn", "cn", "chinese", "mandarin", "中文", "普通话", "汉语", "国语"),
+    ),
+    "zh-TW": (
+        "台湾腔",
+        ("zh-tw", "zh-hant", "taiwan", "taiwanese_mandarin", "台湾腔", "台湾话", "台湾国语", "台普", "繁体中文"),
+    ),
+    "yue": (
+        "粤语",
+        ("yue", "zh-yue", "yue-hk", "zh-hk", "hk", "cantonese", "粤语", "广东话", "广府话", "白话", "港普"),
+    ),
+    "zh-sichuan": (
+        "四川话",
+        ("zh-sichuan", "sichuan", "sichuanese", "四川话", "川渝话", "重庆话", "成都话", "川普"),
+    ),
+    "zh-dongbei": (
+        "东北话",
+        ("zh-dongbei", "dongbei", "northeastern", "东北话", "辽宁话", "吉林话", "黑龙江话"),
+    ),
+    "zh-shanghai": (
+        "上海话",
+        ("zh-shanghai", "shanghai", "shanghainese", "wu", "wuu", "上海话", "沪语", "吴语"),
+    ),
+    "nan": (
+        "闽南语",
+        ("nan", "zh-minnan", "zh-min-nan", "minnan", "hokkien", "闽南语", "闽南话", "台语", "福建话", "厦门话", "潮汕话"),
+    ),
+    "zh-henan": ("河南话", ("zh-henan", "henan", "河南话", "中原官话")),
+    "zh-shaanxi": ("陕西话", ("zh-shaanxi", "shaanxi", "陕西话", "西安话", "陕普")),
+    "zh-shandong": ("山东话", ("zh-shandong", "shandong", "山东话", "胶东话")),
+    "zh-hunan": ("湖南话", ("zh-hunan", "hunan", "xiang", "湖南话", "长沙话", "湘语", "塑普")),
+    "zh-tianjin": ("天津话", ("zh-tianjin", "tianjin", "天津话")),
+    "zh-nanjing": ("南京话", ("zh-nanjing", "nanjing", "南京话")),
+    "zh-hakka": ("客家话", ("zh-hakka", "hakka", "hak", "客家话", "客语")),
+    "en": (
+        "英语",
+        ("en", "en-us", "en-gb", "en-au", "en-ca", "eng", "english", "英语", "英文", "美语", "美式英语", "英式英语"),
+    ),
+    "ja": ("日语", ("ja", "ja-jp", "jp", "jpn", "japanese", "日语", "日文", "日本语", "霓虹语")),
+    "ko": ("韩语", ("ko", "ko-kr", "kr", "kor", "korean", "韩语", "韩文", "朝鲜语")),
+    "fr": ("法语", ("fr", "fr-fr", "fr-ca", "fra", "fre", "french", "法语", "法文")),
+    "de": ("德语", ("de", "de-de", "deu", "ger", "german", "德语", "德文")),
+    "ru": ("俄语", ("ru", "ru-ru", "rus", "russian", "俄语", "俄文", "俄罗斯语")),
+    "es": ("西班牙语", ("es", "es-es", "es-mx", "es-419", "spa", "spanish", "西班牙语", "西语")),
+    "ar": ("阿拉伯语", ("ar", "ar-sa", "ar-eg", "ara", "arabic", "阿拉伯语", "阿语")),
+    "th": ("泰语", ("th", "th-th", "tha", "thai", "泰语", "泰文")),
+    "bo": ("藏语", ("bo", "bo-cn", "tib", "bod", "tibetan", "藏语", "藏文")),
+    "ug": ("维吾尔语", ("ug", "ug-cn", "uig", "uyghur", "uighur", "维吾尔语", "维语", "维吾尔文")),
+    "it": ("意大利语", ("it", "it-it", "ita", "italian", "意大利语", "意语")),
+    "pt": ("葡萄牙语", ("pt", "pt-br", "pt-pt", "por", "portuguese", "葡萄牙语", "葡语")),
+    "vi": ("越南语", ("vi", "vi-vn", "vie", "vietnamese", "越南语", "越语")),
+    "id": ("印尼语", ("id", "id-id", "ind", "indonesian", "印尼语", "印度尼西亚语")),
+    "hi": ("印地语", ("hi", "hi-in", "hin", "hindi", "印地语", "印度语")),
+    "nl": ("荷兰语", ("nl", "nl-nl", "nld", "dut", "dutch", "荷兰语")),
+    "sv": ("瑞典语", ("sv", "sv-se", "swe", "swedish", "瑞典语")),
+    "el": ("希腊语", ("el", "el-gr", "ell", "gre", "greek", "希腊语")),
+    "la": ("拉丁语", ("la", "lat", "latin", "拉丁语")),
+    "tr": ("土耳其语", ("tr", "tr-tr", "tur", "turkish", "土耳其语")),
+    "pl": ("波兰语", ("pl", "pl-pl", "pol", "polish", "波兰语")),
+    "ms": ("马来语", ("ms", "ms-my", "msa", "malay", "马来语")),
+    "my": ("缅甸语", ("my", "my-mm", "mya", "burmese", "缅甸语")),
+    "mn": ("蒙古语", ("mn", "mn-mn", "mon", "mongolian", "蒙古语", "蒙语")),
+}
+
+CHINESE_DIALECT_CODES: frozenset[str] = frozenset(
+    {
+        "yue",
+        "zh-sichuan",
+        "zh-dongbei",
+        "zh-shanghai",
+        "nan",
+        "zh-henan",
+        "zh-shaanxi",
+        "zh-shandong",
+        "zh-hunan",
+        "zh-tianjin",
+        "zh-nanjing",
+        "zh-hakka",
+        "zh-TW",
+    }
+)
+
+_LANG_ALIAS_TO_CODE: dict[str, str] = {}
+for _canonical_code, (_zh_label, _aliases) in TTS_LANGUAGE_CATALOG.items():
+    _LANG_ALIAS_TO_CODE[_canonical_code.lower()] = _canonical_code
+    _LANG_ALIAS_TO_CODE[_zh_label.lower()] = _canonical_code
+    for _al in _aliases:
+        _LANG_ALIAS_TO_CODE[_al.lower()] = _canonical_code
+
+
+def normalize_language_code(raw: Any) -> str:
+    """Normalize a language/dialect code or Chinese/English name into a canonical TTS language code."""
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    key = text.replace("_", "-").strip().lower()
+    if key in _LANG_ALIAS_TO_CODE:
+        return _LANG_ALIAS_TO_CODE[key]
+    # Handle generic BCP-47 region subtags like en-IN -> en, fr-BE -> fr, zh-SG -> zh-CN
+    if "-" in key:
+        prefix = key.split("-", 1)[0]
+        if prefix in _LANG_ALIAS_TO_CODE and prefix != "zh":
+            return _LANG_ALIAS_TO_CODE[prefix]
+        if key.startswith("zh-"):
+            if any(tok in key for tok in ("yue", "hk", "canton")):
+                return "yue"
+            if any(tok in key for tok in ("tw", "hant")):
+                return "zh-TW"
+            if any(tok in key for tok in ("min", "nan", "hokkien")):
+                return "nan"
+            return "zh-CN"
+    return text
+
+
+def normalize_supported_languages(raw: Any) -> list[str]:
+    """Normalize a list or delimited string of languages into deduplicated canonical codes."""
+    if raw is None:
+        return []
+    if isinstance(raw, (list, tuple, set)):
+        items = list(raw)
+    elif isinstance(raw, str):
+        items = [tok for tok in re.split(r"[\s,;，；、\n|]+", raw.strip()) if tok]
+    else:
+        return []
+
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        code = normalize_language_code(item)
+        if not code:
+            continue
+        low = code.lower()
+        if low not in seen:
+            seen.add(low)
+            out.append(code)
+    return out
+
+
+def format_language_label(code: str) -> str:
+    """Return a friendly Chinese display label for a canonical TTS language code."""
+    canon = normalize_language_code(code)
+    if canon in TTS_LANGUAGE_CATALOG:
+        return TTS_LANGUAGE_CATALOG[canon][0]
+    return canon or str(code or "")
+
+
+def is_language_supported(requested_code: str, supported_languages: list[str]) -> bool:
+    """Return True if requested_code is supported by the provider's normalized supported_languages list."""
+    req = normalize_language_code(requested_code)
+    if not req:
+        return True
+    norm_supported = normalize_supported_languages(supported_languages)
+    if not norm_supported:
+        return False
+    supported_low = {c.lower() for c in norm_supported}
+    if req in ("方言", "dialect"):
+        return any(c in CHINESE_DIALECT_CODES for c in norm_supported)
+    return req.lower() in supported_low
+
+
+def _is_volcengine_tts_provider(provider: ModelProvider) -> bool:
+    low_url = str(provider.base_url or "").lower()
+    return (
+        provider.protocol == "doubao_tts"
+        or any(
+            marker in low_url
+            for marker in (
+                "openspeech.bytedance.com",
+                "bytepluses.com",
+                "volces.com",
+                "/api/v3/text-to-speech",
+                "/api/v3/tts",
+                "/api/v1/tts",
+            )
+        )
+    )
+
+
+def get_default_tts_supported_languages(provider: ModelProvider | None) -> list[str]:
+    """Return accurate, conservative default supported language codes for a TTS provider."""
+    if provider is None:
+        return ["zh-CN"]
+    extra = provider.extra_config if isinstance(provider.extra_config, dict) else {}
+    speaker = (provider.model_name or str(extra.get("voice_type") or "")).strip()
+    speaker_low = speaker.lower()
+    low_url = str(provider.base_url or "").lower()
+
+    langs: list[str] = []
+
+    if _is_volcengine_tts_provider(provider):
+        resource_id = resolve_doubao_v3_resource_id(speaker, extra)
+        is_tts3 = (
+            "/api/v3/text-to-speech" in low_url
+            or "volces.com" in low_url
+            or str(extra.get("model_id") or resource_id).strip() == "doubao-seed-tts-3.0"
+        )
+        is_clone = resource_id == "seed-icl-2.0" or speaker.startswith("S_")
+        if is_clone:
+            # Per Volcengine unidirectional V3 TTS official docs (https://www.volcengine.com/docs/6561/1598757),
+            # Voice Clone ICL 2.0 (seed-icl-2.0) supports Chinese & English by default (explicit_language: zh-cn/en),
+            # does NOT support cross-language synthesis for other foreign languages (ja/ko/fr/de/es/pt/id),
+            # and does NOT support Chinese dialects (Cantonese/Sichuanese/etc.) unless explicitly verified.
+            langs = ["zh-CN", "en"]
+        elif is_tts3 or speaker_low.startswith("multi_"):
+            langs = ["zh-CN", "en"]
+        elif speaker_low.startswith(("en_", "en-")):
+            langs = ["en"]
+        elif speaker_low.startswith(("jp_", "ja_", "ja-")):
+            langs = ["ja"]
+        elif speaker_low.startswith(("kr_", "ko_", "ko-")):
+            langs = ["ko"]
+        elif speaker_low.startswith(("zh_", "bv700", "bv001", "bv002")):
+            langs = ["zh-CN", "en"]
+        else:
+            langs = ["zh-CN"]
+
+        # Detect explicit dialect/language voice naming conventions on preset Volcengine voices
+        if not is_clone:
+            voice_lang_hints = (
+                (("cantonese", "yue", "guangdong"), "yue"),
+                (("sichuan", "chuan"), "zh-sichuan"),
+                (("dongbei", "northeast"), "zh-dongbei"),
+                (("shanghai", "wuyu"), "zh-shanghai"),
+                (("taiwan", "tw_"), "zh-TW"),
+                (("minnan", "hokkien"), "nan"),
+                (("henan",), "zh-henan"),
+                (("shaanxi", "shanxi"), "zh-shaanxi"),
+                (("shandong",), "zh-shandong"),
+                (("japanese", "_jp", "_ja"), "ja"),
+                (("korean", "_kr", "_ko"), "ko"),
+            )
+            for markers, code in voice_lang_hints:
+                if any(m in speaker_low for m in markers) and code not in langs:
+                    langs.append(code)
+    elif "/audio/speech" in low_url or provider.protocol in ("openai_tts", "openai_compatible"):
+        # Standard OpenAI-compatible TTS models are multilingual for major languages (not Chinese dialects by default)
+        langs = ["zh-CN", "en", "ja", "ko", "fr", "de", "es", "ru", "ar", "it", "pt"]
+    else:
+        langs = ["zh-CN"]
+
+    # Honor explicit_language in extra_config or additions if configured
+    additions = extra.get("additions") if isinstance(extra.get("additions"), dict) else {}
+    explicit_lang = extra.get("explicit_language") or additions.get("explicit_language")
+    if explicit_lang:
+        for code in normalize_supported_languages(explicit_lang):
+            if code not in langs:
+                langs.append(code)
+
+    return normalize_supported_languages(langs) or ["zh-CN"]
+
+
+def resolve_tts_language_capabilities(provider: ModelProvider | None) -> dict[str, Any]:
+    """Resolve effective supported languages & source ('manual' | 'api' | 'provider_default') for a TTS provider."""
+    if provider is None:
+        langs = ["zh-CN"]
+        return {
+            "supported_languages": langs,
+            "supported_language_labels": [format_language_label(c) for c in langs],
+            "source": "provider_default",
+        }
+    extra = provider.extra_config if isinstance(provider.extra_config, dict) else {}
+    configured = normalize_supported_languages(extra.get("supported_languages"))
+    raw_source = str(extra.get("language_capability_source") or "").strip().lower()
+    if configured:
+        source = raw_source if raw_source in ("manual", "api", "provider_default") else "manual"
+        return {
+            "supported_languages": configured,
+            "supported_language_labels": [format_language_label(c) for c in configured],
+            "source": source,
+        }
+    defaults = get_default_tts_supported_languages(provider)
+    return {
+        "supported_languages": defaults,
+        "supported_language_labels": [format_language_label(c) for c in defaults],
+        "source": "provider_default",
+    }
+
+
+def extract_languages_from_metadata_payload(payload: Any, model_name: str = "") -> list[str]:
+    """Extract normalized supported language codes from a TTS provider's capability/voices JSON response."""
+    if payload is None:
+        return []
+    target_voice = (model_name or "").strip().lower()
+
+    def _from_entry(entry: dict[str, Any]) -> list[str]:
+        found: list[str] = []
+        for key in ("supported_languages", "languages", "locales", "Locale", "locale", "language", "lang"):
+            val = entry.get(key)
+            if val:
+                found.extend(normalize_supported_languages(val))
+        return normalize_supported_languages(found)
+
+    def _entry_matches_voice(entry: dict[str, Any]) -> bool:
+        if not target_voice:
+            return False
+        for key in ("id", "voice_id", "voice", "name", "short_name", "ShortName", "model", "speaker"):
+            val = str(entry.get(key) or "").strip().lower()
+            if val and val == target_voice:
+                return True
+        return False
+
+    if isinstance(payload, dict):
+        # 1. Voice-specific metadata inside voices / data / models list
+        for list_key in ("voices", "data", "models", "items"):
+            raw_list = payload.get(list_key)
+            if isinstance(raw_list, list):
+                dict_entries = [e for e in raw_list if isinstance(e, dict)]
+                if target_voice:
+                    for entry in dict_entries:
+                        if _entry_matches_voice(entry):
+                            matched_langs = _from_entry(entry)
+                            if matched_langs:
+                                return matched_langs
+                # Fall back to top-level languages if present before aggregating all voices
+                top_langs = _from_entry(payload)
+                if top_langs:
+                    return top_langs
+                agg: list[str] = []
+                for entry in dict_entries:
+                    agg.extend(_from_entry(entry))
+                if agg:
+                    return normalize_supported_languages(agg)
+        # 2. Direct top-level capability object
+        return _from_entry(payload)
+
+    if isinstance(payload, list):
+        dict_entries = [e for e in payload if isinstance(e, dict)]
+        if dict_entries:
+            if target_voice:
+                for entry in dict_entries:
+                    if _entry_matches_voice(entry):
+                        matched_langs = _from_entry(entry)
+                        if matched_langs:
+                            return matched_langs
+            agg = []
+            for entry in dict_entries:
+                agg.extend(_from_entry(entry))
+            return normalize_supported_languages(agg)
+        return normalize_supported_languages(payload)
+
+    return []
+
+
+def normalize_tts_extra_config(slot: str, protocol: str, extra_config: dict[str, Any] | None) -> dict[str, Any]:
+    """Normalize TTS language capability fields in extra_config while preserving manual overrides."""
+    extra = dict(extra_config or {})
+    if slot != "tts" and protocol != "doubao_tts":
+        return extra
+    if "supported_languages" in extra:
+        raw_langs = extra.get("supported_languages")
+        norm = normalize_supported_languages(raw_langs)
+        if norm:
+            extra["supported_languages"] = norm
+            src = str(extra.get("language_capability_source") or "").strip().lower()
+            extra["language_capability_source"] = src if src in ("api", "provider_default", "manual") else "manual"
+        else:
+            extra.pop("supported_languages", None)
+            extra.pop("language_capability_source", None)
+            extra.pop("language_capability_updated_at", None)
+    return extra
+
 EMOTION_SPEED_MAP = {
     "excited": 1.15,
     "happy": 1.08,
@@ -323,19 +691,59 @@ _QUOTE_STYLE_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"(有感情|深情|温柔|轻柔|轻声|悄悄|小声|耳语|委屈|难过|伤心|悲伤|开心|轻快|俏皮|调侃|偷笑|傲娇|生气|气鼓鼓|慵懒|犯困|慢悠悠|放慢|豪迈|激昂|铿锵|热血|燃|搞笑|搞怪|阴阳怪气|冷酷|御姐|撒娇|害羞)"), ""),
 ]
 
-_DIALECT_OR_LANG_GROUP = r"粤语|广东话|四川话|东北话|上海话|台湾腔|港普|闽南语|河南话|陕西话|山东话|方言|日语|日文|英语|英文|韩语"
+_DIALECT_OR_LANG_GROUP = (
+    r"粤语|广东话|广府话|四川话|川渝话|重庆话|成都话|川普|东北话|上海话|沪语|吴语|"
+    r"台湾腔|台湾话|港普|闽南语|闽南话|台语|潮汕话|河南话|陕西话|西安话|山东话|"
+    r"湖南话|长沙话|天津话|南京话|客家话|方言|"
+    r"英语|英文|美式英语|英式英语|日语|日文|日本语|韩语|韩文|朝鲜语|"
+    r"法语|法文|德语|德文|俄语|俄文|俄罗斯语|西班牙语|西语|阿拉伯语|阿语|"
+    r"泰语|泰文|藏语|藏文|维吾尔语|维语|意大利语|意语|葡萄牙语|葡语|"
+    r"越南语|越语|印尼语|印地语|印度语|荷兰语|瑞典语|希腊语|拉丁语|土耳其语|"
+    r"波兰语|马来语|缅甸语|蒙古语|蒙语|"
+    r"火星语|外星语|精灵语|克林贡语|魔法语"
+)
+_NON_LANGUAGE_YU_WORDS: frozenset[str] = frozenset(
+    {
+        "成语", "谜语", "歇后语", "口语", "书面语", "俗语", "谚语", "话语", "言语",
+        "咒语", "寄语", "评语", "结束语", "标语", "术语", "暗语", "密语", "手语",
+        "双关语", "流行语", "网络用语", "母语", "外语", "语文", "语音", "语言",
+        "语气", "语调", "语速", "语境", "语录", "语句", "词句", "短语", "片语",
+        "耳语", "低语", "细语", "轻语", "私语", "梦语", "呓语", "胡语", "乱语",
+        "甜言蜜语", "冷言冷语", "自言自语", "一语", "两语", "三言两语", "千言万语",
+        "中文", "普通话", "汉语", "国语",
+    }
+)
 _DIALECT_EXPLICIT_RE = re.compile(
     rf"(?:用|拿)({_DIALECT_OR_LANG_GROUP})(?:来|再)?(?:说|讲|念|读|复述|配音|翻|翻译)(?:一下|一遍|一句|个)?(?:\s*[，,：:、\s]\s*|[「“\"'])?(.+)"
 )
 _DIALECT_SHORTHAND_RE = re.compile(
     r"^(?:(?:小呆呆|呆呆|小呆|再|来个|换)\s*[,，：:\s]*)?"
-    r"(粤语|广东话|四川话|东北话|上海话|台湾腔|港普|闽南语|河南话|陕西话|山东话)(?:说|讲|版)?\s*[，,：:、]\s*(.+)$"
+    r"(粤语|广东话|四川话|东北话|上海话|台湾腔|港普|闽南语|闽南话|河南话|陕西话|山东话|湖南话|天津话|客家话)(?:说|讲|版)?\s*[，,：:、]\s*(.+)$"
 )
 _DIALECT_NEG_PREFIX_RE = re.compile(
     rf"(?:别|不要|不用|不会|没|干嘛|为啥|为什么|怎么|是不是|能不能|会不会|刚|刚才|之前|已经).{{0,6}}(?:用|拿)?(?:{_DIALECT_OR_LANG_GROUP})"
 )
 _DIALECT_META_TAIL_RE = re.compile(
-    r"^(?:吗|呢|呀|吧|话|话吗|什么|啥|过|了|太难|好难|听不懂|怎么学|是什么|啥意思|好听|不好听|真难)"
+    r"^(?:吗|呢|呀|吧|话|话吗|什么|啥|过|了|太难|好难|听不懂|怎么学|怎么写|怎么拼|是什么|啥意思|好听|不好听|真难)"
+)
+
+_SPEECH_LANG_WITH_VERB_RE = re.compile(
+    rf"(?:用|拿|换|切|转)({_DIALECT_OR_LANG_GROUP})(?:来|再|给我|帮我|替我|跟我)?(?:说|讲|念|读|唱|复述|配音|朗读|朗诵|背诵|背|回复|回|回答|发(?:一?[条段个句])?语音|语音(?:说|讲|念|读|回|回复|唱)?|聊|唠|问好|打个?招呼|自我介绍|介绍)"
+)
+_SPEECH_CUSTOM_YU_RE = re.compile(
+    r"(?:用|拿)([\u4e00-\u9fff]{2,4}语)(?:来|再|给我|帮我|替我|跟我)?(?:说|讲|念|读|唱|复述|配音|朗读|朗诵|回复|发(?:一?[条段个句])?语音|语音(?:说|讲|念|读|回|回复|唱)?)"
+)
+_SPEECH_LANG_COME_RE = re.compile(
+    rf"(?:来|整|说|讲|念|读|唱|发)(?:一?[句段首条个声]|两句|几句|点|些)({_DIALECT_OR_LANG_GROUP})(?:的?(?:语音|歌|话|台词))?(?!课|题|词|字|书|怎么写|怎么拼|难|太难|考试|语法|四级|六级)"
+)
+_SPEECH_LANG_LISTEN_RE = re.compile(
+    rf"(?:想听|听听|听)(?:你|一下你)?(?:用|说|讲|念|读|唱)?({_DIALECT_OR_LANG_GROUP})(?:说|讲|念|读|唱|说话|发语音|语音|吗|吧|呀|啊|$)"
+)
+_SPEECH_LANG_VOICE_NOUN_RE = re.compile(
+    rf"({_DIALECT_OR_LANG_GROUP})(?:的)?(?:语音|版语音|配音|朗读|朗诵|唱)"
+)
+_TEXT_TRANSLATION_ONLY_RE = re.compile(
+    r"(?:怎么写|怎么拼|拼写|什么意思|啥意思|翻译成|译成)"
 )
 
 
@@ -360,6 +768,91 @@ def extract_dialect_recite_request(text: str) -> tuple[str, str] | None:
         if phrase.endswith(("吗", "吗？", "吗?")) and not any(q in cleaned for q in ("，", ",", "：", ":", "「", "“", '"')):
             continue
         return dialect, phrase
+    return None
+
+
+def extract_requested_speech_language(
+    text: str,
+    *,
+    has_reply_quote: bool = False,
+) -> dict[str, str] | None:
+    """Detect if the user is asking the bot to speak/read/sing/voice-reply in a specific language or dialect.
+
+    Returns {"code": canonical_code, "label": display_label, "raw": matched_name} or None.
+    Explicitly ignores `force_text` ("别发语音"), negative/past discussions, and pure text-translation queries.
+    """
+    raw = (text or "").strip()
+    if not raw:
+        return None
+    if any(k in raw for k in FORCE_TEXT_KEYWORDS):
+        return None
+    cleaned = re.sub(r"^@\S+\s*", "", raw).strip()
+    if not cleaned:
+        return None
+
+    # Pure text translation/spelling queries without voice cues should not trigger TTS language refusal
+    has_explicit_voice_cue = any(k in cleaned for k in ("语音", "念", "读", "朗读", "朗诵", "唱", "听听", "配音", "开麦", "声音"))
+    if _TEXT_TRANSLATION_ONLY_RE.search(cleaned) and not has_explicit_voice_cue:
+        return None
+
+    def _pack(lang_raw: str) -> dict[str, str] | None:
+        token = (lang_raw or "").strip()
+        if not token or token in _NON_LANGUAGE_YU_WORDS:
+            return None
+        code = normalize_language_code(token)
+        if not code:
+            return None
+        label = format_language_label(code) if code in TTS_LANGUAGE_CATALOG else token
+        return {"code": code, "label": label, "raw": token}
+
+    # 1. Explicit dialect/language recite request (e.g. "用粤语说，我来跟你玩", "用法语说，你好")
+    recite = extract_dialect_recite_request(cleaned)
+    if recite is not None:
+        return _pack(recite[0])
+
+    # Guard against negative/past/interrogative-only mentions unless followed by an explicit imperative
+    has_imperative_tail = bool(
+        re.search(r"(?:说|讲|念|读|唱|来|整)(?:一?[句段首条个]|两句|几句|一下|一遍)|听听|发(?:一?[条段个句])?语音", cleaned)
+    )
+    if _DIALECT_NEG_PREFIX_RE.search(cleaned) and not has_imperative_tail:
+        return None
+
+    # 2. Quoted read with language/dialect cue (e.g. reply to quote + "用日语念一下" / "粤语读")
+    if has_reply_quote and (
+        any(k in cleaned for k in READ_QUOTE_KEYWORDS)
+        or _READ_QUOTE_IMPERATIVE_RE.search(_PAST_NARRATIVE_RE.sub("", _VOICE_NOISE_COMPOUNDS_RE.sub("", cleaned)))
+    ):
+        m_q = re.search(rf"({_DIALECT_OR_LANG_GROUP})", cleaned)
+        if m_q:
+            return _pack(m_q.group(1))
+        m_q_custom = re.search(r"([\u4e00-\u9fff]{2,4}语)", cleaned)
+        if m_q_custom:
+            packed = _pack(m_q_custom.group(1))
+            if packed:
+                return packed
+
+    # 3. Direct speech / voice / singing requests in a named language or dialect
+    for pat in (
+        _SPEECH_LANG_WITH_VERB_RE,
+        _SPEECH_LANG_COME_RE,
+        _SPEECH_LANG_LISTEN_RE,
+        _SPEECH_LANG_VOICE_NOUN_RE,
+    ):
+        m = pat.search(cleaned)
+        if m:
+            # Exclude pure yes/no questions like "你会用粤语说吗" without imperative
+            tail = cleaned[m.end() :].strip()
+            if tail in ("吗", "吗？", "吗?", "么", "么？", "不", "不了") and not has_imperative_tail:
+                continue
+            return _pack(m.group(1))
+
+    # 4. Fictional or less-common "用XX语说/念/唱/发语音" (e.g. "用火星语说一段")
+    m_custom = _SPEECH_CUSTOM_YU_RE.search(cleaned)
+    if m_custom:
+        packed = _pack(m_custom.group(1))
+        if packed:
+            return packed
+
     return None
 
 
@@ -394,6 +887,7 @@ def detect_voice_intent(text: str, has_reply_quote: bool = False) -> str:
         or _VOICE_REQUEST_RE.search(t)
         or _RECITE_IMPERATIVE_RE.search(scrubbed)
         or extract_dialect_recite_request(t) is not None
+        or _SPEECH_LANG_VOICE_NOUN_RE.search(t) is not None
     ):
         return "answer_voice"
     return "default"
@@ -635,6 +1129,7 @@ class DoubaoTTSService:
         synthesizer: Callable[[str, dict[str, Any], float], Awaitable[tuple[bytes, float]]] | None = None,
         daily_char_limit: int = 5000,
         timezone_name: str = "Asia/Shanghai",
+        default_supported_languages: list[str] | None = None,
     ) -> None:
         self.master_key = master_key
         self.max_duration_seconds = max_duration_seconds
@@ -645,7 +1140,178 @@ class DoubaoTTSService:
         self._synthesizer = synthesizer
         self.daily_char_limit = int(daily_char_limit)
         self.timezone_name = timezone_name
+        self.default_supported_languages = (
+            normalize_supported_languages(default_supported_languages)
+            if default_supported_languages is not None
+            else None
+        )
         self._http_client: httpx.AsyncClient | None = None
+
+    async def get_active_provider(self, session: AsyncSession) -> ModelProvider | None:
+        if session is None or not hasattr(session, "execute"):
+            return None
+        stmt = (
+            select(ModelProvider)
+            .where(ModelProvider.slot == "tts", ModelProvider.is_enabled.is_(True))
+            .order_by(ModelProvider.role.desc())
+        )
+        return (await session.execute(stmt)).scalars().first()
+
+    async def get_language_capabilities(self, session: AsyncSession) -> dict[str, Any]:
+        """Resolve active TTS provider's supported languages (manual > api > provider_default)."""
+        provider = await self.get_active_provider(session)
+        if provider is not None:
+            caps = resolve_tts_language_capabilities(provider)
+            return {**caps, "provider_id": provider.id, "provider_name": provider.name, "configured": True}
+        if self._synthesizer is not None:
+            if self.default_supported_languages is not None:
+                langs = list(self.default_supported_languages)
+                return {
+                    "supported_languages": langs,
+                    "supported_language_labels": [format_language_label(c) for c in langs],
+                    "source": "manual",
+                    "provider_id": None,
+                    "provider_name": "injected_synthesizer",
+                    "configured": True,
+                }
+            return {
+                "supported_languages": [],
+                "supported_language_labels": [],
+                "source": "unrestricted_mock",
+                "provider_id": None,
+                "provider_name": "injected_synthesizer",
+                "configured": True,
+            }
+        return {
+            "supported_languages": [],
+            "supported_language_labels": [],
+            "source": "unconfigured",
+            "provider_id": None,
+            "provider_name": None,
+            "configured": False,
+        }
+
+    async def check_language_support(self, session: AsyncSession, requested_lang: str) -> dict[str, Any]:
+        """Check whether the currently enabled TTS provider supports speaking `requested_lang`."""
+        req_code = normalize_language_code(requested_lang)
+        caps = await self.get_language_capabilities(session)
+        if caps["source"] == "unrestricted_mock":
+            return {**caps, "requested_code": req_code, "supported": True}
+        if not caps["configured"]:
+            return {**caps, "requested_code": req_code, "supported": False}
+        supported = is_language_supported(req_code, caps["supported_languages"])
+        return {**caps, "requested_code": req_code, "supported": supported}
+
+    @staticmethod
+    def _candidate_capability_urls(provider: ModelProvider) -> list[str]:
+        extra = provider.extra_config if isinstance(provider.extra_config, dict) else {}
+        explicit_urls: list[str] = []
+        for key in ("capabilities_url", "voices_url", "languages_url"):
+            u = str(extra.get(key) or "").strip()
+            if u.startswith(("http://", "https://")) and u not in explicit_urls:
+                explicit_urls.append(u)
+        if explicit_urls:
+            return explicit_urls
+
+        if _is_volcengine_tts_provider(provider):
+            # Volcengine openspeech / volces TTS APIs do not provide a public voice-language metadata endpoint
+            return []
+
+        base = str(provider.base_url or "").strip().rstrip("/")
+        if not base.startswith(("http://", "https://")):
+            return []
+        root = base
+        for suffix in (
+            "/audio/speech",
+            "/text-to-speech",
+            "/synthesize",
+            "/speech",
+            "/tts",
+        ):
+            if root.lower().endswith(suffix):
+                root = root[: -len(suffix)].rstrip("/")
+                break
+        candidates = [f"{root}/voices", f"{root}/capabilities"]
+        return list(dict.fromkeys(candidates))
+
+    @staticmethod
+    async def discover_language_capabilities(
+        provider: ModelProvider,
+        api_key: str,
+        *,
+        http_client: httpx.AsyncClient | None = None,
+        response_headers: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        """Actively query remote TTS metadata endpoints (or headers) for supported languages,
+        falling back cleanly to conservative protocol/resource defaults when unsupported by the vendor API.
+        """
+        extra = provider.extra_config if isinstance(provider.extra_config, dict) else {}
+
+        # 1. Check response headers if provided (e.g. X-Supported-Languages / X-TTS-Supported-Languages)
+        if response_headers:
+            lower_hdrs = {str(k).lower(): str(v) for k, v in response_headers.items()}
+            for h_key in ("x-tts-supported-languages", "x-supported-languages", "x-voice-languages"):
+                if lower_hdrs.get(h_key):
+                    hdr_langs = normalize_supported_languages(lower_hdrs[h_key])
+                    if hdr_langs:
+                        return {
+                            "supported_languages": hdr_langs,
+                            "supported_language_labels": [format_language_label(c) for c in hdr_langs],
+                            "source": "api",
+                            "endpoint": f"header:{h_key}",
+                        }
+
+        # 2. Query remote capability / voices metadata endpoints when available
+        urls = DoubaoTTSService._candidate_capability_urls(provider)
+        if urls:
+            headers: dict[str, str] = {"Accept": "application/json"}
+            if isinstance(extra.get("extra_headers"), dict):
+                headers.update({str(k): str(v) for k, v in extra["extra_headers"].items()})
+            if api_key:
+                headers.setdefault("Authorization", f"Bearer {api_key}")
+            from contextlib import nullcontext
+
+            client_ctx = nullcontext(http_client) if http_client is not None else httpx.AsyncClient(timeout=5.0)
+            async with client_ctx as client:
+                for url in urls:
+                    try:
+                        resp = await client.get(url, headers=headers, timeout=5.0)
+                        if resp.status_code >= 400:
+                            continue
+                        hdr_val = (
+                            resp.headers.get("x-tts-supported-languages")
+                            or resp.headers.get("x-supported-languages")
+                            or ""
+                        )
+                        if hdr_val:
+                            hdr_langs = normalize_supported_languages(hdr_val)
+                            if hdr_langs:
+                                return {
+                                    "supported_languages": hdr_langs,
+                                    "supported_language_labels": [format_language_label(c) for c in hdr_langs],
+                                    "source": "api",
+                                    "endpoint": url,
+                                }
+                        data = resp.json()
+                        langs = extract_languages_from_metadata_payload(data, model_name=provider.model_name)
+                        if langs:
+                            return {
+                                "supported_languages": langs,
+                                "supported_language_labels": [format_language_label(c) for c in langs],
+                                "source": "api",
+                                "endpoint": url,
+                            }
+                    except Exception as exc:
+                        logger.debug("TTS language capability probe skipped for %s: %s", url, exc)
+
+        # 3. Graceful fallback to protocol/resource defaults
+        defaults = get_default_tts_supported_languages(provider)
+        return {
+            "supported_languages": defaults,
+            "supported_language_labels": [format_language_label(c) for c in defaults],
+            "source": "provider_default",
+            "endpoint": None,
+        }
 
     def _resolve_concurrency(self, provider: ModelProvider | None) -> tuple[asyncio.Semaphore, int]:
         raw = (provider.extra_config or {}).get("max_concurrency") if provider is not None else None

@@ -33,7 +33,29 @@ interface ProviderItem {
   cooldown_active?: boolean;
   cooldown_remaining_seconds?: number;
   cooldown_reason?: string;
+  supported_languages?: string[];
+  supported_language_labels?: string[];
+  language_capability_source?: 'api' | 'provider_default' | 'manual' | string;
 }
+
+const LANG_SOURCE_LABELS: Record<string, string> = {
+  api: 'API探测',
+  provider_default: '默认推断',
+  manual: '手动配置',
+};
+
+const QUICK_TTS_LANGUAGES: Array<{ code: string; label: string }> = [
+  { code: 'zh-CN', label: '中文' },
+  { code: 'en', label: '英语' },
+  { code: 'yue', label: '粤语' },
+  { code: 'ja', label: '日语' },
+  { code: 'ko', label: '韩语' },
+  { code: 'zh-sichuan', label: '四川话' },
+  { code: 'zh-dongbei', label: '东北话' },
+  { code: 'zh-shanghai', label: '上海话' },
+  { code: 'nan', label: '闽南语' },
+  { code: 'fr', label: '法语' },
+];
 
 interface DiscoveredModelItem {
   id: string;
@@ -55,6 +77,7 @@ const providerSchema = z.object({
   tts_voice_type: z.string().optional(),
   tts_resource_id: z.string().optional(),
   tts_max_concurrency: z.coerce.number().int().min(1, '并发数至少为 1').max(10, '并发数最大为 10').optional(),
+  tts_supported_languages: z.string().optional(),
   timeout_seconds: z.coerce.number().int().min(3).max(180),
   rate_limit_rpm: z.coerce.number().int().min(1).max(10000),
   extra_json: z.string().optional(),
@@ -67,7 +90,20 @@ export function ModelsPage() {
   const [sheetOpen, setSheetOpen] = useState(false);
   const [editing, setEditing] = useState<ProviderItem | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<ProviderItem | null>(null);
-  const [probeMap, setProbeMap] = useState<Record<number, { ok: boolean; latency_ms?: number; error?: string; sample_reply?: string }>>({});
+  const [probeMap, setProbeMap] = useState<
+    Record<
+      number,
+      {
+        ok: boolean;
+        latency_ms?: number;
+        error?: string;
+        sample_reply?: string;
+        supported_languages?: string[];
+        supported_language_labels?: string[];
+        language_capability_source?: string;
+      }
+    >
+  >({});
   const [jsonOpen, setJsonOpen] = useState(false);
   const [submitErr, setSubmitErr] = useState<string | null>(null);
   const [discoveredModels, setDiscoveredModels] = useState<DiscoveredModelItem[]>([]);
@@ -94,6 +130,7 @@ export function ModelsPage() {
       tts_voice_type: '',
       tts_resource_id: 'doubao-seed-tts-3.0',
       tts_max_concurrency: 1,
+      tts_supported_languages: '',
       timeout_seconds: 30,
       rate_limit_rpm: 60,
       extra_json: '',
@@ -137,6 +174,7 @@ export function ModelsPage() {
       tts_voice_type: '',
       tts_resource_id: 'doubao-seed-tts-3.0',
       tts_max_concurrency: 1,
+      tts_supported_languages: '',
       timeout_seconds: defaultSlot === 'web_search' ? 10 : 30,
       rate_limit_rpm: 60,
       extra_json: '',
@@ -174,6 +212,16 @@ export function ModelsPage() {
               : 'seed-tts-2.0');
     const rawConc = Number(extra.max_concurrency);
     const ttsMaxConc = Number.isInteger(rawConc) && rawConc >= 1 && rawConc <= 10 ? rawConc : 1;
+    const rawLangSource = typeof extra.language_capability_source === 'string' ? extra.language_capability_source.trim().toLowerCase() : '';
+    const rawLangs = Array.isArray(extra.supported_languages)
+      ? extra.supported_languages.map(x => String(x || '').trim()).filter(Boolean)
+      : typeof extra.supported_languages === 'string'
+        ? extra.supported_languages.split(/[,，;；\s]+/).map(x => x.trim()).filter(Boolean)
+        : [];
+    const manualLangsText =
+      rawLangs.length > 0 && rawLangSource !== 'api' && rawLangSource !== 'provider_default'
+        ? rawLangs.join(', ')
+        : '';
     delete extra.appid;
     delete extra.voice_type;
     delete extra.max_concurrency;
@@ -181,6 +229,9 @@ export function ModelsPage() {
       delete extra.model_id;
       delete extra.resource_id;
       delete extra.cluster;
+      delete extra.supported_languages;
+      delete extra.language_capability_source;
+      delete extra.language_capability_updated_at;
     }
     const remJson = Object.keys(extra).length ? JSON.stringify(extra, null, 2) : '';
     setJsonOpen(Boolean(remJson));
@@ -196,6 +247,7 @@ export function ModelsPage() {
       tts_voice_type: voice,
       tts_resource_id: inferredResId,
       tts_max_concurrency: ttsMaxConc,
+      tts_supported_languages: manualLangsText,
       timeout_seconds: p.timeout_seconds,
       rate_limit_rpm: p.rate_limit_rpm,
       extra_json: remJson,
@@ -221,6 +273,33 @@ export function ModelsPage() {
         }
         const conc = Math.max(1, Math.min(10, Math.floor(Number(values.tts_max_concurrency) || 1)));
         extraObj.max_concurrency = conc;
+        const manualTokens = (values.tts_supported_languages || '')
+          .split(/[,，;；、\n]+/)
+          .map(s => s.trim())
+          .filter(Boolean);
+        if (manualTokens.length > 0) {
+          extraObj.supported_languages = manualTokens;
+          extraObj.language_capability_source = 'manual';
+        } else {
+          // Preserve cached api/default metadata if user didn't set a manual override,
+          // or clear a previous manual override so backend reverts to auto/default.
+          const prevSrc = String(editing?.extra_config?.language_capability_source || '').toLowerCase();
+          if (
+            editing &&
+            (prevSrc === 'api' || prevSrc === 'provider_default') &&
+            Array.isArray(editing.extra_config?.supported_languages)
+          ) {
+            extraObj.supported_languages = editing.extra_config.supported_languages;
+            extraObj.language_capability_source = prevSrc;
+            if (editing.extra_config?.language_capability_updated_at) {
+              extraObj.language_capability_updated_at = editing.extra_config.language_capability_updated_at;
+            }
+          } else {
+            delete extraObj.supported_languages;
+            delete extraObj.language_capability_source;
+            delete extraObj.language_capability_updated_at;
+          }
+        }
       }
 
       const body: Record<string, unknown> = {
@@ -263,7 +342,15 @@ export function ModelsPage() {
 
   const probeMutation = useMutation({
     mutationFn: (id: number) =>
-      apiFetch<{ ok: boolean; latency_ms?: number; error?: string; sample_reply?: string }>(`/api/providers/${id}/test`, {
+      apiFetch<{
+        ok: boolean;
+        latency_ms?: number;
+        error?: string;
+        sample_reply?: string;
+        supported_languages?: string[];
+        supported_language_labels?: string[];
+        language_capability_source?: string;
+      }>(`/api/providers/${id}/test`, {
         method: 'POST',
       }),
     onSuccess: (res, id) => {
@@ -460,6 +547,25 @@ export function ModelsPage() {
                             </code>
                           </div>
 
+                          {p.slot === 'tts' && (p.supported_languages?.length || p.supported_language_labels?.length) ? (
+                            <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                              <span className="text-[var(--text-muted)]">支持语种：</span>
+                              {(p.supported_language_labels?.length
+                                ? p.supported_language_labels
+                                : p.supported_languages || []
+                              ).map(lang => (
+                                <Badge key={lang} variant="neutral">
+                                  {lang}
+                                </Badge>
+                              ))}
+                              {p.language_capability_source && (
+                                <Badge variant={p.language_capability_source === 'manual' ? 'accent' : 'info'}>
+                                  {LANG_SOURCE_LABELS[p.language_capability_source] || p.language_capability_source}
+                                </Badge>
+                              )}
+                            </div>
+                          ) : null}
+
                           {p.cooldown_active && (
                             <div className="rounded-lg border border-[var(--warn-border)] bg-[var(--warn-bg)] px-2.5 py-1.5 text-[11.5px] text-[var(--warn-fg)]">
                               自动切备路：{p.cooldown_reason || '触发熔断冷却保护'}
@@ -475,7 +581,15 @@ export function ModelsPage() {
                               }`}
                             >
                               {probe.ok
-                                ? `测活通过 (${probe.latency_ms}ms)：${probe.sample_reply || 'OK'}`
+                                ? `测活通过 (${probe.latency_ms}ms)：${probe.sample_reply || 'OK'}${
+                                    probe.supported_language_labels?.length
+                                      ? ` · 支持语种：${probe.supported_language_labels.join(' / ')} (${
+                                          LANG_SOURCE_LABELS[probe.language_capability_source || ''] ||
+                                          probe.language_capability_source ||
+                                          '默认'
+                                        })`
+                                      : ''
+                                  }`
                                 : `测活失败：${probe.error || '未知错误'}`}
                             </div>
                           )}
@@ -691,6 +805,89 @@ export function ModelsPage() {
                 >
                   <Input type="number" min={1} max={10} {...form.register('tts_max_concurrency')} />
                 </Field>
+              </div>
+              <div className="col-span-2 space-y-2 border-t border-[var(--border-subtle)] pt-2.5">
+                {editing?.slot === 'tts' && (
+                  <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
+                    <span>当前生效语种：</span>
+                    {(editing.supported_language_labels?.length
+                      ? editing.supported_language_labels
+                      : editing.supported_languages || ['中文(普通话)']
+                    ).map(lang => (
+                      <Badge key={lang} variant="neutral">
+                        {lang}
+                      </Badge>
+                    ))}
+                    {editing.language_capability_source && (
+                      <Badge variant={editing.language_capability_source === 'manual' ? 'accent' : 'info'}>
+                        {LANG_SOURCE_LABELS[editing.language_capability_source] || editing.language_capability_source}
+                      </Badge>
+                    )}
+                  </div>
+                )}
+                <Field
+                  label="支持语种手动覆写 (supported_languages)"
+                  hint="逗号分隔语种代码或中文名（如 zh-CN, en, yue, ja）；留空则使用测活探测或协议保守默认。请求未支持语种时将自然文字回复「不会说」，不强行合成翻车语音。"
+                >
+                  <div className="flex gap-2">
+                    <Input
+                      {...form.register('tts_supported_languages')}
+                      placeholder={
+                        editing?.supported_languages?.length
+                          ? `留空自动使用：${editing.supported_languages.join(', ')}`
+                          : '留空使用探测/默认，如 zh-CN, en, yue'
+                      }
+                      className="flex-1"
+                    />
+                    {form.watch('tts_supported_languages')?.trim() && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        onClick={() => form.setValue('tts_supported_languages', '')}
+                      >
+                        恢复自动
+                      </Button>
+                    )}
+                  </div>
+                </Field>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-[11px] text-[var(--text-muted)]">快捷增删：</span>
+                  {QUICK_TTS_LANGUAGES.map(item => {
+                    const curTokens = (form.watch('tts_supported_languages') || '')
+                      .split(/[,，;；、\n]+/)
+                      .map(s => s.trim())
+                      .filter(Boolean);
+                    const active = curTokens.some(t => t.toLowerCase() === item.code.toLowerCase() || t === item.label);
+                    return (
+                      <button
+                        key={item.code}
+                        type="button"
+                        onClick={() => {
+                          const baseTokens = curTokens.length
+                            ? curTokens
+                            : (editing?.supported_languages || ['zh-CN']);
+                          const exists = baseTokens.some(
+                            t => t.toLowerCase() === item.code.toLowerCase() || t === item.label,
+                          );
+                          const next = exists
+                            ? baseTokens.filter(
+                                t => t.toLowerCase() !== item.code.toLowerCase() && t !== item.label,
+                              )
+                            : [...baseTokens, item.code];
+                          form.setValue('tts_supported_languages', next.join(', '));
+                        }}
+                        className={`rounded-md border px-2 py-0.5 text-[11px] transition-colors cursor-pointer ${
+                          active
+                            ? 'border-[var(--accent)] bg-[var(--accent)]/15 text-[var(--accent)] font-medium'
+                            : 'border-[var(--border-subtle)] text-[var(--text-secondary)] hover:bg-black/5 dark:hover:bg-white/10'
+                        }`}
+                      >
+                        {item.label} ({item.code})
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
             </div>
           )}

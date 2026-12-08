@@ -25,6 +25,7 @@ from fastapi import WebSocket
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.access_control import check_outbound_access, get_access_control
 from app.models.db import ChatMessage, OutboxDelivery
 from app.models.schemas import MessageEnvelope
 
@@ -46,12 +47,14 @@ class SnowLumaAdapter:
         access_token: str = "",
         bot_qq: int = 0,
         http_access_token: str = "",
+        admin_qq: int = 0,
     ) -> None:
         self.ws_url = ws_url
         self.http_url = http_url.rstrip("/")
         self.access_token = access_token
         self.http_access_token = http_access_token
         self.bot_qq = bot_qq
+        self.admin_qq = int(admin_qq or 0)
 
         self._reverse_ws: WebSocket | None = None
         self._forward_ws: Any = None
@@ -225,6 +228,20 @@ class SnowLumaAdapter:
         msg = str(res.get("message") or res.get("wording") or res.get("msg") or "").lower()
         return retcode in (1404, 404, -1) or any(tok in msg for tok in ("unsupported", "not found", "不支持", "未知action"))
 
+    async def _check_outbound_access(
+        self,
+        session: AsyncSession | None,
+        scene: str,
+        target_id: int,
+        *,
+        bypass_acl: bool = False,
+    ) -> tuple[bool, str]:
+        """Unified outbound access_control defense-in-depth before any OneBot send."""
+        if bypass_acl or session is None or not hasattr(session, "execute"):
+            return True, "bypass"
+        cfg = await get_access_control(session)
+        return check_outbound_access(cfg, scene=scene, target_id=int(target_id or 0), admin_qq=self.admin_qq)
+
     async def send_group_ping(
         self,
         session: AsyncSession,
@@ -232,10 +249,47 @@ class SnowLumaAdapter:
         target_qq: int,
         text: str,
         request_id: str | None = None,
+        bypass_acl: bool = False,
     ) -> OutboxDelivery:
         """Send an @target_qq group message and return persisted OutboxDelivery receipt."""
         echo = f"ping_{uuid.uuid4().hex[:12]}"
         clean_text = (text or "").strip() or "喊你一下"
+        allowed, acl_reason = await self._check_outbound_access(
+            session, "group", int(group_id), bypass_acl=bypass_acl
+        )
+        if not allowed:
+            logger.warning(
+                "SnowLuma outbound send_group_ping blocked by access_control: group_id=%s target_qq=%s reason=%s",
+                group_id,
+                target_qq,
+                acl_reason,
+            )
+            delivery = OutboxDelivery(
+                scene="group",
+                target_id=int(group_id),
+                payload_text=f"@{target_qq} {clean_text}",
+                status="blocked",
+                onebot_status="blocked",
+                error_message=f"blocked_by_access_control:{acl_reason}",
+                request_id=request_id,
+                onebot_echo=echo,
+                feedback_status="none",
+            )
+            session.add(delivery)
+            self.sent_log.append(
+                {
+                    "scene": "group",
+                    "target_id": int(group_id),
+                    "ping_qq": int(target_qq),
+                    "text": clean_text,
+                    "status": "blocked",
+                    "reason": acl_reason,
+                    "message_id": None,
+                }
+            )
+            await session.flush()
+            return delivery
+
         delivery = OutboxDelivery(
             scene="group",
             target_id=int(group_id),
@@ -660,9 +714,45 @@ class SnowLumaAdapter:
         target_id: int,
         text: str,
         reply_to_msg_id: str | None = None,
+        bypass_acl: bool = False,
     ) -> OutboxDelivery:
         """Send message via SnowLuma OneBot v11 WS/HTTP and record Outbox audit entry."""
         echo = f"out_{uuid.uuid4().hex[:12]}"
+        allowed, acl_reason = await self._check_outbound_access(
+            session, scene, int(target_id), bypass_acl=bypass_acl
+        )
+        if not allowed:
+            logger.warning(
+                "SnowLuma outbound send_message blocked by access_control: scene=%s target_id=%s reason=%s",
+                scene,
+                target_id,
+                acl_reason,
+            )
+            delivery = OutboxDelivery(
+                scene=scene,
+                target_id=target_id,
+                reply_to_msg_id=reply_to_msg_id,
+                payload_text=text,
+                status="blocked",
+                onebot_status="blocked",
+                error_message=f"blocked_by_access_control:{acl_reason}",
+                onebot_echo=echo,
+                feedback_status="none",
+            )
+            session.add(delivery)
+            self.sent_log.append(
+                {
+                    "scene": scene,
+                    "target_id": target_id,
+                    "reply_to_msg_id": reply_to_msg_id,
+                    "text": text,
+                    "status": "blocked",
+                    "reason": acl_reason,
+                }
+            )
+            await session.flush()
+            return delivery
+
         delivery = OutboxDelivery(
             scene=scene,
             target_id=target_id,
@@ -762,9 +852,37 @@ class SnowLumaAdapter:
         scene: str,
         target_id: int,
         audio_b64: str,
+        bypass_acl: bool = False,
     ) -> OutboxDelivery:
         """Send synthesized Doubao TTS audio as OneBot v11 record segment via SnowLuma."""
         echo = f"tts_{uuid.uuid4().hex[:12]}"
+        allowed, acl_reason = await self._check_outbound_access(
+            session, scene, int(target_id), bypass_acl=bypass_acl
+        )
+        if not allowed:
+            logger.warning(
+                "SnowLuma outbound send_voice blocked by access_control: scene=%s target_id=%s reason=%s",
+                scene,
+                target_id,
+                acl_reason,
+            )
+            delivery = OutboxDelivery(
+                scene=scene,
+                target_id=target_id,
+                payload_text="[voice:record]",
+                status="blocked",
+                onebot_status="blocked",
+                error_message=f"blocked_by_access_control:{acl_reason}",
+                onebot_echo=echo,
+                feedback_status="none",
+            )
+            session.add(delivery)
+            self.sent_log.append(
+                {"scene": scene, "target_id": target_id, "type": "voice", "status": "blocked", "reason": acl_reason}
+            )
+            await session.flush()
+            return delivery
+
         delivery = OutboxDelivery(
             scene=scene,
             target_id=target_id,
@@ -815,9 +933,44 @@ class SnowLumaAdapter:
         scene: str,
         target_id: int,
         sticker_url_or_path: str,
+        bypass_acl: bool = False,
     ) -> OutboxDelivery:
         """Send an image segment marked as a QQ sticker (sub_type=1) via SnowLuma OneBot v11."""
         echo = f"stk_{uuid.uuid4().hex[:12]}"
+        allowed, acl_reason = await self._check_outbound_access(
+            session, scene, int(target_id), bypass_acl=bypass_acl
+        )
+        if not allowed:
+            logger.warning(
+                "SnowLuma outbound send_sticker blocked by access_control: scene=%s target_id=%s reason=%s",
+                scene,
+                target_id,
+                acl_reason,
+            )
+            delivery = OutboxDelivery(
+                scene=scene,
+                target_id=target_id,
+                payload_text=f"[sticker:{sticker_url_or_path}]",
+                status="blocked",
+                onebot_status="blocked",
+                error_message=f"blocked_by_access_control:{acl_reason}",
+                onebot_echo=echo,
+                feedback_status="none",
+            )
+            session.add(delivery)
+            self.sent_log.append(
+                {
+                    "scene": scene,
+                    "target_id": target_id,
+                    "type": "sticker",
+                    "file": sticker_url_or_path,
+                    "status": "blocked",
+                    "reason": acl_reason,
+                }
+            )
+            await session.flush()
+            return delivery
+
         delivery = OutboxDelivery(
             scene=scene,
             target_id=target_id,
