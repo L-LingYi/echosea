@@ -415,3 +415,59 @@ async def test_proactive_bubble_restrained_and_cold_cooldown(
     )
     assert await runtime.maybe_proactive_bubble("group:888") is False
     await runtime.stop()
+
+
+def test_group_mention_context_preserves_direct_at_and_empty_text() -> None:
+    now = datetime(2026, 5, 10, 18, 5, tzinfo=timezone.utc)
+    state = AgentState(global_state=GlobalState(energy=80.0, last_updated_at=now))
+    ch = state.get_channel("group:888", now)
+
+    ev_with_text = UnifiedEvent(
+        event_id="m-at-text",
+        platform="snowluma",
+        channel_id="group:888",
+        channel_type="group",
+        event_type=EventType.MENTION,
+        text="你谁啊",
+        timestamp=now,
+    )
+    ctx_with_text = format_subconscious_context(
+        now=now,
+        global_state=state.global_state,
+        channel_state=ch,
+        latest_events=[ev_with_text],
+        recent_history=[ev_with_text],
+        lessons=[],
+        memes=[],
+        world_items=[],
+        persona_name="小呆呆",
+        self_aliases=["小呆呆", "呆呆"],
+        persona_anchors=["松弛聊天"],
+    )
+    assert "- 本轮是否被直接@：是（明确在叫你）" in ctx_with_text
+    assert "[@了你] 你谁啊" in ctx_with_text
+
+    ev_pure_at = UnifiedEvent(
+        event_id="m-at-empty",
+        platform="snowluma",
+        channel_id="group:888",
+        channel_type="group",
+        event_type=EventType.MENTION,
+        text="   ",
+        timestamp=now,
+    )
+    ctx_pure_at = format_subconscious_context(
+        now=now,
+        global_state=state.global_state,
+        channel_state=ch,
+        latest_events=[ev_pure_at],
+        recent_history=[ev_pure_at],
+        lessons=[],
+        memes=[],
+        world_items=[],
+        persona_name="小呆呆",
+        self_aliases=["小呆呆", "呆呆"],
+        persona_anchors=["松弛聊天"],
+    )
+    assert "- 本轮是否被直接@：是（明确在叫你）" in ctx_pure_at
+    assert "[@了你] (仅@了一下，没说话)" in ctx_pure_at

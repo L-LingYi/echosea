@@ -2,7 +2,7 @@
 
 from datetime import datetime
 
-from echosea.domain.events import IdentitySnapshot, UnifiedEvent
+from echosea.domain.events import EventType, IdentitySnapshot, UnifiedEvent
 from echosea.domain.memory import (
     DynamicMeme,
     EpisodicMemory,
@@ -80,6 +80,11 @@ def format_subconscious_context(
             p_lines.append(
                 f"- 名字：{persona_name or aliases[0]} | 常见称呼：{', '.join(aliases)}"
             )
+        p_lines.append(
+            "- 本轮是否被直接@：是（明确在叫你）"
+            if direct_at
+            else "- 本轮是否被直接@：否"
+        )
         if alias_hits and not direct_at:
             p_lines.append(
                 f"- 本轮非@自称感知：是（有人提到了「{'、'.join(alias_hits)}」，请自然提高关注度并自主决定是否回应）"
@@ -139,7 +144,14 @@ def format_subconscious_context(
         who = ev.sender.primary_alias if ev.sender else "系统"
         gap_min = max(0, int((now - ev.timestamp).total_seconds() // 60))
         quote_hint = f" (回复 {ev.quoted.sender_label}: {ev.quoted.text[:24]})" if ev.quoted else ""
-        hist_lines.append(f"- [{ev.timestamp.strftime('%H:%M')} | {gap_min}分前] {who}{quote_hint}: {ev.text}")
+        body = ev.text.strip()
+        if ev.event_type == EventType.MENTION:
+            rendered_text = f"[@了你] {body}" if body else "[@了你] (仅@了一下，没说话)"
+        else:
+            rendered_text = ev.text
+        hist_lines.append(
+            f"- [{ev.timestamp.strftime('%H:%M')} | {gap_min}分前] {who}{quote_hint}: {rendered_text}"
+        )
     sections.append("[近期对话流]\n" + "\n".join(hist_lines))
 
     return "\n\n".join(sections)
