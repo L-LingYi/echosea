@@ -1,0 +1,595 @@
+"""PostgreSQL 17 + pgvector unified StoragePort with graceful non-embedding fallback.
+
+Strictly designed for isolated database `echosea_v3`. Applies pre-storage
+credential sanitization on all persisted text and supports cross-channel memory
+recall with explicit source labels.
+"""
+
+import json
+from datetime import datetime
+from typing import Any
+
+from echosea.domain.memory import (
+    MAX_CORE_PROPOSALS_PENDING,
+    CorePersonaProposal,
+    DynamicMeme,
+    EpisodicMemory,
+    FeedbackOutcome,
+    IdentityProfile,
+    LingeringThought,
+    MemeKind,
+    UtteranceFeedback,
+    WorldContextItem,
+)
+from echosea.domain.state import AgentState
+from echosea.infra.sanitizer import sanitize_credentials
+from echosea.ports.media import EmbeddingPort
+
+
+def _vec_literal(vec: list[float] | None) -> str | None:
+    if not vec:
+        return None
+    return "[" + ",".join(f"{x:.6f}" for x in vec) + "]"
+
+
+class PostgresStorage:
+    """Async PostgreSQL + pgvector implementation of StoragePort (psycopg v3 pool)."""
+
+    def __init__(
+        self,
+        pool: Any,
+        *,
+        embedder: EmbeddingPort | None = None,
+    ) -> None:
+        self._pool = pool
+        self._embedder = embedder
+
+    @classmethod
+    async def from_dsn(
+        cls, dsn: str, *, embedder: EmbeddingPort | None = None
+    ) -> "PostgresStorage":
+        """Create an async psycopg_pool connection pool for echosea_v3."""
+        from psycopg_pool import AsyncConnectionPool
+
+        pool = AsyncConnectionPool(conninfo=dsn, open=False, min_size=1, max_size=8)
+        await pool.open()
+        return cls(pool, embedder=embedder)
+
+    async def close(self) -> None:
+        await self._pool.close()
+
+    async def _maybe_embed(self, text: str) -> str | None:
+        if self._embedder is None or not text.strip():
+            return None
+        try:
+            vec = await self._embedder.embed(text)
+            return _vec_literal(vec)
+        except Exception:
+            return None
+
+    # --- Identity Graph ---
+    async def resolve_identity(
+        self, platform: str, platform_user_id: str
+    ) -> IdentityProfile | None:
+        sql = """
+            SELECT i.canonical_id, i.primary_alias, i.nicknames, i.intimacy,
+                   i.interaction_style, i.profile_summary, i.updated_at
+            FROM identity_bindings b
+            JOIN identities i ON i.canonical_id = b.canonical_id
+            WHERE b.platform = %s AND b.platform_user_id = %s
+        """
+        async with self._pool.connection() as conn:
+            cur = await conn.execute(sql, (platform, platform_user_id))
+            row = await cur.fetchone()
+        if row is None:
+            return None
+        return IdentityProfile(
+            canonical_id=row[0],
+            primary_alias=row[1],
+            nicknames=list(row[2] or []),
+            platform_bindings={f"{platform}:{platform_user_id}": row[1]},
+            intimacy=float(row[3]),
+            interaction_style=row[4] or "",
+            profile_summary=row[5] or "",
+            updated_at=row[6],
+        )
+
+    async def find_identities_by_text(self, text: str) -> list[IdentityProfile]:
+        if not text.strip():
+            return []
+        sql = """
+            SELECT canonical_id, primary_alias, nicknames, intimacy,
+                   interaction_style, profile_summary, updated_at
+            FROM identities
+            WHERE %s ILIKE ('%%' || primary_alias || '%%')
+               OR EXISTS (
+                   SELECT 1 FROM unnest(nicknames) AS n
+                   WHERE length(trim(n)) > 0 AND %s ILIKE ('%%' || n || '%%')
+               )
+        """
+        async with self._pool.connection() as conn:
+            cur = await conn.execute(sql, (text, text))
+            rows = await cur.fetchall()
+        return [
+            IdentityProfile(
+                canonical_id=r[0],
+                primary_alias=r[1],
+                nicknames=list(r[2] or []),
+                intimacy=float(r[3]),
+                interaction_style=r[4] or "",
+                profile_summary=r[5] or "",
+                updated_at=r[6],
+            )
+            for r in rows
+        ]
+
+    async def upsert_identity(self, profile: IdentityProfile) -> None:
+        clean_summary = sanitize_credentials(profile.profile_summary)
+        sql_id = """
+            INSERT INTO identities (
+                canonical_id, primary_alias, nicknames, intimacy,
+                interaction_style, profile_summary, updated_at
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s)
+            ON CONFLICT (canonical_id) DO UPDATE SET
+                primary_alias = EXCLUDED.primary_alias,
+                nicknames = EXCLUDED.nicknames,
+                intimacy = EXCLUDED.intimacy,
+                interaction_style = EXCLUDED.interaction_style,
+                profile_summary = EXCLUDED.profile_summary,
+                updated_at = EXCLUDED.updated_at
+        """
+        sql_bind = """
+            INSERT INTO identity_bindings (platform, platform_user_id, canonical_id, last_display_name)
+            VALUES (%s, %s, %s, %s)
+            ON CONFLICT (platform, platform_user_id) DO UPDATE SET
+                canonical_id = EXCLUDED.canonical_id,
+                last_display_name = EXCLUDED.last_display_name
+        """
+        async with self._pool.connection() as conn:
+            await conn.execute(
+                sql_id,
+                (
+                    profile.canonical_id,
+                    profile.primary_alias,
+                    profile.nicknames,
+                    profile.intimacy,
+                    profile.interaction_style,
+                    clean_summary,
+                    profile.updated_at,
+                ),
+            )
+            for key, display in profile.platform_bindings.items():
+                if ":" in key:
+                    platform, uid = key.split(":", 1)
+                    await conn.execute(sql_bind, (platform, uid, profile.canonical_id, display))
+
+    # --- Unified Cross-Channel Episodic Memories ---
+    async def add_episodic_memory(self, memory: EpisodicMemory) -> None:
+        clean_summary = sanitize_credentials(memory.summary)
+        clean_excerpt = sanitize_credentials(memory.source_excerpt)
+        vec = await self._maybe_embed(f"{clean_summary}\n{clean_excerpt}")
+        sql = """
+            INSERT INTO episodic_memories (
+                memory_id, channel_id, source_label, summary, source_excerpt,
+                mood_tags, participant_ids, importance, embedding, created_at
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s::vector, %s)
+            ON CONFLICT (memory_id) DO UPDATE SET
+                summary = EXCLUDED.summary,
+                source_excerpt = EXCLUDED.source_excerpt,
+                embedding = COALESCE(EXCLUDED.embedding, episodic_memories.embedding)
+        """
+        async with self._pool.connection() as conn:
+            await conn.execute(
+                sql,
+                (
+                    memory.memory_id,
+                    memory.channel_id,
+                    memory.source_label,
+                    clean_summary,
+                    clean_excerpt,
+                    memory.mood_tags,
+                    memory.participant_ids,
+                    memory.importance,
+                    vec,
+                    memory.created_at,
+                ),
+            )
+
+    async def list_recent_episodes(
+        self,
+        channel_id: str,
+        *,
+        limit: int = 10,
+        include_cross_channel: bool = True,
+        query: str = "",
+    ) -> list[EpisodicMemory]:
+        """Unified recall: vector search if embedder active, else recency + ILIKE fallback."""
+        vec = await self._maybe_embed(query) if query.strip() else None
+
+        if vec is not None:
+            where = "" if include_cross_channel else "WHERE channel_id = %s"
+            params: tuple[Any, ...] = (vec, limit) if include_cross_channel else (channel_id, vec, limit)
+            sql = f"""
+                SELECT memory_id, channel_id, source_label, summary, source_excerpt,
+                       mood_tags, participant_ids, importance, created_at, last_recalled_at
+                FROM episodic_memories
+                {where}
+                ORDER BY (embedding IS NULL) ASC, embedding <=> %s::vector ASC, created_at DESC
+                LIMIT %s
+            """
+        elif query.strip():
+            like = f"%{query.strip()}%"
+            if include_cross_channel:
+                sql = """
+                    SELECT memory_id, channel_id, source_label, summary, source_excerpt,
+                           mood_tags, participant_ids, importance, created_at, last_recalled_at
+                    FROM episodic_memories
+                    WHERE summary ILIKE %s OR source_excerpt ILIKE %s
+                    ORDER BY (channel_id = %s) DESC, created_at DESC
+                    LIMIT %s
+                """
+                params = (like, like, channel_id, limit)
+            else:
+                sql = """
+                    SELECT memory_id, channel_id, source_label, summary, source_excerpt,
+                           mood_tags, participant_ids, importance, created_at, last_recalled_at
+                    FROM episodic_memories
+                    WHERE channel_id = %s AND (summary ILIKE %s OR source_excerpt ILIKE %s)
+                    ORDER BY created_at DESC
+                    LIMIT %s
+                """
+                params = (channel_id, like, like, limit)
+        else:
+            if include_cross_channel:
+                sql = """
+                    SELECT memory_id, channel_id, source_label, summary, source_excerpt,
+                           mood_tags, participant_ids, importance, created_at, last_recalled_at
+                    FROM episodic_memories
+                    ORDER BY (channel_id = %s) DESC, created_at DESC
+                    LIMIT %s
+                """
+                params = (channel_id, limit)
+            else:
+                sql = """
+                    SELECT memory_id, channel_id, source_label, summary, source_excerpt,
+                           mood_tags, participant_ids, importance, created_at, last_recalled_at
+                    FROM episodic_memories
+                    WHERE channel_id = %s
+                    ORDER BY created_at DESC
+                    LIMIT %s
+                """
+                params = (channel_id, limit)
+
+        async with self._pool.connection() as conn:
+            cur = await conn.execute(sql, params)
+            rows = await cur.fetchall()
+        return [
+            EpisodicMemory(
+                memory_id=r[0],
+                channel_id=r[1],
+                source_label=r[2] or "",
+                summary=r[3],
+                source_excerpt=r[4],
+                mood_tags=list(r[5] or []),
+                participant_ids=list(r[6] or []),
+                importance=float(r[7]),
+                created_at=r[8],
+                last_recalled_at=r[9],
+            )
+            for r in rows
+        ]
+
+    # --- Dynamic Meme Pool ---
+    async def list_active_memes(
+        self, channel_id: str, *, min_vitality: float = 10.0
+    ) -> list[DynamicMeme]:
+        sql = """
+            SELECT meme_id, scope_channel_id, kind, phrase, meaning_and_vibe,
+                   vitality, hit_count, positive_hits, negative_hits,
+                   last_triggered_at, created_at
+            FROM dynamic_memes
+            WHERE scope_channel_id IN (%s, 'global') AND vitality >= %s
+            ORDER BY vitality DESC
+        """
+        async with self._pool.connection() as conn:
+            cur = await conn.execute(sql, (channel_id, min_vitality))
+            rows = await cur.fetchall()
+        return [
+            DynamicMeme(
+                meme_id=r[0],
+                scope_channel_id=r[1],
+                kind=MemeKind(r[2]),
+                phrase=r[3],
+                meaning_and_vibe=r[4],
+                vitality=float(r[5]),
+                hit_count=int(r[6]),
+                positive_hits=int(r[7]),
+                negative_hits=int(r[8]),
+                last_triggered_at=r[9],
+                created_at=r[10],
+            )
+            for r in rows
+        ]
+
+    async def upsert_meme(self, meme: DynamicMeme) -> None:
+        clean_meaning = sanitize_credentials(meme.meaning_and_vibe)
+        sql = """
+            INSERT INTO dynamic_memes (
+                meme_id, scope_channel_id, kind, phrase, meaning_and_vibe,
+                vitality, hit_count, positive_hits, negative_hits,
+                last_triggered_at, created_at
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            ON CONFLICT (meme_id) DO UPDATE SET
+                vitality = EXCLUDED.vitality,
+                hit_count = EXCLUDED.hit_count,
+                positive_hits = EXCLUDED.positive_hits,
+                negative_hits = EXCLUDED.negative_hits,
+                last_triggered_at = EXCLUDED.last_triggered_at
+        """
+        async with self._pool.connection() as conn:
+            await conn.execute(
+                sql,
+                (
+                    meme.meme_id,
+                    meme.scope_channel_id,
+                    meme.kind.value,
+                    sanitize_credentials(meme.phrase),
+                    clean_meaning,
+                    meme.vitality,
+                    meme.hit_count,
+                    meme.positive_hits,
+                    meme.negative_hits,
+                    meme.last_triggered_at,
+                    meme.created_at,
+                ),
+            )
+
+    async def prune_dead_memes(self, *, threshold: float = 0.0) -> int:
+        async with self._pool.connection() as conn:
+            cur = await conn.execute("DELETE FROM dynamic_memes WHERE vitality <= %s", (threshold,))
+            return int(cur.rowcount or 0)
+
+    # --- Utterance Feedback, Lessons & Warm Highlights ---
+    async def save_feedback(self, feedback: UtteranceFeedback) -> None:
+        clean_bubbles = [sanitize_credentials(b) for b in feedback.bot_bubbles]
+        clean_lesson = sanitize_credentials(feedback.lesson_note) if feedback.lesson_note else None
+        sql = """
+            INSERT INTO utterance_feedback (
+                utterance_id, channel_id, bot_bubbles, used_meme_ids,
+                inner_monologue, state_snapshot, outcome, delta_battery,
+                lesson_note, created_at, evaluated_at
+            ) VALUES (%s, %s, %s::jsonb, %s, %s, %s::jsonb, %s, %s, %s, %s, %s)
+            ON CONFLICT (utterance_id) DO UPDATE SET
+                outcome = EXCLUDED.outcome,
+                delta_battery = EXCLUDED.delta_battery,
+                lesson_note = EXCLUDED.lesson_note,
+                evaluated_at = EXCLUDED.evaluated_at
+        """
+        async with self._pool.connection() as conn:
+            await conn.execute(
+                sql,
+                (
+                    feedback.utterance_id,
+                    feedback.channel_id,
+                    json.dumps(clean_bubbles, ensure_ascii=False),
+                    feedback.used_meme_ids,
+                    sanitize_credentials(feedback.inner_monologue),
+                    json.dumps(feedback.state_snapshot),
+                    feedback.outcome.value,
+                    feedback.delta_battery,
+                    clean_lesson,
+                    feedback.created_at,
+                    feedback.evaluated_at,
+                ),
+            )
+
+    async def list_recent_lessons(
+        self, channel_id: str, *, limit: int = 5
+    ) -> list[UtteranceFeedback]:
+        sql = """
+            SELECT utterance_id, channel_id, bot_bubbles, used_meme_ids,
+                   inner_monologue, state_snapshot, outcome, delta_battery,
+                   lesson_note, created_at, evaluated_at
+            FROM utterance_feedback
+            WHERE channel_id = %s
+              AND outcome IN ('cold_ignored', 'awkward_correction')
+              AND lesson_note IS NOT NULL
+            ORDER BY COALESCE(evaluated_at, created_at) DESC
+            LIMIT %s
+        """
+        async with self._pool.connection() as conn:
+            cur = await conn.execute(sql, (channel_id, limit))
+            rows = await cur.fetchall()
+        return [self._row_to_feedback(r) for r in rows]
+
+    async def list_warm_highlights(
+        self, channel_id: str, *, limit: int = 3
+    ) -> list[UtteranceFeedback]:
+        sql = """
+            SELECT utterance_id, channel_id, bot_bubbles, used_meme_ids,
+                   inner_monologue, state_snapshot, outcome, delta_battery,
+                   lesson_note, created_at, evaluated_at
+            FROM utterance_feedback
+            WHERE channel_id = %s AND outcome = 'warm'
+            ORDER BY COALESCE(evaluated_at, created_at) DESC
+            LIMIT %s
+        """
+        async with self._pool.connection() as conn:
+            cur = await conn.execute(sql, (channel_id, limit))
+            rows = await cur.fetchall()
+        return [self._row_to_feedback(r) for r in rows]
+
+    @staticmethod
+    def _row_to_feedback(r: tuple[Any, ...]) -> UtteranceFeedback:
+        bubbles = r[2] if isinstance(r[2], list) else json.loads(r[2])
+        snap = r[5] if isinstance(r[5], dict) else json.loads(r[5])
+        return UtteranceFeedback(
+            utterance_id=r[0],
+            channel_id=r[1],
+            bot_bubbles=list(bubbles),
+            used_meme_ids=list(r[3] or []),
+            inner_monologue=r[4],
+            state_snapshot=dict(snap),
+            outcome=FeedbackOutcome(r[6]),
+            delta_battery=float(r[7]),
+            lesson_note=r[8],
+            created_at=r[9],
+            evaluated_at=r[10],
+        )
+
+    # --- Lingering Thoughts & World Context ---
+    async def add_lingering_thought(self, thought: LingeringThought) -> None:
+        sql = """
+            INSERT INTO lingering_thoughts (
+                thought_id, channel_id, thought_text, evidence_excerpt,
+                mood_affinity, source, created_at, expires_at, used_at
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+            ON CONFLICT (thought_id) DO NOTHING
+        """
+        async with self._pool.connection() as conn:
+            await conn.execute(
+                sql,
+                (
+                    thought.thought_id,
+                    thought.channel_id,
+                    sanitize_credentials(thought.thought_text),
+                    sanitize_credentials(thought.evidence_excerpt),
+                    thought.mood_affinity,
+                    thought.source,
+                    thought.created_at,
+                    thought.expires_at,
+                    thought.used_at,
+                ),
+            )
+
+    async def list_active_thoughts(
+        self, channel_id: str, now: datetime
+    ) -> list[LingeringThought]:
+        sql = """
+            SELECT thought_id, channel_id, thought_text, evidence_excerpt,
+                   mood_affinity, source, created_at, expires_at, used_at
+            FROM lingering_thoughts
+            WHERE channel_id = %s AND used_at IS NULL AND expires_at > %s
+            ORDER BY created_at DESC
+        """
+        async with self._pool.connection() as conn:
+            cur = await conn.execute(sql, (channel_id, now))
+            rows = await cur.fetchall()
+        return [
+            LingeringThought(
+                thought_id=r[0], channel_id=r[1], thought_text=r[2],
+                evidence_excerpt=r[3], mood_affinity=r[4], source=r[5],
+                created_at=r[6], expires_at=r[7], used_at=r[8],
+            )
+            for r in rows
+        ]
+
+    async def add_world_context(self, item: WorldContextItem) -> None:
+        sql = """
+            INSERT INTO world_context_items (
+                item_id, topic, subjective_take, source_url,
+                related_aliases, created_at, expires_at
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s)
+            ON CONFLICT (item_id) DO NOTHING
+        """
+        async with self._pool.connection() as conn:
+            await conn.execute(
+                sql,
+                (
+                    item.item_id,
+                    item.topic,
+                    sanitize_credentials(item.subjective_take),
+                    item.source_url,
+                    item.related_aliases,
+                    item.created_at,
+                    item.expires_at,
+                ),
+            )
+
+    async def list_valid_world_context(
+        self, now: datetime, *, limit: int = 8
+    ) -> list[WorldContextItem]:
+        sql = """
+            SELECT item_id, topic, subjective_take, source_url,
+                   related_aliases, created_at, expires_at
+            FROM world_context_items
+            WHERE expires_at > %s
+            ORDER BY created_at DESC
+            LIMIT %s
+        """
+        async with self._pool.connection() as conn:
+            cur = await conn.execute(sql, (now, limit))
+            rows = await cur.fetchall()
+        return [
+            WorldContextItem(
+                item_id=r[0], topic=r[1], subjective_take=r[2],
+                source_url=r[3], related_aliases=list(r[4] or []),
+                created_at=r[5], expires_at=r[6],
+            )
+            for r in rows
+        ]
+
+    # --- Bounded Core Persona Proposals ---
+    async def add_core_proposal(self, proposal: CorePersonaProposal) -> None:
+        async with self._pool.connection() as conn:
+            cur = await conn.execute(
+                "SELECT proposal_id FROM core_persona_proposals WHERE status = 'pending' ORDER BY created_at ASC"
+            )
+            pending = await cur.fetchall()
+            if len(pending) >= MAX_CORE_PROPOSALS_PENDING:
+                await conn.execute(
+                    "UPDATE core_persona_proposals SET status = 'evicted' WHERE proposal_id = %s",
+                    (pending[0][0],),
+                )
+            await conn.execute(
+                """
+                INSERT INTO core_persona_proposals (proposal_id, proposed_change, rationale, status, created_at)
+                VALUES (%s, %s, %s, %s, %s)
+                """,
+                (
+                    proposal.proposal_id,
+                    proposal.proposed_change,
+                    proposal.rationale,
+                    proposal.status,
+                    proposal.created_at,
+                ),
+            )
+
+    async def list_pending_proposals(self) -> list[CorePersonaProposal]:
+        async with self._pool.connection() as conn:
+            cur = await conn.execute(
+                "SELECT proposal_id, proposed_change, rationale, status, created_at "
+                "FROM core_persona_proposals WHERE status = 'pending' ORDER BY created_at DESC"
+            )
+            rows = await cur.fetchall()
+        return [
+            CorePersonaProposal(
+                proposal_id=r[0], proposed_change=r[1], rationale=r[2], status=r[3], created_at=r[4]
+            )
+            for r in rows
+        ]
+
+    # --- Agent State ---
+    async def load_state(self) -> AgentState | None:
+        async with self._pool.connection() as conn:
+            cur = await conn.execute(
+                "SELECT payload FROM agent_state_kv WHERE state_key = 'main'"
+            )
+            row = await cur.fetchone()
+        if row is None:
+            return None
+        data = row[0] if isinstance(row[0], dict) else json.loads(row[0])
+        return AgentState.model_validate(data)
+
+    async def save_state(self, state: AgentState) -> None:
+        async with self._pool.connection() as conn:
+            await conn.execute(
+                """
+                INSERT INTO agent_state_kv (state_key, payload, updated_at)
+                VALUES ('main', %s::jsonb, now())
+                ON CONFLICT (state_key) DO UPDATE SET
+                    payload = EXCLUDED.payload,
+                    updated_at = now()
+                """,
+                (state.model_dump_json(),),
+            )

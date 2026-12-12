@@ -1,0 +1,257 @@
+"""Standard OneBot v11 WebSocket/RPC adapter with LRU quote cache, shadow mode, and backoff reconnect."""
+
+import asyncio
+import json
+import logging
+import urllib.request
+from collections import OrderedDict
+from collections.abc import Awaitable, Callable
+from typing import Any
+
+from echosea.domain.events import QuotedContext, UnifiedEvent
+from echosea.infra.adapters.onebot_parser import parse_message_content, parse_onebot_payload
+from echosea.infra.adapters.qq_guard import QQGuard
+from echosea.ports.clock import Clock
+from echosea.ports.gateway import OutgoingBubble, PlatformCapabilities
+
+logger = logging.getLogger(__name__)
+_UA = (
+    "Mozilla/5.0 (compatible; Google-Agent; "
+    "+https://developers.google.com/crawling/docs/crawlers-fetchers/google-agent)"
+)
+
+
+class OneBotV11Adapter:
+    """Base OneBot v11 GatewayPort adapter (also base class for SnowLumaAdapter)."""
+
+    platform_name = "onebot_v11"
+
+    def __init__(
+        self,
+        *,
+        http_base_url: str,
+        ws_url: str = "",
+        access_token: str = "",
+        clock: Clock,
+        guard: QQGuard,
+        shadow_mode: bool = False,
+        rpc_transport: Callable[[str, dict[str, Any]], Awaitable[dict[str, Any]]] | None = None,
+        msg_cache_size: int = 500,
+    ) -> None:
+        self._http_base = http_base_url.rstrip("/")
+        self._ws_url = ws_url
+        self._token = access_token
+        self._clock = clock
+        self._guard = guard
+        self.shadow_mode = shadow_mode
+        self._rpc_override = rpc_transport
+        self._msg_cache_size = msg_cache_size
+        self._msg_cache: OrderedDict[str, QuotedContext] = OrderedDict()
+        self.ws_connected: bool = False
+        self._capabilities = PlatformCapabilities(
+            can_quote=True,
+            can_recall_own=True,
+            can_send_sticker=True,
+            can_steal_sticker=True,
+            can_send_voice=True,
+            can_friend_manage=True,
+        )
+
+    @property
+    def capabilities(self) -> PlatformCapabilities:
+        return self._capabilities
+
+    # --- Low-level RPC Transport ---
+    async def call_rpc(
+        self, action: str, params: dict[str, Any], *, timeout: float = 8.0
+    ) -> dict[str, Any]:
+        if self._rpc_override is not None:
+            return await asyncio.wait_for(self._rpc_override(action, params), timeout=timeout)
+        return await asyncio.wait_for(
+            asyncio.to_thread(self._http_post_rpc, action, params, timeout),
+            timeout=timeout + 1.0,
+        )
+
+    def _http_post_rpc(self, action: str, params: dict[str, Any], timeout: float) -> dict[str, Any]:
+        headers = {"Content-Type": "application/json", "User-Agent": _UA}
+        if self._token:
+            headers["Authorization"] = f"Bearer {self._token}"
+        req = urllib.request.Request(
+            f"{self._http_base}/{action}",
+            data=json.dumps(params).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+        if body.get("status") == "failed":
+            raise RuntimeError(f"OneBot RPC {action} failed: {body}")
+        return body.get("data") or {}
+
+    # --- Inbound Handling + Quote Cache / get_msg Fallback ---
+    def _cache_message(self, event: UnifiedEvent) -> None:
+        if not event.event_id or not event.text:
+            return
+        label = str(event.raw_meta.get("display_name") or event.raw_meta.get("platform_user_id", ""))
+        self._msg_cache[event.event_id] = QuotedContext(
+            message_id=event.event_id, sender_label=label, text=event.text
+        )
+        self._msg_cache.move_to_end(event.event_id)
+        while len(self._msg_cache) > self._msg_cache_size:
+            self._msg_cache.popitem(last=False)
+
+    async def _resolve_quote(self, reply_msg_id: str, self_id: str) -> QuotedContext | None:
+        cached = self._msg_cache.get(reply_msg_id)
+        if cached is not None:
+            return cached
+        try:
+            data = await self.call_rpc("get_msg", {"message_id": int(reply_msg_id)}, timeout=2.5)
+        except Exception:
+            try:
+                data = await self.call_rpc("get_msg", {"message_id": reply_msg_id}, timeout=2.5)
+            except Exception:
+                return None
+        sender = data.get("sender") or {}
+        label = str(sender.get("card") or sender.get("nickname") or sender.get("user_id", ""))
+        raw_msg = data.get("message") if "message" in data else data.get("raw_message", "")
+        parsed = parse_message_content(raw_msg, self_id=self_id)
+        if not parsed.text:
+            return None
+        q = QuotedContext(message_id=reply_msg_id, sender_label=label, text=parsed.text)
+        self._msg_cache[reply_msg_id] = q
+        return q
+
+    async def handle_raw_payload(self, payload: dict[str, Any]) -> UnifiedEvent | None:
+        event, reply_id = parse_onebot_payload(
+            payload, platform=self.platform_name, now=self._clock.now()
+        )
+        if event is None:
+            return None
+        if reply_id:
+            quote = await self._resolve_quote(reply_id, str(payload.get("self_id", "")))
+            if quote is not None:
+                event = event.model_copy(update={"quoted": quote})
+        self._cache_message(event)
+        return event
+
+    # --- Outbound GatewayPort Methods (Physically Gated by shadow_mode) ---
+    @staticmethod
+    def _parse_channel(channel_id: str) -> tuple[str, str]:
+        if ":" in channel_id:
+            kind, raw_id = channel_id.split(":", 1)
+            return kind, raw_id
+        return "group", channel_id
+
+    async def send_bubble(self, bubble: OutgoingBubble) -> str:
+        if self.shadow_mode:
+            logger.info("[SHADOW] send_bubble(%s): %s", bubble.channel_id, bubble.text)
+            return "shadow-blocked"
+
+        kind, target = self._parse_channel(bubble.channel_id)
+        segments: list[dict[str, Any]] = []
+        if bubble.reply_to_event_id and self._capabilities.can_quote:
+            segments.append({"type": "reply", "data": {"id": bubble.reply_to_event_id}})
+        segments.append({"type": "text", "data": {"text": bubble.text}})
+
+        action = "send_private_msg" if kind == "dm" else "send_group_msg"
+        key = "user_id" if kind == "dm" else "group_id"
+        data = await self.call_rpc(action, {key: int(target) if target.isdigit() else target, "message": segments})
+        return str(data.get("message_id", ""))
+
+    async def send_reaction(self, channel_id: str, target_event_id: str, emoji: str) -> None:
+        return None  # Implemented in SnowLumaAdapter subclass
+
+    async def send_sticker(self, channel_id: str, sticker_path: str) -> str:
+        if self.shadow_mode:
+            logger.info("[SHADOW] send_sticker(%s): %s", channel_id, sticker_path)
+            return "shadow-blocked"
+        kind, target = self._parse_channel(channel_id)
+        action = "send_private_msg" if kind == "dm" else "send_group_msg"
+        key = "user_id" if kind == "dm" else "group_id"
+        seg = [{"type": "image", "data": {"file": f"file://{sticker_path}"}}]
+        data = await self.call_rpc(action, {key: int(target) if target.isdigit() else target, "message": seg})
+        return str(data.get("message_id", ""))
+
+    async def send_poke(self, channel_id: str, target_user_id: str) -> None:
+        return None  # Implemented in SnowLumaAdapter subclass
+
+    async def recall_message(self, message_id: str) -> bool:
+        if self.shadow_mode or not self._capabilities.can_recall_own:
+            return False
+        if not await self._guard.acquire("recall_own", target=message_id):
+            return False
+        try:
+            await self.call_rpc("delete_msg", {"message_id": int(message_id)})
+            return True
+        except Exception as exc:
+            logger.warning("recall_message failed: %s", exc)
+            return False
+
+    async def send_voice(self, channel_id: str, audio_bytes: bytes) -> str:
+        if self.shadow_mode or not audio_bytes:
+            return "shadow-blocked" if self.shadow_mode else ""
+        import base64
+
+        kind, target = self._parse_channel(channel_id)
+        action = "send_private_msg" if kind == "dm" else "send_group_msg"
+        key = "user_id" if kind == "dm" else "group_id"
+        b64 = base64.b64encode(audio_bytes).decode("ascii")
+        seg = [{"type": "record", "data": {"file": f"base64://{b64}"}}]
+        data = await self.call_rpc(action, {key: int(target) if target.isdigit() else target, "message": seg})
+        return str(data.get("message_id", ""))
+
+    async def handle_friend_request(self, flag: str, *, approve: bool, remark: str = "") -> bool:
+        if self.shadow_mode or not self._capabilities.can_friend_manage:
+            return False
+        if not await self._guard.acquire("friend_manage", target=flag):
+            return False
+        try:
+            await self.call_rpc(
+                "set_friend_add_request", {"flag": flag, "approve": approve, "remark": remark}
+            )
+            return True
+        except Exception as exc:
+            logger.warning("handle_friend_request failed: %s", exc)
+            return False
+
+    # --- Non-blocking WS Loop with Exponential Backoff ---
+    async def listen_ws(
+        self,
+        on_event: Callable[[UnifiedEvent], Awaitable[None]],
+        *,
+        stop_event: asyncio.Event | None = None,
+    ) -> None:
+        """Connect to OneBot WS with exponential backoff and non-blocking event dispatch."""
+        import websockets
+
+        backoff = 1.0
+        headers = {"Authorization": f"Bearer {self._token}"} if self._token else {}
+        while stop_event is None or not stop_event.is_set():
+            try:
+                async with websockets.connect(self._ws_url, additional_headers=headers) as ws:
+                    self.ws_connected = True
+                    logger.info("Connected to %s WS: %s", self.platform_name, self._ws_url)
+                    backoff = 1.0
+                    async for raw in ws:
+                        try:
+                            payload = json.loads(raw)
+                        except json.JSONDecodeError:
+                            continue
+                        asyncio.create_task(self._dispatch_nonblocking(payload, on_event))
+            except Exception as exc:
+                self.ws_connected = False
+                logger.warning("%s WS disconnected (%s); retrying in %.1fs", self.platform_name, exc, backoff)
+                await asyncio.sleep(backoff)
+                backoff = min(60.0, backoff * 2.0)
+
+    async def _dispatch_nonblocking(
+        self,
+        payload: dict[str, Any],
+        on_event: Callable[[UnifiedEvent], Awaitable[None]],
+    ) -> None:
+        try:
+            event = await self.handle_raw_payload(payload)
+            if event is not None:
+                await on_event(event)
+        except Exception as exc:
+            logger.exception("Error dispatching %s event: %s", self.platform_name, exc)

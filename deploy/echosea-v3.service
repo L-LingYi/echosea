@@ -1,0 +1,18 @@
+[Unit]
+Description=EchoSea v3 Companion AI Daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/echosea-v3
+EnvironmentFile=/opt/echosea-v3/.env
+Environment=TZ=Asia/Shanghai
+ExecStart=/opt/echosea-v3/.venv/bin/python -m echosea.app.main
+Restart=on-failure
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,160 @@
+"""In-memory StoragePort implementation for Stage 1 testing and CLI replay."""
+
+from datetime import datetime
+
+from echosea.domain.memory import (
+    MAX_CORE_PROPOSALS_PENDING,
+    CorePersonaProposal,
+    DynamicMeme,
+    EpisodicMemory,
+    FeedbackOutcome,
+    IdentityProfile,
+    LingeringThought,
+    UtteranceFeedback,
+    WorldContextItem,
+)
+from echosea.domain.state import AgentState
+
+
+class InMemoryStorage:
+    """Zero-dependency StoragePort matching PostgreSQL semantics for Stage 1."""
+
+    def __init__(self) -> None:
+        self._identities: dict[str, IdentityProfile] = {}
+        self._binding_index: dict[str, str] = {}  # "platform:uid" -> canonical_id
+        self._episodes: list[EpisodicMemory] = []
+        self._memes: dict[str, DynamicMeme] = {}
+        self._feedbacks: dict[str, UtteranceFeedback] = {}
+        self._thoughts: dict[str, LingeringThought] = {}
+        self._world_items: dict[str, WorldContextItem] = {}
+        self._proposals: list[CorePersonaProposal] = []
+        self._state: AgentState | None = None
+
+    # --- Identity Graph ---
+    async def resolve_identity(
+        self, platform: str, platform_user_id: str
+    ) -> IdentityProfile | None:
+        cid = self._binding_index.get(f"{platform}:{platform_user_id}")
+        return self._identities.get(cid) if cid else None
+
+    async def find_identities_by_text(self, text: str) -> list[IdentityProfile]:
+        lowered = text.lower()
+        hits: list[IdentityProfile] = []
+        for profile in self._identities.values():
+            aliases = [profile.primary_alias, *profile.nicknames]
+            if any(a.strip() and a.strip().lower() in lowered for a in aliases):
+                hits.append(profile)
+        return hits
+
+    async def upsert_identity(self, profile: IdentityProfile) -> None:
+        self._identities[profile.canonical_id] = profile
+        for binding_key in profile.platform_bindings:
+            self._binding_index[binding_key] = profile.canonical_id
+
+    # --- Episodic Memories ---
+    async def add_episodic_memory(self, memory: EpisodicMemory) -> None:
+        self._episodes.append(memory)
+
+    async def list_recent_episodes(
+        self, channel_id: str, *, limit: int = 10, include_cross_channel: bool = True
+    ) -> list[EpisodicMemory]:
+        scoped = (
+            list(self._episodes)
+            if include_cross_channel
+            else [e for e in self._episodes if e.channel_id == channel_id]
+        )
+        scoped.sort(
+            key=lambda e: (e.channel_id == channel_id, e.created_at), reverse=True
+        )
+        return scoped[:limit]
+
+    # --- Dynamic Meme Pool ---
+    async def list_active_memes(
+        self, channel_id: str, *, min_vitality: float = 10.0
+    ) -> list[DynamicMeme]:
+        scoped = [
+            m
+            for m in self._memes.values()
+            if m.scope_channel_id in (channel_id, "global") and m.vitality >= min_vitality
+        ]
+        scoped.sort(key=lambda m: m.vitality, reverse=True)
+        return scoped
+
+    async def upsert_meme(self, meme: DynamicMeme) -> None:
+        self._memes[meme.meme_id] = meme
+
+    async def prune_dead_memes(self, *, threshold: float = 0.0) -> int:
+        dead_ids = [mid for mid, m in self._memes.items() if m.vitality <= threshold]
+        for mid in dead_ids:
+            del self._memes[mid]
+        return len(dead_ids)
+
+    # --- Utterance Feedback Loop ---
+    async def save_feedback(self, feedback: UtteranceFeedback) -> None:
+        self._feedbacks[feedback.utterance_id] = feedback
+
+    async def list_recent_lessons(
+        self, channel_id: str, *, limit: int = 5
+    ) -> list[UtteranceFeedback]:
+        bad = (FeedbackOutcome.COLD_IGNORED, FeedbackOutcome.AWKWARD_CORRECTION)
+        lessons = [
+            f
+            for f in self._feedbacks.values()
+            if f.channel_id == channel_id and f.outcome in bad and f.lesson_note
+        ]
+        lessons.sort(key=lambda f: f.evaluated_at or f.created_at, reverse=True)
+        return lessons[:limit]
+
+    async def list_warm_highlights(
+        self, channel_id: str, *, limit: int = 3
+    ) -> list[UtteranceFeedback]:
+        warm = [
+            f
+            for f in self._feedbacks.values()
+            if f.channel_id == channel_id and f.outcome == FeedbackOutcome.WARM and f.bot_bubbles
+        ]
+        warm.sort(key=lambda f: f.evaluated_at or f.created_at, reverse=True)
+        return warm[:limit]
+
+    # --- Lingering Thoughts & World Context ---
+    async def add_lingering_thought(self, thought: LingeringThought) -> None:
+        self._thoughts[thought.thought_id] = thought
+
+    async def list_active_thoughts(
+        self, channel_id: str, now: datetime
+    ) -> list[LingeringThought]:
+        active = [
+            t
+            for t in self._thoughts.values()
+            if t.channel_id == channel_id and t.is_active(now)
+        ]
+        active.sort(key=lambda t: t.created_at, reverse=True)
+        return active
+
+    async def add_world_context(self, item: WorldContextItem) -> None:
+        self._world_items[item.item_id] = item
+
+    async def list_valid_world_context(
+        self, now: datetime, *, limit: int = 8
+    ) -> list[WorldContextItem]:
+        valid = [w for w in self._world_items.values() if w.is_valid(now)]
+        valid.sort(key=lambda w: w.created_at, reverse=True)
+        return valid[:limit]
+
+    # --- Bounded Core Persona Proposals (hard cap = 10) ---
+    async def add_core_proposal(self, proposal: CorePersonaProposal) -> None:
+        pending = [p for p in self._proposals if p.status == "pending"]
+        if len(pending) >= MAX_CORE_PROPOSALS_PENDING:
+            oldest = min(pending, key=lambda p: p.created_at)
+            oldest.status = "evicted"
+        self._proposals.append(proposal)
+
+    async def list_pending_proposals(self) -> list[CorePersonaProposal]:
+        return [p for p in self._proposals if p.status == "pending"]
+
+    # --- Agent State ---
+    async def load_state(self) -> AgentState | None:
+        return self._state
+
+    async def save_state(self, state: AgentState) -> None:
+        self._state = state

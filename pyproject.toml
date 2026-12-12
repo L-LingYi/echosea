@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "echosea"
+version = "3.0.0"
+description = "EchoSea v3 - Continuous cognitive companion AI agent"
+requires-python = ">=3.11"
+dependencies = [
+    "pydantic>=2.6.0",
+    "pyyaml>=6.0",
+]
+
+[project.optional-dependencies]
+runtime = [
+    "psycopg[binary]>=3.1",
+    "psycopg_pool>=3.2",
+    "redis>=5.0",
+    "websockets>=12.0",
+]
+dev = [
+    "pytest>=8.0",
+    "pytest-asyncio>=0.23",
+]
+
+[project.scripts]
+echosea-v3 = "echosea.app.main:run"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]

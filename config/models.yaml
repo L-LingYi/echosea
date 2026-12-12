@@ -1,0 +1,121 @@
+# 四脑区模型路由 + Embedding + v3 隔离基础设施配置（适配 OpenCode Go + 1Panel AI Gateway）
+
+providers:
+  openai_compat:
+    base_url_env: "ECHOSEA_OPENAI_BASE_URL"
+    default_base_url: "https://opencode.ai/inference/go/openai/v1"
+    api_key_env: "ECHOSEA_OPENAI_API_KEY"
+    fallback_api_key_env: "DEEPSEEK_API_KEY"
+    extra_headers:
+      User-Agent: "AstrBot/4.29.4"
+      x-opencode-session: "astrbot-background-2164459727"
+  embedding_compat:
+    base_url_env: "ECHOSEA_EMBED_BASE_URL"
+    api_key_env: "ECHOSEA_EMBED_API_KEY"
+  gemini:
+    api_key_env: "GEMINI_API_KEY"
+  claude:
+    api_key_env: "ANTHROPIC_API_KEY"
+
+channels:
+  subconscious:
+    provider: "openai_compat"
+    model: "deepseek-v4.1-flash"
+    fallback_model: "qwen3.7-plus"
+    timeout_seconds: 30.0
+    temperature: 0.4
+
+  main:
+    provider: "openai_compat"
+    model: "deepseek-v4-pro"
+    fallback_model: "qwen3.7-plus"
+    timeout_seconds: 60.0
+    temperature: 0.85
+
+  dream:
+    provider: "openai_compat"
+    model: "deepseek-v4-pro"
+    fallback_model: "qwen3.7-plus"
+    timeout_seconds: 90.0
+    temperature: 0.5
+
+  embedding:
+    provider: "embedding_compat"
+    model: "BAAI/bge-m3"
+    dimensions: 1024
+    timeout_seconds: 15.0
+
+  media:
+    tts_provider: "doubao_tts"
+    tts_resource_id: "seed-icl-2.0"
+    voice_mode: "accent_only"          # 仅高情绪/被要求/低频点缀发语音，不默认替代气泡
+    stt_provider: "openai_compat/whisper"
+    vision_provider: "openai_compat/vision"
+
+# 与线上 v2.6.1 严格隔离的存储默认项
+storage:
+  pg_database: "echosea_v3"
+  pg_dsn_env: "ECHOSEA_V3_PG_DSN"
+  redis_url_env: "ECHOSEA_V3_REDIS_URL"
+  redis_db: 3
+  redis_prefix: "es3:"
+
+# 平台功能默认开关
+platform_defaults:
+  qzone_enabled: false
+  shadow_mode: false
+  sticker_dir: "data/stickers"
+  sticker_max_items: 300
+
+# 宽松防死循环保险丝（不做刚性宵禁与长冷却，作息交由生物钟自然控制；支持一键关闭）
+qq_guard:
+  enabled: true
+  policies:
+    react_emoji:
+      max_count: 30
+      window_seconds: 60
+      min_jitter: 0.3
+      max_jitter: 1.2
+      cooldown_seconds: 0
+    poke:
+      max_count: 10
+      window_seconds: 60
+      min_jitter: 0.3
+      max_jitter: 1.5
+      cooldown_seconds: 0
+    recall_own:
+      max_count: 5
+      window_seconds: 3600
+      min_jitter: 0.0
+      max_jitter: 0.0
+      cooldown_seconds: 0
+    qzone_post:
+      max_count: 10
+      window_seconds: 86400
+      min_jitter: 0.0
+      max_jitter: 0.0
+      cooldown_seconds: 0
+    qzone_like:
+      max_count: 30
+      window_seconds: 3600
+      min_jitter: 0.3
+      max_jitter: 1.5
+      cooldown_seconds: 0
+    qzone_comment:
+      max_count: 15
+      window_seconds: 3600
+      min_jitter: 0.3
+      max_jitter: 1.5
+      cooldown_seconds: 0
+    friend_manage:
+      max_count: 20
+      window_seconds: 3600
+      min_jitter: 0.5
+      max_jitter: 1.5
+      cooldown_seconds: 0
+    sticker_steal:
+      max_count: 30
+      window_seconds: 3600
+      min_jitter: 0.0
+      max_jitter: 0.0
+      cooldown_seconds: 0

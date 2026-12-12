@@ -1,0 +1,96 @@
+"""Thin SnowLuma adapter extending OneBotV11Adapter with graceful capability degradation."""
+
+import logging
+from typing import Any
+
+from echosea.infra.adapters.onebot_v11 import OneBotV11Adapter
+from echosea.infra.adapters.qq_guard import QQGuard
+from echosea.infra.adapters.qzone_client import QzoneClient
+from echosea.ports.clock import Clock
+from echosea.ports.gateway import PlatformCapabilities
+
+logger = logging.getLogger(__name__)
+
+
+class SnowLumaAdapter(OneBotV11Adapter):
+    """Production QQ adapter reusing running SnowLuma container without touching login state."""
+
+    platform_name = "snowluma"
+
+    def __init__(
+        self,
+        *,
+        http_base_url: str,
+        ws_url: str = "",
+        access_token: str = "",
+        clock: Clock,
+        guard: QQGuard,
+        shadow_mode: bool = False,
+        qzone_enabled: bool = False,
+        rpc_transport: Any = None,
+    ) -> None:
+        super().__init__(
+            http_base_url=http_base_url,
+            ws_url=ws_url,
+            access_token=access_token,
+            clock=clock,
+            guard=guard,
+            shadow_mode=shadow_mode,
+            rpc_transport=rpc_transport,
+        )
+        self._capabilities = PlatformCapabilities(
+            can_quote=True,
+            can_react_emoji=True,
+            can_poke=True,
+            can_recall_own=True,
+            can_send_sticker=True,
+            can_steal_sticker=True,
+            can_send_voice=True,
+            can_qzone_post=qzone_enabled,
+            can_qzone_browse=qzone_enabled,
+            can_friend_manage=True,
+        )
+        self.qzone = QzoneClient(
+            rpc_call=self.call_rpc,
+            guard=guard,
+            enabled=qzone_enabled,
+            shadow_mode=shadow_mode,
+        )
+
+    async def send_reaction(self, channel_id: str, target_event_id: str, emoji: str) -> None:
+        if self.shadow_mode or not self._capabilities.can_react_emoji:
+            return
+        if not await self._guard.acquire("react_emoji", target=channel_id):
+            return
+        try:
+            await self.call_rpc(
+                "set_msg_emoji_like",
+                {"message_id": int(target_event_id) if target_event_id.isdigit() else target_event_id, "emoji_id": emoji},
+            )
+        except Exception as exc:
+            logger.warning("SnowLuma set_msg_emoji_like unsupported/failed (%s); degrading can_react_emoji", exc)
+            self._capabilities.can_react_emoji = False
+
+    async def send_poke(self, channel_id: str, target_user_id: str) -> None:
+        if self.shadow_mode or not self._capabilities.can_poke:
+            return
+        if not await self._guard.acquire("poke", target=target_user_id):
+            return
+        kind, target = self._parse_channel(channel_id)
+        try:
+            if kind == "group":
+                await self.call_rpc(
+                    "group_poke",
+                    {
+                        "group_id": int(target) if target.isdigit() else target,
+                        "user_id": int(target_user_id) if target_user_id.isdigit() else target_user_id,
+                    },
+                )
+            else:
+                await self.call_rpc(
+                    "friend_poke",
+                    {"user_id": int(target_user_id) if target_user_id.isdigit() else target_user_id},
+                )
+        except Exception as exc:
+            logger.warning("SnowLuma poke unsupported/failed (%s); degrading can_poke", exc)
+            self._capabilities.can_poke = False

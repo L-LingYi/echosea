@@ -1,0 +1,96 @@
+"""Redis 7 hot-state cache, sliding sensory buffer, and rate-limit store.
+
+Strictly isolated from v2.6.1 via dedicated key prefix (`es3:`) and DB index (default db=3).
+"""
+
+import json
+from typing import Any
+
+from echosea.domain.events import UnifiedEvent
+from echosea.domain.state import AgentState
+
+
+class RedisSensoryCache:
+    """Isolated `es3:` Redis helper for sensory buffer, barge-in epoch, state, and rate limits."""
+
+    def __init__(self, client: Any, *, prefix: str = "es3:") -> None:
+        if not prefix.endswith(":"):
+            prefix = f"{prefix}:"
+        self._redis = client
+        self._prefix = prefix
+
+    @classmethod
+    def from_url(
+        cls, url: str, *, db: int = 3, prefix: str = "es3:"
+    ) -> "RedisSensoryCache":
+        import redis.asyncio as aioredis
+
+        client = aioredis.from_url(url, db=db, decode_responses=True)
+        return cls(client, prefix=prefix)
+
+    def key(self, *parts: str) -> str:
+        """Build a strictly namespaced `es3:...` Redis key."""
+        return self._prefix + ":".join(parts)
+
+    # --- Sensory Buffer & Atomic Barge-in Epoch ---
+    async def push_event(self, event: UnifiedEvent, *, ttl_seconds: int = 600) -> int:
+        buf_key = self.key("buf", event.channel_id)
+        epoch_key = self.key("epoch", event.channel_id)
+        await self._redis.rpush(buf_key, event.model_dump_json())
+        await self._redis.expire(buf_key, ttl_seconds)
+        epoch = int(await self._redis.incr(epoch_key))
+        await self._redis.expire(epoch_key, 86400)
+        return epoch
+
+    async def current_epoch(self, channel_id: str) -> int:
+        val = await self._redis.get(self.key("epoch", channel_id))
+        return int(val) if val is not None else 0
+
+    async def drain_events(self, channel_id: str) -> list[UnifiedEvent]:
+        buf_key = self.key("buf", channel_id)
+        raw_items = await self._redis.lrange(buf_key, 0, -1)
+        if raw_items:
+            await self._redis.delete(buf_key)
+        return [UnifiedEvent.model_validate_json(item) for item in raw_items]
+
+    # --- Hot Agent State Cache ---
+    async def save_state(self, state: AgentState, *, ttl_seconds: int = 3600) -> None:
+        await self._redis.set(
+            self.key("state", "agent"), state.model_dump_json(), ex=ttl_seconds
+        )
+
+    async def load_state(self) -> AgentState | None:
+        raw = await self._redis.get(self.key("state", "agent"))
+        if not raw:
+            return None
+        return AgentState.model_validate_json(raw)
+
+    # --- Sliding-Window Rate Limit & Cooldowns (for Step 2.2 QQ Guard) ---
+    async def check_and_record_budget(
+        self,
+        *,
+        platform: str,
+        action: str,
+        max_count: int,
+        window_seconds: int,
+        now_ts: float,
+    ) -> bool:
+        """Return True and record action if within sliding-window budget, else False."""
+        rl_key = self.key("rl", platform, action)
+        cutoff = now_ts - window_seconds
+        await self._redis.zremrangebyscore(rl_key, "-inf", cutoff)
+        current = int(await self._redis.zcard(rl_key))
+        if current >= max_count:
+            return False
+        member = json.dumps({"t": now_ts, "n": current})
+        await self._redis.zadd(rl_key, {member: now_ts})
+        await self._redis.expire(rl_key, window_seconds + 60)
+        return True
+
+    async def set_cooldown(
+        self, *, platform: str, action: str, target: str, ttl_seconds: int
+    ) -> None:
+        await self._redis.set(self.key("cd", platform, action, target), "1", ex=ttl_seconds)
+
+    async def is_on_cooldown(self, *, platform: str, action: str, target: str) -> bool:
+        return bool(await self._redis.exists(self.key("cd", platform, action, target)))

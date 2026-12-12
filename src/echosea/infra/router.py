@@ -1,0 +1,147 @@
+"""OpenAI-compatible BrainRouter reading config/models.yaml with custom headers and fallback."""
+
+import asyncio
+import json
+import os
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from echosea.ports.llm import BrainChannel, LLMRequest, LLMResponse
+
+_DEFAULT_UA = (
+    "Mozilla/5.0 (compatible; Google-Agent; "
+    "+https://developers.google.com/crawling/docs/crawlers-fetchers/google-agent)"
+)
+
+
+def _extract_json(text: str) -> dict[str, Any] | None:
+    cleaned = text.strip()
+    if cleaned.startswith("```"):
+        lines = [ln for ln in cleaned.splitlines() if not ln.strip().startswith("```")]
+        cleaned = "\n".join(lines).strip()
+    try:
+        parsed = json.loads(cleaned)
+        return parsed if isinstance(parsed, dict) else None
+    except json.JSONDecodeError:
+        return None
+
+
+class OpenAICompatRouter:
+    """Routes each BrainChannel to its configured model + fallback via OpenAI-compat API."""
+
+    def __init__(self, config_path: Path | str | None = None) -> None:
+        if config_path is None:
+            config_path = Path(__file__).resolve().parents[3] / "config" / "models.yaml"
+        self._config_path = Path(config_path)
+        self._cfg: dict[str, Any] = yaml.safe_load(
+            self._config_path.read_text(encoding="utf-8")
+        )
+
+    def reload(self) -> None:
+        """Hot-reload models.yaml without restarting the cognitive loop."""
+        self._cfg = yaml.safe_load(self._config_path.read_text(encoding="utf-8"))
+
+    def channel_config(self, channel: BrainChannel) -> dict[str, Any]:
+        channels = self._cfg.get("channels", {})
+        if channel.value not in channels:
+            raise KeyError(f"Channel '{channel.value}' not found in {self._config_path}")
+        return channels[channel.value]
+
+    def _resolve_provider(self, provider_name: str) -> tuple[str, str, dict[str, str]]:
+        provider = self._cfg.get("providers", {}).get(provider_name, {})
+        base_env = provider.get("base_url_env", "ECHOSEA_OPENAI_BASE_URL")
+        key_env = provider.get("api_key_env", "ECHOSEA_OPENAI_API_KEY")
+        fallback_key_env = provider.get("fallback_api_key_env", "")
+
+        base_url = (os.getenv(base_env) or provider.get("default_base_url", "")).rstrip("/")
+        api_key = os.getenv(key_env, "") or (os.getenv(fallback_key_env, "") if fallback_key_env else "")
+        if not base_url or not api_key:
+            raise RuntimeError(
+                f"Missing credentials for '{provider_name}': set {key_env}"
+                + (f" (or {fallback_key_env})" if fallback_key_env else "")
+            )
+        raw_headers = provider.get("extra_headers") or {}
+        extra_headers = {str(k): str(v) for k, v in raw_headers.items()}
+        return base_url, api_key, extra_headers
+
+    async def complete(self, request: LLMRequest) -> LLMResponse:
+        ch_cfg = self.channel_config(request.channel)
+        provider_name = str(ch_cfg.get("provider", "openai_compat"))
+        base_url, api_key, extra_headers = self._resolve_provider(provider_name)
+        ch_headers = ch_cfg.get("extra_headers") or {}
+        for k, v in ch_headers.items():
+            extra_headers[str(k)] = str(v)
+
+        timeout = float(ch_cfg.get("timeout_seconds", 30.0))
+        models = [str(ch_cfg["model"])]
+        fb = ch_cfg.get("fallback_model")
+        if fb and str(fb) != models[0]:
+            models.append(str(fb))
+
+        last_err: Exception | None = None
+        for model_name in models:
+            try:
+                return await asyncio.to_thread(
+                    self._post_chat,
+                    base_url=base_url,
+                    api_key=api_key,
+                    model=model_name,
+                    request=request,
+                    timeout=timeout,
+                    extra_headers=extra_headers,
+                )
+            except Exception as exc:
+                last_err = exc
+        raise RuntimeError(f"All models failed for {request.channel.value}: {last_err}")
+
+    def _post_chat(
+        self,
+        *,
+        base_url: str,
+        api_key: str,
+        model: str,
+        request: LLMRequest,
+        timeout: float,
+        extra_headers: dict[str, str],
+    ) -> LLMResponse:
+        endpoint = f"{base_url}/chat/completions"
+        payload: dict[str, Any] = {
+            "model": model,
+            "messages": [
+                {"role": "system", "content": request.system_prompt},
+                {"role": "user", "content": request.user_prompt},
+            ],
+            "max_tokens": request.max_tokens,
+            "temperature": request.temperature,
+        }
+        if request.expect_json:
+            payload["response_format"] = {"type": "json_object"}
+
+        headers: dict[str, str] = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {api_key}",
+            "User-Agent": _DEFAULT_UA,
+        }
+        headers.update(extra_headers)
+
+        req = urllib.request.Request(
+            endpoint,
+            data=json.dumps(payload).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+
+        content = body["choices"][0]["message"]["content"] or ""
+        usage = body.get("usage", {})
+        return LLMResponse(
+            text=content,
+            parsed_json=_extract_json(content) if request.expect_json else None,
+            model_used=model,
+            prompt_tokens=int(usage.get("prompt_tokens", 0)),
+            completion_tokens=int(usage.get("completion_tokens", 0)),
+        )

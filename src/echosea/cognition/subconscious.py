@@ -1,0 +1,126 @@
+"""Subconscious stream replacing numeric-threshold gatekeepers."""
+
+import json
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+from echosea.cognition.context_formatter import format_subconscious_context
+from echosea.cognition.prompt_loader import PromptLoader
+from echosea.cognition.sensory_buffer import SensoryBatch
+from echosea.cognition.world_sense import WorldSenseEngine
+from echosea.domain.state import AgentState
+from echosea.ports.clock import Clock
+from echosea.ports.llm import BrainChannel, BrainRouter, LLMRequest
+from echosea.ports.storage import StoragePort
+
+
+class SubconsciousThought(BaseModel):
+    monologue: str = ""
+    urge_delta: float = Field(default=0.0, ge=-40.0, le=40.0)
+    intent: Literal["silent", "react_emoji", "poke_back", "send_sticker", "speak"] = "silent"
+    emoji: str = ""
+    sticker_tag: str = ""
+    poke_target_id: str = ""
+    voice_accent: bool = False
+    curiosity_query: str = ""
+    reply_target_id: str = ""
+    reason: str = ""
+    curiosity_notes: str = ""
+
+
+def _parse_thought(raw_text: str, parsed_json: dict | None) -> SubconsciousThought:
+    data = parsed_json
+    if data is None:
+        text = raw_text.strip()
+        if text.startswith("```"):
+            lines = [ln for ln in text.splitlines() if not ln.strip().startswith("```")]
+            text = "\n".join(lines).strip()
+        try:
+            loaded = json.loads(text)
+            data = loaded if isinstance(loaded, dict) else {}
+        except json.JSONDecodeError:
+            data = {"monologue": raw_text[:40], "intent": "silent", "reason": "json_fallback"}
+    try:
+        return SubconsciousThought.model_validate(data)
+    except Exception:
+        return SubconsciousThought(monologue="刚才走神了", intent="silent", reason="validation_fallback")
+
+
+class SubconsciousStream:
+    """Continuously reads buffered chat, updates monologue/urge, and decides intent."""
+
+    def __init__(
+        self,
+        *,
+        router: BrainRouter,
+        storage: StoragePort,
+        clock: Clock,
+        prompts: PromptLoader,
+        world_sense: WorldSenseEngine | None = None,
+    ) -> None:
+        self._router = router
+        self._storage = storage
+        self._clock = clock
+        self._prompts = prompts
+        self._world_sense = world_sense
+
+    async def process(
+        self, batch: SensoryBatch, state: AgentState
+    ) -> tuple[SubconsciousThought, str]:
+        now = self._clock.now()
+        ch_state = state.get_channel(batch.channel_id, now)
+        lessons = await self._storage.list_recent_lessons(batch.channel_id, limit=4)
+        memes = await self._storage.list_active_memes(batch.channel_id, min_vitality=10.0)
+        world_items = await self._storage.list_valid_world_context(now, limit=6)
+        episodes = await self._storage.list_recent_episodes(batch.channel_id, limit=5)
+
+        system_prompt = self._prompts.load("subconscious")
+        ctx = format_subconscious_context(
+            now=now,
+            global_state=state.global_state,
+            channel_state=ch_state,
+            latest_events=batch.events,
+            recent_history=batch.recent_history,
+            lessons=lessons,
+            memes=memes,
+            world_items=world_items,
+            episodes=episodes,
+        )
+
+        thought = await self._invoke(system_prompt, ctx)
+
+        # Optional one-shot silent curiosity lookup before finalizing decision
+        if thought.curiosity_query and self._world_sense is not None:
+            notes = await self._world_sense.silent_lookup(thought.curiosity_query)
+            if notes:
+                ctx = format_subconscious_context(
+                    now=now,
+                    global_state=state.global_state,
+                    channel_state=ch_state,
+                    latest_events=batch.events,
+                    recent_history=batch.recent_history,
+                    lessons=lessons,
+                    memes=memes,
+                    world_items=world_items,
+                    episodes=episodes,
+                    curiosity_notes=notes,
+                )
+                thought = await self._invoke(system_prompt, ctx)
+                thought.curiosity_notes = notes
+
+        ch_state.apply_interaction(urge_delta=thought.urge_delta, now=now)
+        return thought, ctx
+
+    async def _invoke(self, system_prompt: str, user_prompt: str) -> SubconsciousThought:
+        resp = await self._router.complete(
+            LLMRequest(
+                channel=BrainChannel.SUBCONSCIOUS,
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                max_tokens=280,
+                temperature=0.4,
+                expect_json=True,
+            )
+        )
+        return _parse_thought(resp.text, resp.parsed_json)
