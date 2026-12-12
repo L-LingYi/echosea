@@ -14,17 +14,57 @@ interface VitalsCardProps {
   onSelectChannel: (channelId: string) => void;
 }
 
-export function formatChannelLabel(channelId: string): {
+export function formatChannelLabel(
+  channelId: string,
+  displayName?: string
+): {
   kind: "group" | "dm" | "other";
-  short: string;
+  primary: string;
+  shortId: string;
+  hasCustomName: boolean;
 } {
-  if (channelId.startsWith("group:")) {
-    return { kind: "group", short: `群 ${channelId.slice(6)}` };
+  const isGroup = channelId.startsWith("group:");
+  const isDm = channelId.startsWith("dm:") || channelId.startsWith("private:");
+  const rawId = isGroup
+    ? channelId.slice(6)
+    : channelId.startsWith("dm:")
+    ? channelId.slice(3)
+    : channelId.startsWith("private:")
+    ? channelId.slice(8)
+    : channelId;
+
+  const trimmed = (displayName || "").trim();
+  const hasCustomName = Boolean(
+    trimmed && trimmed !== channelId && trimmed !== rawId
+  );
+
+  if (isGroup) {
+    return {
+      kind: "group",
+      primary: hasCustomName ? trimmed : `群 ${rawId}`,
+      shortId: rawId,
+      hasCustomName,
+    };
   }
-  if (channelId.startsWith("dm:")) {
-    return { kind: "dm", short: `私聊 ${channelId.slice(3)}` };
+  if (isDm) {
+    return {
+      kind: "dm",
+      primary: hasCustomName ? trimmed : `私聊 ${rawId}`,
+      shortId: rawId,
+      hasCustomName,
+    };
   }
-  return { kind: "other", short: channelId };
+  return {
+    kind: "other",
+    primary: hasCustomName ? trimmed : channelId,
+    shortId: rawId,
+    hasCustomName,
+  };
+}
+
+function abbreviateId(rawId: string): string {
+  if (!rawId) return "";
+  return rawId.length > 6 ? `…${rawId.slice(-4)}` : rawId;
 }
 
 function buildSparklinePath(points: EnergyPoint[], w: number, h: number): {
@@ -215,11 +255,15 @@ export function VitalsCard({
           ) : (
             channelEntries.map(([chId, ch]) => {
               const selected = activeChannel?.[0] === chId;
-              const label = formatChannelLabel(chId);
+              const label = formatChannelLabel(
+                chId,
+                ch.channel_name || ch.display_name
+              );
               return (
                 <button
                   key={chId}
                   type="button"
+                  title={chId}
                   onClick={() => onSelectChannel(chId)}
                   className={`flex min-h-[38px] shrink-0 items-center gap-1.5 rounded-full px-3.5 text-[12px] font-medium transition ${
                     selected
@@ -228,13 +272,24 @@ export function VitalsCard({
                   }`}
                 >
                   {label.kind === "group" ? (
-                    <Users className="h-3.5 w-3.5 opacity-80" />
+                    <Users className="h-3.5 w-3.5 shrink-0 opacity-80" />
                   ) : (
-                    <User className="h-3.5 w-3.5 opacity-80" />
+                    <User className="h-3.5 w-3.5 shrink-0 opacity-80" />
                   )}
-                  <span className="tabular-nums">{label.short}</span>
+                  <span className="max-w-[144px] truncate">{label.primary}</span>
+                  {label.hasCustomName && label.shortId && (
+                    <span
+                      className={`tabular-nums text-[10px] ${
+                        selected
+                          ? "text-white/60 dark:text-zinc-950/55"
+                          : "text-zinc-400 dark:text-zinc-500"
+                      }`}
+                    >
+                      {abbreviateId(label.shortId)}
+                    </span>
+                  )}
                   {ch.in_active_thread && (
-                    <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
+                    <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-400" />
                   )}
                 </button>
               );
@@ -257,7 +312,6 @@ export function VitalsCard({
               </span>
             </div>
             <div className="relative mt-2.5 h-3 w-full overflow-hidden rounded-full bg-black/[0.06] dark:bg-white/[0.08]">
-              {/* Center zero marker */}
               <div className="absolute inset-y-0 left-1/2 z-10 w-[1.5px] -translate-x-1/2 bg-zinc-400/50 dark:bg-zinc-500/60" />
               <motion.div
                 initial={false}

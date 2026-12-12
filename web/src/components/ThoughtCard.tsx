@@ -1,5 +1,6 @@
 import { AnimatePresence, motion } from "framer-motion";
 import {
+  AlertTriangle,
   ArrowDownRight,
   Brain,
   Hand,
@@ -11,11 +12,15 @@ import {
   Sparkles,
   VolumeX,
 } from "lucide-react";
-import type { TurnEvent } from "../types/console";
+import type { ErrorEvent, TurnEvent } from "../types/console";
 import { formatChannelLabel } from "./VitalsCard";
 
 interface ThoughtCardProps {
   event: TurnEvent;
+}
+
+interface ErrorThoughtCardProps {
+  event: ErrorEvent;
 }
 
 function formatTime(iso: string): string {
@@ -27,6 +32,21 @@ function formatTime(iso: string): string {
     second: "2-digit",
     hour12: false,
   });
+}
+
+function formatStageLabel(stage: string): string {
+  switch (stage) {
+    case "subconscious":
+      return "潜意识";
+    case "main":
+      return "主脑发言";
+    case "dream":
+      return "深夜做梦";
+    case "surf":
+      return "空闲冲浪";
+    default:
+      return stage || "运行异常";
+  }
 }
 
 function resolveIntentBadge(event: TurnEvent): {
@@ -108,11 +128,58 @@ function resolveFeedbackMeta(outcome: string): {
   };
 }
 
+export function ErrorThoughtCard({ event }: ErrorThoughtCardProps) {
+  const p = event.payload;
+  const channel = formatChannelLabel(event.channel_id || "", event.channel_name);
+  return (
+    <motion.article
+      layout
+      initial={{ opacity: 0, y: 12, scale: 0.985 }}
+      animate={{ opacity: 1, y: 0, scale: 1 }}
+      transition={{ type: "spring", stiffness: 360, damping: 32 }}
+      className="rounded-card border border-rose-500/30 bg-rose-500/[0.06] p-4 shadow-sm backdrop-blur-md dark:border-rose-400/25 dark:bg-rose-500/[0.1]"
+    >
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex min-w-0 items-center gap-1.5 text-[12px] text-rose-700/80 dark:text-rose-200/80">
+          {event.channel_id && (
+            <span
+              title={event.channel_id}
+              className="inline-flex max-w-[170px] items-center gap-1 truncate rounded-full bg-rose-500/12 px-2 py-0.5 font-medium text-rose-800 dark:bg-rose-400/20 dark:text-rose-100"
+            >
+              <span className="truncate">{channel.primary}</span>
+              {channel.hasCustomName && channel.shortId && (
+                <span className="shrink-0 tabular-nums text-[10px] opacity-65">
+                  {channel.shortId.length > 6
+                    ? `…${channel.shortId.slice(-4)}`
+                    : channel.shortId}
+                </span>
+              )}
+            </span>
+          )}
+          <span className="shrink-0 tabular-nums text-[11px] opacity-75">
+            · {formatTime(event.timestamp)}
+          </span>
+        </div>
+
+        <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-rose-500/18 px-2.5 py-0.5 text-[11px] font-semibold text-rose-700 dark:bg-rose-500/25 dark:text-rose-200">
+          <AlertTriangle className="h-3 w-3" />
+          {formatStageLabel(p.stage)}
+          {p.status_code ? ` · ${p.status_code}` : ""}
+        </span>
+      </div>
+
+      <p className="mt-2.5 text-[13px] leading-relaxed text-rose-900 dark:text-rose-100">
+        {p.message || "模型调用失败，请检查后端日志"}
+      </p>
+    </motion.article>
+  );
+}
+
 export function ThoughtCard({ event }: ThoughtCardProps) {
   const p = event.payload;
   const badge = resolveIntentBadge(event);
   const BadgeIcon = badge.icon;
-  const channel = formatChannelLabel(event.channel_id || "");
+  const channel = formatChannelLabel(event.channel_id || "", event.channel_name);
   const isSilent = p.intent === "silent";
   const hasBubbles = Array.isArray(p.bubbles) && p.bubbles.length > 0;
 
@@ -128,8 +195,18 @@ export function ThoughtCard({ event }: ThoughtCardProps) {
       <div className="flex items-center justify-between gap-2">
         <div className="flex min-w-0 items-center gap-1.5 text-[12px] text-zinc-500 dark:text-zinc-400">
           {event.channel_id && (
-            <span className="shrink-0 rounded-full bg-black/[0.045] px-2 py-0.5 font-medium text-zinc-700 dark:bg-white/[0.08] dark:text-zinc-200">
-              {channel.short}
+            <span
+              title={event.channel_id}
+              className="inline-flex max-w-[180px] shrink-0 items-center gap-1 rounded-full bg-black/[0.045] px-2 py-0.5 font-medium text-zinc-700 dark:bg-white/[0.08] dark:text-zinc-200"
+            >
+              <span className="truncate">{channel.primary}</span>
+              {channel.hasCustomName && channel.shortId && (
+                <span className="shrink-0 tabular-nums text-[10px] text-zinc-400 dark:text-zinc-500">
+                  {channel.shortId.length > 6
+                    ? `…${channel.shortId.slice(-4)}`
+                    : channel.shortId}
+                </span>
+              )}
             </span>
           )}
           {p.sender && (

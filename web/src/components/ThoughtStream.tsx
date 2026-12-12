@@ -1,11 +1,11 @@
 import { useMemo, useState } from "react";
 import { Radio, Sparkles } from "lucide-react";
 import type { StreamStatus } from "../hooks/useConsoleStream";
-import type { ThoughtFilter, TurnEvent } from "../types/console";
-import { ThoughtCard } from "./ThoughtCard";
+import type { StreamFeedItem, ThoughtFilter } from "../types/console";
+import { ErrorThoughtCard, ThoughtCard } from "./ThoughtCard";
 
 interface ThoughtStreamProps {
-  turns: TurnEvent[];
+  items: StreamFeedItem[];
   streamStatus: StreamStatus;
 }
 
@@ -15,11 +15,14 @@ const FILTERS: Array<{ id: ThoughtFilter; label: string }> = [
   { id: "silent", label: "沉默" },
   { id: "light", label: "轻互动" },
   { id: "feedback", label: "复盘教训" },
+  { id: "error", label: "异常" },
 ];
 
-function matchesFilter(ev: TurnEvent, filter: ThoughtFilter): boolean {
-  const intent = ev.payload.intent;
+function matchesFilter(ev: StreamFeedItem, filter: ThoughtFilter): boolean {
   if (filter === "all") return true;
+  if (ev.kind === "error") return filter === "error";
+  if (filter === "error") return false;
+  const intent = ev.payload.intent;
   if (filter === "speak") return intent === "speak";
   if (filter === "silent") return intent === "silent";
   if (filter === "light") {
@@ -32,29 +35,39 @@ function matchesFilter(ev: TurnEvent, filter: ThoughtFilter): boolean {
   return Boolean(ev.payload.feedback);
 }
 
-export function ThoughtStream({ turns, streamStatus }: ThoughtStreamProps) {
+export function ThoughtStream({ items, streamStatus }: ThoughtStreamProps) {
   const [filter, setFilter] = useState<ThoughtFilter>("all");
 
   const counts = useMemo(() => {
     const map: Record<ThoughtFilter, number> = {
-      all: turns.length,
+      all: items.length,
       speak: 0,
       silent: 0,
       light: 0,
       feedback: 0,
+      error: 0,
     };
-    for (const t of turns) {
-      if (t.payload.intent === "speak") map.speak += 1;
-      else if (t.payload.intent === "silent") map.silent += 1;
+    for (const item of items) {
+      if (item.kind === "error") {
+        map.error += 1;
+        continue;
+      }
+      if (item.payload.intent === "speak") map.speak += 1;
+      else if (item.payload.intent === "silent") map.silent += 1;
       else map.light += 1;
-      if (t.payload.feedback) map.feedback += 1;
+      if (item.payload.feedback) map.feedback += 1;
     }
     return map;
-  }, [turns]);
+  }, [items]);
+
+  const visibleFilters = useMemo(
+    () => FILTERS.filter((f) => f.id !== "error" || counts.error > 0),
+    [counts.error]
+  );
 
   const filtered = useMemo(
-    () => turns.filter((ev) => matchesFilter(ev, filter)),
-    [turns, filter]
+    () => items.filter((ev) => matchesFilter(ev, filter)),
+    [items, filter]
   );
 
   return (
@@ -89,8 +102,9 @@ export function ThoughtStream({ turns, streamStatus }: ThoughtStreamProps) {
 
       {/* Horizontal Filter Pills */}
       <div className="no-scrollbar -mx-1 flex items-center gap-2 overflow-x-auto px-1 pb-0.5">
-        {FILTERS.map((item) => {
+        {visibleFilters.map((item) => {
           const active = filter === item.id;
+          const isErrorPill = item.id === "error";
           return (
             <button
               key={item.id}
@@ -98,7 +112,11 @@ export function ThoughtStream({ turns, streamStatus }: ThoughtStreamProps) {
               onClick={() => setFilter(item.id)}
               className={`flex min-h-[38px] shrink-0 items-center gap-1.5 rounded-full px-3.5 text-[13px] font-medium transition ${
                 active
-                  ? "bg-zinc-900 text-white shadow-sm dark:bg-zinc-100 dark:text-zinc-950"
+                  ? isErrorPill
+                    ? "bg-rose-600 text-white shadow-sm dark:bg-rose-500"
+                    : "bg-zinc-900 text-white shadow-sm dark:bg-zinc-100 dark:text-zinc-950"
+                  : isErrorPill
+                  ? "border border-rose-500/25 bg-rose-500/[0.08] text-rose-700 hover:bg-rose-500/[0.14] dark:text-rose-300"
                   : "card-surface text-zinc-600 hover:text-zinc-900 dark:text-zinc-300 dark:hover:text-zinc-50"
               }`}
             >
@@ -107,6 +125,8 @@ export function ThoughtStream({ turns, streamStatus }: ThoughtStreamProps) {
                 className={`tabular-nums text-[11px] ${
                   active
                     ? "text-white/75 dark:text-zinc-950/70"
+                    : isErrorPill
+                    ? "text-rose-600/80 dark:text-rose-300/80"
                     : "text-zinc-400 dark:text-zinc-500"
                 }`}
               >
@@ -121,28 +141,32 @@ export function ThoughtStream({ turns, streamStatus }: ThoughtStreamProps) {
       {filtered.length === 0 ? (
         <div className="card-surface flex flex-col items-center justify-center rounded-card px-6 py-12 text-center">
           <div className="mb-3 flex h-11 w-11 items-center justify-center rounded-full bg-black/[0.04] text-zinc-400 dark:bg-white/[0.06]">
-            {turns.length === 0 ? (
+            {items.length === 0 ? (
               <Radio className="h-5 w-5" />
             ) : (
               <Sparkles className="h-5 w-5" />
             )}
           </div>
           <p className="text-[14px] font-medium text-zinc-700 dark:text-zinc-200">
-            {turns.length === 0
+            {items.length === 0
               ? "正在等待她的下一条脑内活动"
               : "当前筛选下暂无记录"}
           </p>
           <p className="mt-1 text-[12px] text-zinc-400 dark:text-zinc-500">
-            {turns.length === 0
+            {items.length === 0
               ? "群里或私聊有新消息时，独白、气泡与延迟复盘会实时浮现"
               : "切换上方筛选胶囊可查看其他类型的思维事件"}
           </p>
         </div>
       ) : (
         <div className="space-y-3">
-          {filtered.map((ev) => (
-            <ThoughtCard key={ev.event_id} event={ev} />
-          ))}
+          {filtered.map((ev) =>
+            ev.kind === "error" ? (
+              <ErrorThoughtCard key={ev.event_id} event={ev} />
+            ) : (
+              <ThoughtCard key={ev.event_id} event={ev} />
+            )
+          )}
         </div>
       )}
     </section>

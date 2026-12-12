@@ -3,20 +3,21 @@ import { motion } from "framer-motion";
 import { Loader2, MessageSquareHeart, Shield, Sparkles } from "lucide-react";
 import { ApiError, patchRuntime, triggerManualSurf } from "../api/client";
 import { BottomSheet } from "../components/BottomSheet";
-import { ControlTiles } from "../components/ControlTiles";
+import { ControlTiles, formatCompactTokens } from "../components/ControlTiles";
 import { ThoughtStream } from "../components/ThoughtStream";
 import { VitalsCard } from "../components/VitalsCard";
 import type { StreamStatus } from "../hooks/useConsoleStream";
 import type {
+  BrainTokenBucket,
   EnergyPoint,
   RuntimeStatus,
-  TurnEvent,
+  StreamFeedItem,
 } from "../types/console";
 
 interface PulsePageProps {
   token: string;
   runtime: RuntimeStatus | null;
-  turns: TurnEvent[];
+  feed: StreamFeedItem[];
   energyHistory: EnergyPoint[];
   streamStatus: StreamStatus;
   selectedChannelId: string;
@@ -34,6 +35,40 @@ interface SwitchRowProps {
   accentClass: string;
   onToggle: () => void;
 }
+
+const BRAIN_META: Array<{
+  key: string;
+  label: string;
+  sublabel: string;
+  barClass: string;
+}> = [
+  {
+    key: "subconscious",
+    label: "潜意识",
+    sublabel: "subconscious · 读群与意图决策",
+    barClass: "bg-sky-500",
+  },
+  {
+    key: "main",
+    label: "主脑",
+    sublabel: "main · 对话气泡生成",
+    barClass: "bg-violet-500",
+  },
+  {
+    key: "dream",
+    label: "做梦",
+    sublabel: "dream · 夜间记忆沉淀",
+    barClass: "bg-indigo-500",
+  },
+];
+
+const EMPTY_BUCKET: BrainTokenBucket = {
+  prompt_tokens: 0,
+  completion_tokens: 0,
+  cached_tokens: 0,
+  total_tokens: 0,
+  requests: 0,
+};
 
 function SwitchRow({
   icon: Icon,
@@ -96,7 +131,7 @@ function SwitchRow({
 export function PulsePage({
   token,
   runtime,
-  turns,
+  feed,
   energyHistory,
   streamStatus,
   selectedChannelId,
@@ -105,6 +140,7 @@ export function PulsePage({
   onUnauthorized,
 }: PulsePageProps) {
   const [sheetOpen, setSheetOpen] = useState(false);
+  const [tokenSheetOpen, setTokenSheetOpen] = useState(false);
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [surfFeedback, setSurfFeedback] = useState<string | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
@@ -153,6 +189,13 @@ export function PulsePage({
     }
   };
 
+  const tokenUsage = runtime?.token_usage;
+  const totalBucket = tokenUsage?.total ?? EMPTY_BUCKET;
+  const totalCachePct =
+    totalBucket.prompt_tokens > 0
+      ? Math.round((totalBucket.cached_tokens / totalBucket.prompt_tokens) * 100)
+      : 0;
+
   return (
     <div className="space-y-4">
       {errorBanner && (
@@ -180,15 +223,16 @@ export function PulsePage({
               void handlePatch("shadow_mode", !(runtime?.shadow_mode ?? false))
             }
             onOpenMoreSwitches={() => setSheetOpen(true)}
+            onOpenTokenDetails={() => setTokenSheetOpen(true)}
             onTriggerSurf={() => void handleSurf()}
           />
         </div>
       </div>
 
       {/* Bottom Real-Time SSE Thought Stream */}
-      <ThoughtStream turns={turns} streamStatus={streamStatus} />
+      <ThoughtStream items={feed} streamStatus={streamStatus} />
 
-      {/* More Switches Bottom Sheet (prevents accidental one-hand taps) */}
+      {/* More Switches Bottom Sheet */}
       <BottomSheet
         open={sheetOpen}
         title="运行策略开关"
@@ -240,6 +284,113 @@ export function PulsePage({
               )
             }
           />
+        </div>
+      </BottomSheet>
+
+      {/* Daily Token Usage Breakdown Bottom Sheet */}
+      <BottomSheet
+        open={tokenSheetOpen}
+        title="今日 Token 分布"
+        subtitle={
+          tokenUsage?.date
+            ? `${tokenUsage.date} · 按自然日重置，重启容器保留当日累计`
+            : "按自然日统计各脑区 Token 用量与缓存命中"
+        }
+        onClose={() => setTokenSheetOpen(false)}
+      >
+        <div className="space-y-4">
+          {/* Summary 4-column Strip */}
+          <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+            <div className="rounded-[14px] bg-black/[0.03] px-3 py-2.5 dark:bg-white/[0.045]">
+              <div className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                今日总计
+              </div>
+              <div className="mt-1 tabular-nums text-[18px] font-semibold text-zinc-900 dark:text-zinc-50">
+                {formatCompactTokens(totalBucket.total_tokens)}
+              </div>
+              <div className="mt-0.5 tabular-nums text-[10px] text-zinc-400">
+                {totalBucket.requests} 次请求
+              </div>
+            </div>
+            <div className="rounded-[14px] bg-black/[0.03] px-3 py-2.5 dark:bg-white/[0.045]">
+              <div className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                输入 Prompt
+              </div>
+              <div className="mt-1 tabular-nums text-[18px] font-semibold text-zinc-900 dark:text-zinc-50">
+                {formatCompactTokens(totalBucket.prompt_tokens)}
+              </div>
+            </div>
+            <div className="rounded-[14px] bg-black/[0.03] px-3 py-2.5 dark:bg-white/[0.045]">
+              <div className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                输出 Completion
+              </div>
+              <div className="mt-1 tabular-nums text-[18px] font-semibold text-zinc-900 dark:text-zinc-50">
+                {formatCompactTokens(totalBucket.completion_tokens)}
+              </div>
+            </div>
+            <div className="rounded-[14px] bg-emerald-500/[0.08] px-3 py-2.5 dark:bg-emerald-500/[0.12]">
+              <div className="text-[11px] text-emerald-700 dark:text-emerald-300">
+                缓存命中
+              </div>
+              <div className="mt-1 tabular-nums text-[18px] font-semibold text-emerald-700 dark:text-emerald-300">
+                {formatCompactTokens(totalBucket.cached_tokens)}
+              </div>
+              <div className="mt-0.5 tabular-nums text-[10px] text-emerald-600/80 dark:text-emerald-400/80">
+                命中率 {totalCachePct}%
+              </div>
+            </div>
+          </div>
+
+          {/* Per-Brain Breakdown */}
+          <div className="space-y-2.5">
+            {BRAIN_META.map((brain) => {
+              const row = tokenUsage?.by_brain?.[brain.key] ?? EMPTY_BUCKET;
+              const share =
+                totalBucket.total_tokens > 0
+                  ? Math.round((row.total_tokens / totalBucket.total_tokens) * 100)
+                  : 0;
+              return (
+                <div
+                  key={brain.key}
+                  className="rounded-[16px] bg-black/[0.03] px-4 py-3 dark:bg-white/[0.045]"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div>
+                      <div className="text-[14px] font-semibold text-zinc-900 dark:text-zinc-50">
+                        {brain.label}
+                      </div>
+                      <div className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                        {brain.sublabel}
+                      </div>
+                    </div>
+                    <div className="text-right tabular-nums">
+                      <div className="text-[15px] font-semibold text-zinc-900 dark:text-zinc-50">
+                        {row.total_tokens.toLocaleString("en-US")}
+                      </div>
+                      <div className="text-[11px] text-zinc-400 dark:text-zinc-500">
+                        {row.requests} 次 · {share}%
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="mt-2.5 h-1.5 w-full overflow-hidden rounded-full bg-black/[0.06] dark:bg-white/[0.08]">
+                    <div
+                      className={`h-full rounded-full transition-all ${brain.barClass}`}
+                      style={{ width: `${Math.max(row.total_tokens > 0 ? 4 : 0, share)}%` }}
+                    />
+                  </div>
+
+                  <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 tabular-nums text-[11px] text-zinc-500 dark:text-zinc-400">
+                    <span>输入 {row.prompt_tokens.toLocaleString("en-US")}</span>
+                    <span>输出 {row.completion_tokens.toLocaleString("en-US")}</span>
+                    <span className="text-emerald-600 dark:text-emerald-400">
+                      缓存 {row.cached_tokens.toLocaleString("en-US")}
+                    </span>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
         </div>
       </BottomSheet>
     </div>

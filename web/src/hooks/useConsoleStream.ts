@@ -3,15 +3,18 @@ import { ApiError, fetchRuntime } from "../api/client";
 import type {
   ConsoleEvent,
   EnergyPoint,
+  ErrorEvent,
   FeedbackPayload,
   RuntimeStatus,
+  StreamFeedItem,
+  TokenUsageSummary,
   TurnEvent,
   TurnPayload,
 } from "../types/console";
 
 export type StreamStatus = "connecting" | "live" | "reconnecting" | "offline";
 
-const MAX_TURNS = 100;
+const MAX_FEED_ITEMS = 100;
 const MAX_ENERGY_POINTS = 28;
 const BASE_BACKOFF_MS = 1200;
 const MAX_BACKOFF_MS = 20000;
@@ -26,7 +29,7 @@ export function useConsoleStream({
   onUnauthorized,
 }: UseConsoleStreamOptions) {
   const [runtime, setRuntime] = useState<RuntimeStatus | null>(null);
-  const [turns, setTurns] = useState<TurnEvent[]>([]);
+  const [feed, setFeed] = useState<StreamFeedItem[]>([]);
   const [energyHistory, setEnergyHistory] = useState<EnergyPoint[]>([]);
   const [streamStatus, setStreamStatus] = useState<StreamStatus>("connecting");
   const [lastSyncAt, setLastSyncAt] = useState<number | null>(null);
@@ -67,18 +70,20 @@ export function useConsoleStream({
 
       if (ev.kind === "turn") {
         const turnEv = ev as unknown as TurnEvent;
-        setTurns((prev) => {
+        setFeed((prev) => {
           const idx = prev.findIndex(
             (item) =>
               item.event_id === turnEv.event_id ||
-              (turnEv.turn_id && item.turn_id === turnEv.turn_id)
+              (item.kind === "turn" &&
+                turnEv.turn_id &&
+                item.turn_id === turnEv.turn_id)
           );
           if (idx >= 0) {
             const copy = [...prev];
             copy[idx] = turnEv;
             return copy;
           }
-          return [turnEv, ...prev].slice(0, MAX_TURNS);
+          return [turnEv, ...prev].slice(0, MAX_FEED_ITEMS);
         });
 
         const snap = (turnEv.payload as TurnPayload | undefined)?.state_snapshot;
@@ -88,8 +93,16 @@ export function useConsoleStream({
             if (!prev) return prev;
             const channels = { ...(prev.channels || prev.active_channels) };
             if (turnEv.channel_id) {
+              const existing = channels[turnEv.channel_id] || {};
+              const resolvedName =
+                turnEv.channel_name ||
+                existing.channel_name ||
+                existing.display_name ||
+                turnEv.channel_id;
               channels[turnEv.channel_id] = {
-                ...(channels[turnEv.channel_id] || {}),
+                ...existing,
+                channel_name: resolvedName,
+                display_name: resolvedName,
                 mood: snap.mood,
                 social_battery: snap.social_battery,
                 urge: snap.urge,
@@ -108,11 +121,22 @@ export function useConsoleStream({
         return;
       }
 
+      if (ev.kind === "error") {
+        const errEv = ev as unknown as ErrorEvent;
+        setFeed((prev) => {
+          if (prev.some((item) => item.event_id === errEv.event_id)) {
+            return prev;
+          }
+          return [errEv, ...prev].slice(0, MAX_FEED_ITEMS);
+        });
+        return;
+      }
+
       if (ev.kind === "feedback" && ev.turn_id) {
         const fb = ev.payload as unknown as FeedbackPayload;
-        setTurns((prev) =>
+        setFeed((prev) =>
           prev.map((item) => {
-            if (item.turn_id !== ev.turn_id) return item;
+            if (item.kind !== "turn" || item.turn_id !== ev.turn_id) return item;
             return {
               ...item,
               payload: {
@@ -129,6 +153,21 @@ export function useConsoleStream({
         const p = ev.payload;
         setRuntime((prev) => {
           if (!prev) return prev;
+          let channels = prev.channels || prev.active_channels;
+          if (p.channel_names && typeof p.channel_names === "object") {
+            const nameMap = p.channel_names as Record<string, string>;
+            const nextChannels = { ...channels };
+            for (const [cid, cname] of Object.entries(nameMap)) {
+              if (nextChannels[cid] && typeof cname === "string" && cname) {
+                nextChannels[cid] = {
+                  ...nextChannels[cid],
+                  channel_name: cname,
+                  display_name: cname,
+                };
+              }
+            }
+            channels = nextChannels;
+          }
           return {
             ...prev,
             shadow_mode:
@@ -149,6 +188,12 @@ export function useConsoleStream({
               typeof p.global_energy === "number"
                 ? p.global_energy
                 : prev.global_energy,
+            token_usage:
+              p.token_usage && typeof p.token_usage === "object"
+                ? (p.token_usage as TokenUsageSummary)
+                : prev.token_usage,
+            active_channels: channels,
+            channels,
           };
         });
         if (typeof p.global_energy === "number") {
@@ -193,6 +238,7 @@ export function useConsoleStream({
     };
 
     const parseAndDispatch = (raw: MessageEvent<string>) => {
+      if (!raw || typeof raw.data !== "string" || !raw.data) return;
       try {
         const parsed = JSON.parse(raw.data) as ConsoleEvent;
         if (raw.lastEventId && !parsed.event_id) {
@@ -209,6 +255,7 @@ export function useConsoleStream({
     es.addEventListener("state", parseAndDispatch as EventListener);
     es.addEventListener("surf", parseAndDispatch as EventListener);
     es.addEventListener("sticker", parseAndDispatch as EventListener);
+    es.addEventListener("error", parseAndDispatch as EventListener);
 
     es.onerror = () => {
       es.close();
@@ -293,7 +340,7 @@ export function useConsoleStream({
   return {
     runtime,
     setRuntime,
-    turns,
+    feed,
     energyHistory,
     streamStatus,
     lastSyncAt,

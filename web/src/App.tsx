@@ -83,7 +83,7 @@ export function App() {
     };
   }, [authState, token]);
 
-  const { runtime, setRuntime, turns, energyHistory, streamStatus } =
+  const { runtime, setRuntime, feed, energyHistory, streamStatus } =
     useConsoleStream({
       token: authState === "authed" ? token : "",
       onUnauthorized: handleUnauthorized,
@@ -197,7 +197,7 @@ export function App() {
           <PulsePage
             token={token}
             runtime={runtime}
-            turns={turns}
+            feed={feed}
             energyHistory={energyHistory}
             streamStatus={streamStatus}
             selectedChannelId={effectiveChannelId}

@@ -7,14 +7,21 @@ export type IntentType =
   | "poke_back"
   | "send_sticker";
 
-export type EventKind = "turn" | "feedback" | "state" | "surf" | "sticker";
+export type EventKind =
+  | "turn"
+  | "feedback"
+  | "state"
+  | "surf"
+  | "sticker"
+  | "error";
 
 export type ThoughtFilter =
   | "all"
   | "speak"
   | "silent"
   | "light"
-  | "feedback";
+  | "feedback"
+  | "error";
 
 export interface CircadianInfo {
   wake_hour: number;
@@ -24,12 +31,28 @@ export interface CircadianInfo {
 }
 
 export interface ChannelSnapshot {
+  channel_name?: string;
+  display_name?: string;
   mood: number;
   social_battery: number;
   urge: number;
   in_active_thread?: boolean;
   active_thread_until?: string | null;
   last_updated_at?: string | null;
+}
+
+export interface BrainTokenBucket {
+  prompt_tokens: number;
+  completion_tokens: number;
+  cached_tokens: number;
+  total_tokens: number;
+  requests: number;
+}
+
+export interface TokenUsageSummary {
+  date: string;
+  total: BrainTokenBucket;
+  by_brain: Record<string, BrainTokenBucket>;
 }
 
 export interface RuntimeStatus {
@@ -49,6 +72,7 @@ export interface RuntimeStatus {
   proactive_bubble_enabled: boolean;
   sticker_max_items: number;
   surf_feeds: string[];
+  token_usage?: TokenUsageSummary;
 }
 
 export interface FeedbackPayload {
@@ -83,10 +107,18 @@ export interface TurnPayload {
   feedback?: FeedbackPayload | null;
 }
 
+export interface ErrorPayload {
+  stage: string;
+  error_type: string;
+  status_code?: number | null;
+  message: string;
+}
+
 export interface ConsoleEvent<P = Record<string, unknown>> {
   event_id: string;
   kind: EventKind;
   channel_id: string;
+  channel_name?: string;
   turn_id?: string | null;
   timestamp: string;
   payload: P;
@@ -95,6 +127,12 @@ export interface ConsoleEvent<P = Record<string, unknown>> {
 export interface TurnEvent extends ConsoleEvent<TurnPayload> {
   kind: "turn";
 }
+
+export interface ErrorEvent extends ConsoleEvent<ErrorPayload> {
+  kind: "error";
+}
+
+export type StreamFeedItem = TurnEvent | ErrorEvent;
 
 export interface SurfResponse {
   count: number;

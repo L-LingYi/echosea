@@ -1,6 +1,8 @@
 import { motion } from "framer-motion";
 import {
+  ChevronRight,
   Compass,
+  Cpu,
   EyeOff,
   Images,
   Loader2,
@@ -17,6 +19,7 @@ interface ControlTilesProps {
   surfFeedback: string | null;
   onToggleShadow: () => void;
   onOpenMoreSwitches: () => void;
+  onOpenTokenDetails: () => void;
   onTriggerSurf: () => void;
 }
 
@@ -31,12 +34,20 @@ function formatUptime(seconds: number): string {
   return `${Math.floor(seconds)} 秒`;
 }
 
+export function formatCompactTokens(value: number): string {
+  if (!Number.isFinite(value) || value <= 0) return "0";
+  if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(2)}M`;
+  if (value >= 10_000) return `${(value / 1_000).toFixed(1)}k`;
+  return value.toLocaleString("en-US");
+}
+
 export function ControlTiles({
   runtime,
   busyKey,
   surfFeedback,
   onToggleShadow,
   onOpenMoreSwitches,
+  onOpenTokenDetails,
   onTriggerSurf,
 }: ControlTilesProps) {
   const wsConnected = runtime?.ws_connected ?? false;
@@ -46,6 +57,15 @@ export function ControlTiles({
     runtime?.qzone_enabled,
     runtime?.proactive_bubble_enabled,
   ].filter(Boolean).length;
+
+  const tokenTotal = runtime?.token_usage?.total;
+  const totalTokens = tokenTotal?.total_tokens ?? 0;
+  const promptTokens = tokenTotal?.prompt_tokens ?? 0;
+  const completionTokens = tokenTotal?.completion_tokens ?? 0;
+  const cachedTokens = tokenTotal?.cached_tokens ?? 0;
+  const requests = tokenTotal?.requests ?? 0;
+  const cacheRate =
+    promptTokens > 0 ? Math.round((cachedTokens / promptTokens) * 100) : 0;
 
   return (
     <section aria-label="快捷控制中心" className="grid grid-cols-2 gap-3">
@@ -207,6 +227,44 @@ export function ControlTiles({
             {surfFeedback || "点击消化最新见闻"}
           </div>
         </div>
+      </motion.button>
+
+      {/* Tile 5 (Full-Width Bento Strip): Today's Token Usage -> Tap to Expand Brain Breakdown Sheet */}
+      <motion.button
+        type="button"
+        whileTap={{ scale: 0.985 }}
+        transition={{ type: "spring", stiffness: 360, damping: 32 }}
+        onClick={onOpenTokenDetails}
+        className="card-surface col-span-2 flex items-center justify-between gap-3 rounded-card px-4 py-3.5 text-left transition hover:border-black/[0.1] dark:hover:border-white/[0.12]"
+      >
+        <div className="flex min-w-0 items-center gap-3">
+          <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-violet-500/14 text-violet-600 dark:text-violet-400">
+            <Cpu className="h-[18px] w-[18px]" />
+          </div>
+          <div className="min-w-0">
+            <div className="flex items-baseline gap-2">
+              <span className="text-[13px] font-semibold text-zinc-900 dark:text-zinc-50">
+                今日 Token
+              </span>
+              <span className="tabular-nums text-[16px] font-semibold tracking-tight text-zinc-900 dark:text-zinc-50">
+                {formatCompactTokens(totalTokens)}
+              </span>
+              <span className="tabular-nums text-[11px] text-zinc-400 dark:text-zinc-500">
+                {requests} 次请求
+              </span>
+            </div>
+            <div className="mt-0.5 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 tabular-nums text-[11px] text-zinc-500 dark:text-zinc-400">
+              <span>入 {formatCompactTokens(promptTokens)}</span>
+              <span>出 {formatCompactTokens(completionTokens)}</span>
+              <span className="text-emerald-600 dark:text-emerald-400">
+                缓存 {formatCompactTokens(cachedTokens)}
+                {promptTokens > 0 ? ` (${cacheRate}%)` : ""}
+              </span>
+            </div>
+          </div>
+        </div>
+
+        <ChevronRight className="h-4 w-4 shrink-0 text-zinc-400 dark:text-zinc-500" />
       </motion.button>
     </section>
   );
