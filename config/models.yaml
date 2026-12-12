@@ -33,7 +33,7 @@ channels:
   subconscious:
     provider: "openai_compat"
     model: "deepseek-v4.1-flash"
-    fallback_model: "qwen3.7-plus"
+    fallback_model: "glm-5.3-flash"
     timeout_seconds: 30.0
     temperature: 0.4
     max_tokens: 2048                   # 防思考模型耗尽额度截断 JSON（不改变短句约束）
@@ -43,18 +43,19 @@ channels:
 
   main:
     provider: "openai_compat"
-    model: "deepseek-v4-pro"
-    fallback_model: "qwen3.7-plus"
+    model: "kimi-k3.1-pro"
+    fallback_model: "minimax-m3"
     timeout_seconds: 60.0
     temperature: 0.85
     max_tokens: 2048
 
   dream:
     provider: "openai_compat"
-    model: "deepseek-v4-pro"
-    fallback_model: "qwen3.7-plus"
+    model: "glm-5.3"
+    fallback_model: "kimi-k3.1-pro"
     timeout_seconds: 90.0
     temperature: 0.5
+    max_tokens: 2048
 
   embedding:
     provider: "embedding_compat"
