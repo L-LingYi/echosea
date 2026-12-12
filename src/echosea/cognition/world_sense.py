@@ -77,7 +77,7 @@ class WorldSenseEngine:
                     channel=BrainChannel.SUBCONSCIOUS,
                     system_prompt=system_prompt,
                     user_prompt=user_prompt,
-                    max_tokens=220,
+                    max_tokens=768,
                     temperature=0.5,
                     expect_json=True,
                 )

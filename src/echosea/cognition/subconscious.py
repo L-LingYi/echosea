@@ -118,7 +118,7 @@ class SubconsciousStream:
                 channel=BrainChannel.SUBCONSCIOUS,
                 system_prompt=system_prompt,
                 user_prompt=user_prompt,
-                max_tokens=280,
+                max_tokens=1024,
                 temperature=0.4,
                 expect_json=True,
             )

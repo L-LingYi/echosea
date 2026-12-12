@@ -90,7 +90,7 @@ class DreamConsolidator:
                 channel=BrainChannel.DREAM,
                 system_prompt=self._prompts.load("dreamer"),
                 user_prompt=user_prompt,
-                max_tokens=600,
+                max_tokens=1536,
                 temperature=0.5,
                 expect_json=True,
             )

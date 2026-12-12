@@ -86,7 +86,7 @@ class FeedbackObserver:
                 channel=BrainChannel.SUBCONSCIOUS,
                 system_prompt=system_prompt,
                 user_prompt=user_prompt,
-                max_tokens=180,
+                max_tokens=768,
                 temperature=0.2,
                 expect_json=True,
             )
