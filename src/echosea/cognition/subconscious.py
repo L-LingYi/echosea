@@ -131,7 +131,7 @@ class SubconsciousStream:
                 system_prompt=system_prompt,
                 user_prompt=user_prompt,
                 max_tokens=2048,
-                temperature=0.4,
+                temperature=0.6,
                 expect_json=True,
             )
         )

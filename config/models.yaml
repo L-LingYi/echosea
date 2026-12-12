@@ -35,7 +35,7 @@ channels:
     model: "deepseek-v4.1-flash"
     fallback_model: "glm-5.3-flash"
     timeout_seconds: 30.0
-    temperature: 0.4
+    temperature: 0.6
     max_tokens: 2048                   # 防思考模型耗尽额度截断 JSON（不改变短句约束）
     # OpenCode Go reasoning_effort=none
     extra_body:

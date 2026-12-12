@@ -1,7 +1,8 @@
-"""Main speaker module with hardened JSON parsing, warm-highlight self-evolution, and barge-in."""
+"""Main speaker module with natural plain-text bubbles, anti-repetition, warm highlights, and barge-in."""
 
 import asyncio
 import json
+import re
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -27,6 +28,20 @@ BOT_SNAPSHOT = IdentitySnapshot(
     intimacy=1.0,
 )
 
+_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+_BULLET_PREFIX_RE = re.compile(r"^\s*(?:[-*•·]+|\d+[.)、])\s*")
+_ACTION_DESC_RE = re.compile(
+    r"(?:（[^（）]{1,24}）|\([^()]{1,24}\)|\*[^*\n]{1,24}\*)"
+)
+_WRAP_QUOTE_PAIRS: tuple[tuple[str, str], ...] = (
+    ('"', '"'),
+    ("'", "'"),
+    ("“", "”"),
+    ("‘", "’"),
+    ("「", "」"),
+    ("『", "』"),
+)
+
 
 @dataclass
 class SpeakResult:
@@ -48,8 +63,31 @@ def _strip_code_fence(text: str) -> str:
     return cleaned
 
 
+def _strip_wrapping_quotes(text: str) -> str:
+    s = text.strip()
+    changed = True
+    while changed and len(s) >= 2:
+        changed = False
+        for left, right in _WRAP_QUOTE_PAIRS:
+            if s.startswith(left) and s.endswith(right):
+                s = s[len(left) : len(s) - len(right)].strip()
+                changed = True
+    return s
+
+
+def _clean_bubble_line(line: str) -> str:
+    text = line.strip()
+    if not text or text == "[SPLIT]":
+        return ""
+    text = _BULLET_PREFIX_RE.sub("", text).strip()
+    text = _ACTION_DESC_RE.sub("", text).strip()
+    text = _strip_wrapping_quotes(text)
+    text = re.sub(r"\s{2,}", " ", text).strip()
+    return text
+
+
 def _parse_speaker_json(raw: str, parsed: dict | None) -> tuple[list[str], list[str]]:
-    """Parse single JSON object, single JSON array, or multi-line JSON arrays/objects."""
+    """Legacy JSON bubble parser retained for backward compatibility with structured mocks."""
     if isinstance(parsed, dict):
         bubbles = [str(b) for b in parsed.get("bubbles", []) if str(b).strip()]
         meme_ids = [str(m) for m in parsed.get("used_meme_ids", []) if str(m).strip()]
@@ -59,7 +97,6 @@ def _parse_speaker_json(raw: str, parsed: dict | None) -> tuple[list[str], list[
     if not cleaned:
         return [], []
 
-    # 1) Try whole-payload JSON (dict or list)
     try:
         loaded = json.loads(cleaned)
         if isinstance(loaded, dict):
@@ -72,7 +109,6 @@ def _parse_speaker_json(raw: str, parsed: dict | None) -> tuple[list[str], list[
     except json.JSONDecodeError:
         pass
 
-    # 2) Recover line-by-line JSON arrays/objects (e.g. '["a"]\n["b"]')
     recovered: list[str] = []
     meme_ids: list[str] = []
     for line in cleaned.splitlines():
@@ -89,14 +125,55 @@ def _parse_speaker_json(raw: str, parsed: dict | None) -> tuple[list[str], list[
             elif isinstance(obj, str) and obj.strip():
                 recovered.append(obj.strip())
         except json.JSONDecodeError:
-            # Plain text line only if it does not look like broken JSON syntax
             if not (ln.startswith(("[", "{")) or ln.endswith(("]", "}"))):
                 recovered.append(ln)
     return recovered, meme_ids
 
 
+def parse_plain_text_bubbles(
+    raw: str,
+    parsed: dict | None = None,
+    *,
+    max_bubbles: int = 3,
+) -> tuple[list[str], list[str]]:
+    """Parse natural newline-delimited speaker text into up to max_bubbles clean short bubbles."""
+    if isinstance(parsed, dict) and "bubbles" in parsed:
+        raw_list, meme_ids = _parse_speaker_json(raw, parsed)
+        cleaned = [_clean_bubble_line(b) for b in raw_list]
+        return [b for b in cleaned if b][:max_bubbles], meme_ids
+
+    stripped = _THINK_BLOCK_RE.sub("", raw or "")
+    stripped = _strip_code_fence(stripped).strip()
+    if not stripped:
+        return [], []
+
+    # Backward-compatible recovery if a model or stub still emits a JSON object/array
+    if stripped.startswith(("{", "[")):
+        try:
+            loaded = json.loads(stripped)
+            if isinstance(loaded, (dict, list)):
+                raw_list, meme_ids = _parse_speaker_json(stripped, None)
+                cleaned = [_clean_bubble_line(b) for b in raw_list]
+                return [b for b in cleaned if b][:max_bubbles], meme_ids
+        except json.JSONDecodeError:
+            pass
+
+    bubbles: list[str] = []
+    for chunk in stripped.replace("[SPLIT]", "\n").splitlines():
+        raw_ln = chunk.strip()
+        if raw_ln.startswith(("{", "[")) or raw_ln.endswith(("}", "]")):
+            continue
+        item = _clean_bubble_line(chunk)
+        if not item:
+            continue
+        bubbles.append(item)
+        if len(bubbles) >= max_bubbles:
+            break
+    return bubbles, []
+
+
 class SpeakerEngine:
-    """Generates natural multi-bubble speech with safety guards and barge-in."""
+    """Generates natural plain-text multi-bubble speech with safety guards and barge-in."""
 
     def __init__(
         self,
@@ -137,6 +214,7 @@ class SpeakerEngine:
         thought: SubconsciousThought,
         formatted_context: str,
         state: AgentState,
+        recent_bot_bubbles: list[str] | None = None,
     ) -> SpeakResult:
         now = self._clock.now()
         ch_state = state.get_channel(batch.channel_id, now)
@@ -148,13 +226,40 @@ class SpeakerEngine:
         system_prompt = self._prompts.load(
             "speaker", vibe_guidance=constraints.vibe_guidance()
         )
+
+        # Dynamic warm-highlight few-shot tone cues (privacy-safe across channels)
         highlights = await self._storage.list_warm_highlights(batch.channel_id, limit=3)
         hl_block = ""
         if highlights:
-            samples = "\n".join(f"- {' / '.join(h.bot_bubbles)}" for h in highlights)
-            hl_block = f"\n\n[近期高光语感（群里反响不错的自然说法）]\n{samples}"
+            lines: list[str] = []
+            for h in highlights:
+                bubbles_str = " / ".join(h.bot_bubbles)
+                cue = (h.lesson_note or "").strip()
+                if cue:
+                    lines.append(f"- {bubbles_str}（语感：{cue[:40]}）")
+                else:
+                    lines.append(f"- {bubbles_str}")
+            hl_block = (
+                "\n\n[你最近接得最灵的几句（仅保持这种松弛语感，不要照抄内容）]\n"
+                + "\n".join(lines)
+            )
 
-        user_prompt = f"[此刻内心独白]\n{thought.monologue}{hl_block}\n\n{formatted_context}"
+        # Cross-channel self-repetition guard (only bot's own recent bubbles)
+        anti_repeat_block = ""
+        if recent_bot_bubbles:
+            dedup_lines = "\n".join(f"- {b}" for b in recent_bot_bubbles[-6:])
+            anti_repeat_block = (
+                "\n\n[我刚才刚说过的话（禁止重复相同句式或高频词）]\n"
+                + dedup_lines
+            )
+
+        user_prompt = (
+            f"[此刻内心独白（仅作潜台词，严禁照抄句式或原词复述）]\n"
+            f"{thought.monologue}"
+            f"{anti_repeat_block}"
+            f"{hl_block}\n\n"
+            f"{formatted_context}"
+        )
 
         resp = await self._router.complete(
             LLMRequest(
@@ -163,10 +268,12 @@ class SpeakerEngine:
                 user_prompt=user_prompt,
                 max_tokens=constraints.max_json_tokens,
                 temperature=0.85,
-                expect_json=True,
+                expect_json=False,
             )
         )
-        raw_bubbles, meme_ids = _parse_speaker_json(resp.text, resp.parsed_json)
+        raw_bubbles, meme_ids = parse_plain_text_bubbles(
+            resp.text, resp.parsed_json, max_bubbles=3
+        )
         report = enforce_bubble_constraints(raw_bubbles, constraints)
 
         sent: list[str] = []
