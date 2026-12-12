@@ -58,12 +58,18 @@ class SubconsciousStream:
         clock: Clock,
         prompts: PromptLoader,
         world_sense: WorldSenseEngine | None = None,
+        persona_name: str = "小呆呆",
+        self_aliases: list[str] | None = None,
+        persona_anchors: list[str] | None = None,
     ) -> None:
         self._router = router
         self._storage = storage
         self._clock = clock
         self._prompts = prompts
         self._world_sense = world_sense
+        self._persona_name = persona_name
+        self._self_aliases = list(self_aliases) if self_aliases is not None else ["小呆呆", "呆呆"]
+        self._persona_anchors = list(persona_anchors or [])
 
     async def process(
         self, batch: SensoryBatch, state: AgentState
@@ -86,6 +92,9 @@ class SubconsciousStream:
             memes=memes,
             world_items=world_items,
             episodes=episodes,
+            persona_name=self._persona_name,
+            self_aliases=self._self_aliases,
+            persona_anchors=self._persona_anchors,
         )
 
         thought = await self._invoke(system_prompt, ctx)
@@ -105,6 +114,9 @@ class SubconsciousStream:
                     world_items=world_items,
                     episodes=episodes,
                     curiosity_notes=notes,
+                    persona_name=self._persona_name,
+                    self_aliases=self._self_aliases,
+                    persona_anchors=self._persona_anchors,
                 )
                 thought = await self._invoke(system_prompt, ctx)
                 thought.curiosity_notes = notes
@@ -118,7 +130,7 @@ class SubconsciousStream:
                 channel=BrainChannel.SUBCONSCIOUS,
                 system_prompt=system_prompt,
                 user_prompt=user_prompt,
-                max_tokens=1024,
+                max_tokens=2048,
                 temperature=0.4,
                 expect_json=True,
             )

@@ -1,4 +1,4 @@
-"""OpenAI-compatible BrainRouter reading config/models.yaml with custom headers and fallback."""
+"""OpenAI-compatible BrainRouter reading config/models.yaml with custom headers, extra_body, and fallback."""
 
 import asyncio
 import json
@@ -75,6 +75,14 @@ class OpenAICompatRouter:
         for k, v in ch_headers.items():
             extra_headers[str(k)] = str(v)
 
+        extra_body = ch_cfg.get("extra_body") if isinstance(ch_cfg.get("extra_body"), dict) else {}
+        cfg_max_tokens = ch_cfg.get("max_tokens")
+        effective_max_tokens = (
+            max(request.max_tokens, int(cfg_max_tokens))
+            if cfg_max_tokens is not None
+            else request.max_tokens
+        )
+
         timeout = float(ch_cfg.get("timeout_seconds", 30.0))
         models = [str(ch_cfg["model"])]
         fb = ch_cfg.get("fallback_model")
@@ -90,8 +98,10 @@ class OpenAICompatRouter:
                     api_key=api_key,
                     model=model_name,
                     request=request,
+                    max_tokens=effective_max_tokens,
                     timeout=timeout,
                     extra_headers=extra_headers,
+                    extra_body=extra_body,
                 )
             except Exception as exc:
                 last_err = exc
@@ -104,8 +114,10 @@ class OpenAICompatRouter:
         api_key: str,
         model: str,
         request: LLMRequest,
+        max_tokens: int,
         timeout: float,
         extra_headers: dict[str, str],
+        extra_body: dict[str, Any] | None = None,
     ) -> LLMResponse:
         endpoint = f"{base_url}/chat/completions"
         payload: dict[str, Any] = {
@@ -114,11 +126,15 @@ class OpenAICompatRouter:
                 {"role": "system", "content": request.system_prompt},
                 {"role": "user", "content": request.user_prompt},
             ],
-            "max_tokens": request.max_tokens,
+            "max_tokens": max_tokens,
             "temperature": request.temperature,
         }
         if request.expect_json:
             payload["response_format"] = {"type": "json_object"}
+        if extra_body:
+            for k, v in extra_body.items():
+                if k not in {"model", "messages"}:
+                    payload[str(k)] = v
 
         headers: dict[str, str] = {
             "Content-Type": "application/json",

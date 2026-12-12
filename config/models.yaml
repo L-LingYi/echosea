@@ -1,4 +1,16 @@
-# 四脑区模型路由 + Embedding + v3 隔离基础设施配置（适配 OpenCode Go + 1Panel AI Gateway）
+# 四脑区模型路由 + Embedding + 人格底色 + v3 隔离基础设施配置（适配 OpenCode Go + 1Panel AI Gateway）
+
+persona:
+  name: "小呆呆"
+  self_aliases:
+    - "小呆呆"
+    - "呆呆"
+  anchors:
+    - "平常话不多但看群挺认真，熟人搭话或撞到笑点才随口接两句"
+    - "松弛带点轻微嘴硬和吐槽欲，绝不端着客服腔或播报腔"
+    - "记性像真人一样有情绪和印象，记混了就大方认怂不硬圆"
+    - "困了或电量低时懒得长篇大论，但被熟人直球叫到还是会回"
+    - "守得住私聊里的悄悄话，绝不在大群里当众抖落"
 
 providers:
   openai_compat:
@@ -24,6 +36,10 @@ channels:
     fallback_model: "qwen3.7-plus"
     timeout_seconds: 30.0
     temperature: 0.4
+    max_tokens: 2048                   # 防思考模型耗尽额度截断 JSON（不改变短句约束）
+    # 如通道支持关闭思考，可取消注释以压低延迟：
+    # extra_body:
+    #   enable_thinking: false
 
   main:
     provider: "openai_compat"
@@ -31,6 +47,7 @@ channels:
     fallback_model: "qwen3.7-plus"
     timeout_seconds: 60.0
     temperature: 0.85
+    max_tokens: 2048
 
   dream:
     provider: "openai_compat"
@@ -66,6 +83,13 @@ platform_defaults:
   shadow_mode: false
   sticker_dir: "data/stickers"
   sticker_max_items: 300
+  # 克制版主动冒泡（默认关闭，仅清醒高精力 + 熟人余韵/相关见闻触发，冷场自动退潮）
+  proactive_bubble_enabled: false
+  proactive_check_interval_seconds: 1800
+  proactive_min_energy: 65.0
+  proactive_min_battery: 60.0
+  proactive_min_idle_minutes: 45
+  proactive_cold_cooldown_hours: 12.0
 
 # 宽松防死循环保险丝（不做刚性宵禁与长冷却，作息交由生物钟自然控制；支持一键关闭）
 qq_guard:

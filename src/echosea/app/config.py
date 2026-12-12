@@ -58,6 +58,15 @@ class RuntimeConfig:
     feedback_delay_seconds: float = 240.0
     surf_interval_seconds: float = 2700.0
     surf_feeds: dict[str, str] = field(default_factory=dict)
+    persona_name: str = "小呆呆"
+    self_aliases: list[str] = field(default_factory=lambda: ["小呆呆", "呆呆"])
+    persona_anchors: list[str] = field(default_factory=list)
+    proactive_bubble_enabled: bool = False
+    proactive_check_interval_seconds: float = 1800.0
+    proactive_min_energy: float = 65.0
+    proactive_min_battery: float = 60.0
+    proactive_min_idle_minutes: float = 45.0
+    proactive_cold_cooldown_hours: float = 12.0
     qq_guard_cfg: dict[str, Any] = field(default_factory=dict)
     raw_models_cfg: dict[str, Any] = field(default_factory=dict)
 
@@ -81,6 +90,21 @@ class RuntimeConfig:
         storage_cfg = raw.get("storage") or {}
         platform_cfg = raw.get("platform_defaults") or {}
         media_cfg = (raw.get("channels") or {}).get("media") or {}
+        persona_cfg = raw.get("persona") or {}
+
+        persona_name = str(persona_cfg.get("name", "小呆呆")).strip() or "小呆呆"
+        raw_aliases = persona_cfg.get("self_aliases")
+        self_aliases = (
+            [str(a).strip() for a in raw_aliases if str(a).strip()]
+            if isinstance(raw_aliases, list) and raw_aliases
+            else [persona_name]
+        )
+        raw_anchors = persona_cfg.get("anchors")
+        persona_anchors = (
+            [str(a).strip() for a in raw_anchors if str(a).strip()]
+            if isinstance(raw_anchors, list)
+            else []
+        )
 
         pg_dsn_env = str(storage_cfg.get("pg_dsn_env", "ECHOSEA_V3_PG_DSN"))
         redis_url_env = str(storage_cfg.get("redis_url_env", "ECHOSEA_V3_REDIS_URL"))
@@ -113,6 +137,22 @@ class RuntimeConfig:
             feedback_delay_seconds=float(os.getenv("ECHOSEA_FEEDBACK_DELAY_SECONDS", "240")),
             surf_interval_seconds=float(os.getenv("ECHOSEA_SURF_INTERVAL_SECONDS", "2700")),
             surf_feeds=_parse_feed_urls(os.getenv("ECHOSEA_SURF_FEEDS", "")),
+            persona_name=persona_name,
+            self_aliases=self_aliases,
+            persona_anchors=persona_anchors,
+            proactive_bubble_enabled=_env_bool(
+                "ECHOSEA_PROACTIVE_BUBBLE_ENABLED",
+                bool(platform_cfg.get("proactive_bubble_enabled", False)),
+            ),
+            proactive_check_interval_seconds=float(
+                platform_cfg.get("proactive_check_interval_seconds", 1800.0)
+            ),
+            proactive_min_energy=float(platform_cfg.get("proactive_min_energy", 65.0)),
+            proactive_min_battery=float(platform_cfg.get("proactive_min_battery", 60.0)),
+            proactive_min_idle_minutes=float(platform_cfg.get("proactive_min_idle_minutes", 45.0)),
+            proactive_cold_cooldown_hours=float(
+                platform_cfg.get("proactive_cold_cooldown_hours", 12.0)
+            ),
             qq_guard_cfg=dict(raw.get("qq_guard") or {}),
             raw_models_cfg=raw,
         )

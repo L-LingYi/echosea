@@ -24,6 +24,25 @@ def _episode_source_tag(ep: EpisodicMemory, current_channel_id: str) -> str:
     return "本群" if ep.channel_id == current_channel_id else "其他频道"
 
 
+def detect_self_alias_hits(
+    events: list[UnifiedEvent], self_aliases: list[str]
+) -> list[str]:
+    """Detect whether any incoming message mentions the bot's own name/alias (even without @)."""
+    hits: list[str] = []
+    seen: set[str] = set()
+    cleaned_aliases = [a.strip() for a in self_aliases if a.strip()]
+    if not cleaned_aliases:
+        return hits
+    for ev in events:
+        lowered = ev.text.lower()
+        for alias in cleaned_aliases:
+            key = alias.lower()
+            if key in lowered and key not in seen:
+                seen.add(key)
+                hits.append(alias)
+    return hits
+
+
 def format_subconscious_context(
     *,
     now: datetime,
@@ -36,8 +55,11 @@ def format_subconscious_context(
     world_items: list[WorldContextItem],
     episodes: list[EpisodicMemory] | None = None,
     curiosity_notes: str = "",
+    persona_name: str = "",
+    self_aliases: list[str] | None = None,
+    persona_anchors: list[str] | None = None,
 ) -> str:
-    """Build explicit sectioned prompt input with source-tagged unified memories."""
+    """Build explicit sectioned prompt input with source-tagged unified memories and self-alias awareness."""
     latest = latest_events[-1]
     in_hot_thread = channel_state.is_in_active_thread(now)
 
@@ -48,6 +70,27 @@ def format_subconscious_context(
         f"社交电量：{channel_state.social_battery:.0f}/100 | 表达欲：{channel_state.urge:.0f}/100\n"
         f"- 热聊窗口（3分钟内刚互动过）：{'是' if in_hot_thread else '否'}"
     ]
+
+    aliases = list(self_aliases or ([persona_name] if persona_name else []))
+    if persona_name or aliases or persona_anchors:
+        alias_hits = detect_self_alias_hits(latest_events, aliases)
+        direct_at = any(e.is_direct_to_bot() for e in latest_events)
+        p_lines: list[str] = []
+        if persona_name or aliases:
+            p_lines.append(
+                f"- 名字：{persona_name or aliases[0]} | 常见称呼：{', '.join(aliases)}"
+            )
+        if alias_hits and not direct_at:
+            p_lines.append(
+                f"- 本轮非@自称感知：是（有人提到了「{'、'.join(alias_hits)}」，请自然提高关注度并自主决定是否回应）"
+            )
+        elif alias_hits:
+            p_lines.append(f"- 本轮点名感知：是（直接呼唤「{'、'.join(alias_hits)}」）")
+        else:
+            p_lines.append("- 本轮非@自称感知：否")
+        for anchor in (persona_anchors or [])[:5]:
+            p_lines.append(f"- 底色：{anchor}")
+        sections.append("[自我称呼与底色]\n" + "\n".join(p_lines))
 
     if latest.sender is not None:
         sections.append(f"[当前发言人档案]\n- {_format_identity(latest.sender)}")

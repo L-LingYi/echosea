@@ -54,7 +54,7 @@ def compile_constraints(
     if energy < 25.0:
         return HardConstraints(
             vibe=StateVibe.TIRED,
-            max_json_tokens=1024,
+            max_json_tokens=2048,
             safety_max_chars=240,
             safety_max_bubbles=4,
             allow_tool_call=is_direct_to_bot,
@@ -64,7 +64,7 @@ def compile_constraints(
     if battery < 30.0:
         return HardConstraints(
             vibe=StateVibe.LOW_BATTERY,
-            max_json_tokens=1024,
+            max_json_tokens=2048,
             safety_max_chars=240,
             safety_max_bubbles=4,
             allow_tool_call=is_direct_to_bot,
@@ -74,7 +74,7 @@ def compile_constraints(
     if energy < 65.0 or battery < 65.0:
         return HardConstraints(
             vibe=StateVibe.CASUAL,
-            max_json_tokens=1024,
+            max_json_tokens=2048,
             safety_max_chars=240,
             safety_max_bubbles=4,
             allow_tool_call=True,
@@ -83,7 +83,7 @@ def compile_constraints(
 
     return HardConstraints(
         vibe=StateVibe.ENERGETIC,
-        max_json_tokens=1024,
+        max_json_tokens=2048,
         safety_max_chars=240,
         safety_max_bubbles=4,
         allow_tool_call=True,

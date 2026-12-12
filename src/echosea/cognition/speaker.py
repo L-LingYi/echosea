@@ -37,6 +37,7 @@ class SpeakResult:
     filter_report: FilterReport | None = None
     constraints: HardConstraints | None = None
     feedback_record: UtteranceFeedback | None = None
+    raw_text: str = ""
 
 
 def _strip_code_fence(text: str) -> str:
@@ -107,6 +108,8 @@ class SpeakerEngine:
         clock: Clock,
         prompts: PromptLoader,
         typing_pause_fn: Callable[[str], Awaitable[None]] | None = None,
+        persona_name: str = "小呆呆",
+        self_aliases: list[str] | None = None,
     ) -> None:
         self._router = router
         self._gateway = gateway
@@ -115,6 +118,14 @@ class SpeakerEngine:
         self._clock = clock
         self._prompts = prompts
         self._typing_pause = typing_pause_fn or self._default_pause
+        aliases = [a for a in (self_aliases or ["呆呆"]) if a != persona_name]
+        self._bot_snapshot = IdentitySnapshot(
+            canonical_id="bot-daidai",
+            display_name=persona_name,
+            primary_alias=persona_name,
+            known_aliases=aliases,
+            intimacy=1.0,
+        )
 
     async def _default_pause(self, bubble: str) -> None:
         await asyncio.sleep(min(1.8, 0.35 + len(bubble) * 0.04))
@@ -186,7 +197,7 @@ class SpeakerEngine:
                     channel_id=batch.channel_id,
                     channel_type=batch.events[-1].channel_type,
                     timestamp=self._clock.now(),
-                    sender=BOT_SNAPSHOT,
+                    sender=self._bot_snapshot,
                     text=text,
                 )
             )
@@ -221,4 +232,5 @@ class SpeakerEngine:
             filter_report=report,
             constraints=constraints,
             feedback_record=feedback,
+            raw_text=resp.text,
         )
