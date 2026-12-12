@@ -616,3 +616,87 @@ async def test_daily_token_usage_tracking_redis_persistence_and_date_reset(tmp_p
     assert next_snap["date"] == "2026-05-11"
     assert next_snap["total"]["total_tokens"] == 0
     assert next_snap["total"]["requests"] == 0
+
+
+@pytest.mark.asyncio
+async def test_channel_display_names_for_groups_and_dms(tmp_path: Path) -> None:
+    """Group names come from SnowLuma RPC, DM names prefer identity primary_alias then nickname/stranger."""
+    clock = VirtualClock(datetime(2026, 5, 10, 20, 0, tzinfo=timezone.utc))
+    storage = InMemoryStorage()
+    await storage.upsert_identity(
+        IdentityProfile(
+            canonical_id="user-lingyi",
+            primary_alias="灵弈",
+            platform_bindings={"snowluma:2445955246": "灵丶弈"},
+            intimacy=0.9,
+            updated_at=clock.now(),
+        )
+    )
+    guard = QQGuard.from_config({"enabled": True, "jitter_seconds": [0.0, 0.0]}, clock=clock)
+
+    async def _fake_rpc(action: str, params: dict[str, Any]) -> Any:
+        if action == "get_group_list":
+            return [{"group_id": 88888, "group_name": "City of the sky"}]
+        if action == "get_group_info":
+            return {"group_id": params["group_id"], "group_name": "测试交流群"}
+        if action == "get_stranger_info":
+            return {"user_id": params["user_id"], "nickname": "路人小张"}
+        return {"message_id": 1001}
+
+    gateway = SnowLumaAdapter(
+        http_base_url="http://127.0.0.1:3000",
+        clock=clock,
+        guard=guard,
+        rpc_transport=_fake_rpc,
+    )
+    router = _StubRouter()
+    prompts = PromptLoader(PROMPTS_DIR)
+    buffer = SensoryBuffer()
+    runtime = EchoSeaRuntime(
+        clock=clock,
+        storage=storage,
+        gateway=gateway,
+        identity_resolver=IdentityResolver(storage),
+        sensory_buffer=buffer,
+        subconscious=SubconsciousStream(router=router, storage=storage, clock=clock, prompts=prompts),
+        speaker=SpeakerEngine(router=router, gateway=gateway, storage=storage, sensory_buffer=buffer, clock=clock, prompts=prompts),
+        feedback_observer=FeedbackObserver(router=router, storage=storage, clock=clock, prompts=prompts),
+        guard=guard,
+        event_bus=EventBus(),
+        debounce_override=0.0,
+    )
+
+    await runtime._preload_channel_names()  # noqa: SLF001
+    assert runtime.get_channel_name("group:88888") == "City of the sky"
+    assert runtime.get_channel_name("dm:2445955246") == "灵弈"
+
+    # Unseen group resolves lazily via get_group_info
+    assert await runtime.resolve_channel_name("group:77777") == "测试交流群"
+    # Unknown DM falls back to get_stranger_info
+    assert await runtime.resolve_channel_name("dm:30003") == "路人小张"
+
+    # Inbound event in group:88888 attaches channel_name to SSE turn & /api/runtime
+    ev = UnifiedEvent(
+        event_id="m-name-1",
+        platform="snowluma",
+        channel_id="group:88888",
+        channel_type="group",
+        event_type=EventType.MESSAGE,
+        text="呆呆看群名",
+        timestamp=clock.now(),
+        raw_meta={"platform_user_id": "2445955246", "display_name": "灵丶弈"},
+    )
+    await runtime.on_event(ev)
+    for _ in range(25):
+        if any(e.kind == "turn" for e in runtime.event_bus.history()):
+            break
+        await asyncio.sleep(0.04)
+
+    turn_ev = next(e for e in runtime.event_bus.history() if e.kind == "turn")
+    assert turn_ev.channel_id == "group:88888"
+    assert turn_ev.channel_name == "City of the sky"
+
+    status = runtime.runtime_status()
+    assert status["channels"]["group:88888"]["channel_name"] == "City of the sky"
+    assert status["active_channels"]["group:88888"]["display_name"] == "City of the sky"
+    await runtime.stop()

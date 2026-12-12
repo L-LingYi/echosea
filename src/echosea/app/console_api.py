@@ -174,6 +174,7 @@ def create_console_app(
             profile.profile_summary = str(body["profile_summary"]).strip()
         profile.updated_at = runtime.clock.now()
         await runtime.storage.upsert_identity(profile)
+        runtime.refresh_identity_channel_names(profile)
         return JSONResponse(profile.model_dump(mode="json"))
 
     async def list_identity_memories(request: Request) -> JSONResponse:

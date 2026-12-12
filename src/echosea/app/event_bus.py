@@ -20,6 +20,7 @@ class ConsoleEvent(BaseModel):
     event_id: str
     kind: EventKind
     channel_id: str = ""
+    channel_name: str = ""
     turn_id: str | None = None
     timestamp: datetime
     payload: dict[str, Any] = Field(default_factory=dict)
@@ -43,6 +44,7 @@ class EventBus:
         kind: EventKind,
         payload: dict[str, Any],
         channel_id: str = "",
+        channel_name: str = "",
         turn_id: str | None = None,
         timestamp: datetime | None = None,
     ) -> ConsoleEvent:
@@ -51,6 +53,7 @@ class EventBus:
             event_id=f"evt-{self._seq}",
             kind=kind,
             channel_id=channel_id,
+            channel_name=channel_name or channel_id,
             turn_id=turn_id,
             timestamp=timestamp or datetime.now(timezone.utc),
             payload=dict(payload),
@@ -65,6 +68,7 @@ class EventBus:
         feedback_payload: dict[str, Any],
         *,
         channel_id: str = "",
+        channel_name: str = "",
         timestamp: datetime | None = None,
     ) -> ConsoleEvent:
         """Patch the buffered turn card in-place and broadcast a live feedback event."""
@@ -73,11 +77,14 @@ class EventBus:
                 existing.payload["feedback"] = dict(feedback_payload)
                 if not channel_id:
                     channel_id = existing.channel_id
+                if not channel_name:
+                    channel_name = existing.channel_name
                 break
         return self.publish(
             kind="feedback",
             payload=dict(feedback_payload),
             channel_id=channel_id,
+            channel_name=channel_name,
             turn_id=turn_id,
             timestamp=timestamp,
         )

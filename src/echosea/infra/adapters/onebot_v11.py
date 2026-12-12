@@ -66,7 +66,7 @@ class OneBotV11Adapter:
     # --- Low-level RPC Transport ---
     async def call_rpc(
         self, action: str, params: dict[str, Any], *, timeout: float = 8.0
-    ) -> dict[str, Any]:
+    ) -> Any:
         if self._rpc_override is not None:
             return await asyncio.wait_for(self._rpc_override(action, params), timeout=timeout)
         return await asyncio.wait_for(
@@ -74,7 +74,7 @@ class OneBotV11Adapter:
             timeout=timeout + 1.0,
         )
 
-    def _http_post_rpc(self, action: str, params: dict[str, Any], timeout: float) -> dict[str, Any]:
+    def _http_post_rpc(self, action: str, params: dict[str, Any], timeout: float) -> Any:
         headers = {"Content-Type": "application/json", "User-Agent": _UA}
         if self._http_token:
             headers["Authorization"] = f"Bearer {self._http_token}"
@@ -88,7 +88,61 @@ class OneBotV11Adapter:
             body = json.loads(resp.read().decode("utf-8"))
         if body.get("status") == "failed":
             raise RuntimeError(f"OneBot RPC {action} failed: {body}")
-        return body.get("data") or {}
+        data = body.get("data")
+        return data if data is not None else {}
+
+    # --- Channel Display Name Lookups (Display Layer Only) ---
+    async def get_group_list(self, *, timeout: float = 4.0) -> dict[str, str]:
+        try:
+            data = await self.call_rpc("get_group_list", {}, timeout=timeout)
+        except Exception as exc:
+            logger.debug("OneBot get_group_list failed: %s", exc)
+            return {}
+        if isinstance(data, dict) and isinstance(data.get("data"), list):
+            data = data["data"]
+        if not isinstance(data, list):
+            return {}
+        result: dict[str, str] = {}
+        for item in data:
+            if not isinstance(item, dict):
+                continue
+            gid = str(item.get("group_id") or "").strip()
+            name = str(item.get("group_name") or "").strip()
+            if gid and name:
+                result[gid] = name
+        return result
+
+    async def get_group_info(self, group_id: str, *, timeout: float = 3.0) -> str:
+        try:
+            data = await self.call_rpc(
+                "get_group_info",
+                {"group_id": int(group_id) if group_id.isdigit() else group_id},
+                timeout=timeout,
+            )
+        except Exception as exc:
+            logger.debug("OneBot get_group_info(%s) failed: %s", group_id, exc)
+            return ""
+        if isinstance(data, dict) and isinstance(data.get("data"), dict):
+            data = data["data"]
+        if isinstance(data, dict):
+            return str(data.get("group_name") or "").strip()
+        return ""
+
+    async def get_stranger_info(self, user_id: str, *, timeout: float = 3.0) -> str:
+        try:
+            data = await self.call_rpc(
+                "get_stranger_info",
+                {"user_id": int(user_id) if user_id.isdigit() else user_id},
+                timeout=timeout,
+            )
+        except Exception as exc:
+            logger.debug("OneBot get_stranger_info(%s) failed: %s", user_id, exc)
+            return ""
+        if isinstance(data, dict) and isinstance(data.get("data"), dict):
+            data = data["data"]
+        if isinstance(data, dict):
+            return str(data.get("nickname") or data.get("nick") or "").strip()
+        return ""
 
     # --- Inbound Handling + Quote Cache / get_msg Fallback ---
     def _cache_message(self, event: UnifiedEvent) -> None:

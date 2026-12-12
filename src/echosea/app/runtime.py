@@ -163,6 +163,7 @@ class EchoSeaRuntime:
         self._proactive_cooldown_until: dict[str, datetime] = {}
         self._used_proactive_ids: set[str] = set()
         self._last_channel_activity: dict[str, datetime] = {}
+        self._channel_names: dict[str, str] = {}
 
         self._started_at: datetime = clock.now()
         self.last_active_at: datetime | None = None
@@ -211,6 +212,7 @@ class EchoSeaRuntime:
         if self._dreamer is not None:
             self._spawn(self._dream_loop())
         self._spawn(self._proactive_loop())
+        self._spawn(self._preload_channel_names())
         logger.info(
             "EchoSeaRuntime started | energy=%.0f | shadow_mode=%s | proactive=%s",
             self.state.global_state.energy,
@@ -243,6 +245,7 @@ class EchoSeaRuntime:
         now = self._clock.now()
         self.last_active_at = now
         self._last_channel_activity[enriched.channel_id] = now
+        await self.resolve_channel_name(enriched.channel_id, event=enriched)
         self._day_events.setdefault(enriched.channel_id, deque(maxlen=200)).append(enriched)
 
         if enriched.event_type == EventType.FRIEND_REQUEST:
@@ -343,6 +346,112 @@ class EchoSeaRuntime:
 
         self._debounce_tasks[channel_id] = self._spawn(_delayed())
 
+    # --- Channel Display Name Resolution (Display Layer Only) ---
+    def get_channel_name(self, channel_id: str) -> str:
+        if not channel_id:
+            return ""
+        return self._channel_names.get(channel_id) or channel_id
+
+    def refresh_identity_channel_names(self, profile: Any) -> None:
+        alias = str(getattr(profile, "primary_alias", "") or "").strip()
+        bindings = getattr(profile, "platform_bindings", None) or {}
+        if not alias or not isinstance(bindings, dict):
+            return
+        for binding_key in bindings:
+            if ":" in str(binding_key):
+                _, uid = str(binding_key).split(":", 1)
+                if uid:
+                    self._channel_names[f"dm:{uid}"] = alias
+
+    async def _preload_channel_names(self) -> None:
+        changed = False
+        if hasattr(self._gateway, "get_group_list"):
+            try:
+                groups = await self._gateway.get_group_list()
+                for gid, gname in groups.items():
+                    cid = f"group:{gid}"
+                    if gname and self._channel_names.get(cid) != gname:
+                        self._channel_names[cid] = gname
+                        changed = True
+            except Exception as exc:
+                logger.debug("Preload group list skipped: %s", exc)
+
+        try:
+            identities = await self._storage.list_identities()
+            for prof in identities:
+                self.refresh_identity_channel_names(prof)
+                changed = True
+        except Exception as exc:
+            logger.debug("Preload identity names skipped: %s", exc)
+
+        for cid in list(self.state.channels.keys()):
+            if cid not in self._channel_names:
+                name = await self.resolve_channel_name(cid)
+                if name and name != cid:
+                    changed = True
+
+        if changed and self._channel_names:
+            self.event_bus.publish(
+                kind="state",
+                payload={"channel_names": dict(self._channel_names)},
+                timestamp=self._clock.now(),
+            )
+
+    async def resolve_channel_name(
+        self, channel_id: str, *, event: UnifiedEvent | None = None
+    ) -> str:
+        if not channel_id:
+            return ""
+        if channel_id.startswith("group:"):
+            cached = self._channel_names.get(channel_id)
+            if cached:
+                return cached
+            gid = channel_id.split(":", 1)[1]
+            if hasattr(self._gateway, "get_group_info"):
+                gname = await self._gateway.get_group_info(gid)
+                if gname:
+                    self._channel_names[channel_id] = gname
+                    return gname
+            return channel_id
+
+        if channel_id.startswith(("dm:", "private:")):
+            uid = channel_id.split(":", 1)[1]
+            if event is not None and event.sender is not None and event.sender.primary_alias:
+                alias = event.sender.primary_alias.strip()
+                if alias:
+                    self._channel_names[channel_id] = alias
+                    return alias
+
+            platform = getattr(self._gateway, "platform_name", "snowluma")
+            try:
+                prof = await self._storage.get_identity_by_platform(platform, uid)
+                if prof is not None and prof.primary_alias:
+                    alias = prof.primary_alias.strip()
+                    if alias:
+                        self._channel_names[channel_id] = alias
+                        return alias
+            except Exception:
+                pass
+
+            if event is not None:
+                raw_nick = str(event.raw_meta.get("display_name") or "").strip()
+                if raw_nick:
+                    self._channel_names[channel_id] = raw_nick
+                    return raw_nick
+
+            cached = self._channel_names.get(channel_id)
+            if cached:
+                return cached
+
+            if hasattr(self._gateway, "get_stranger_info"):
+                nick = await self._gateway.get_stranger_info(uid)
+                if nick:
+                    self._channel_names[channel_id] = nick
+                    return nick
+            return channel_id
+
+        return self._channel_names.get(channel_id) or channel_id
+
     def _publish_runtime_error(
         self,
         *,
@@ -354,6 +463,7 @@ class EchoSeaRuntime:
         self.event_bus.publish(
             kind="error",
             channel_id=channel_id,
+            channel_name=self.get_channel_name(channel_id),
             timestamp=self._clock.now(),
             payload={
                 "stage": stage,
@@ -422,7 +532,7 @@ class EchoSeaRuntime:
 
             if thought.intent == "silent":
                 self.event_bus.publish(
-                    kind="turn", payload=turn_payload, channel_id=channel_id, turn_id=turn_id, timestamp=now
+                    kind="turn", payload=turn_payload, channel_id=channel_id, channel_name=self.get_channel_name(channel_id), turn_id=turn_id, timestamp=now
                 )
                 await self._storage.save_state(self.state)
                 return "silent"
@@ -434,7 +544,7 @@ class EchoSeaRuntime:
                 logger.info("[轻互动] 频道=%s | 贴表情=%s -> msg=%s", channel_id, emoji, target_id)
                 turn_payload["reaction"] = {"target_id": target_id, "emoji": emoji}
                 self.event_bus.publish(
-                    kind="turn", payload=turn_payload, channel_id=channel_id, turn_id=turn_id, timestamp=now
+                    kind="turn", payload=turn_payload, channel_id=channel_id, channel_name=self.get_channel_name(channel_id), turn_id=turn_id, timestamp=now
                 )
                 await self._storage.save_state(self.state)
                 return "react_emoji"
@@ -446,7 +556,7 @@ class EchoSeaRuntime:
                     logger.info("[轻互动] 频道=%s | 回戳 -> uid=%s", channel_id, target_uid)
                     turn_payload["poke_target"] = target_uid
                 self.event_bus.publish(
-                    kind="turn", payload=turn_payload, channel_id=channel_id, turn_id=turn_id, timestamp=now
+                    kind="turn", payload=turn_payload, channel_id=channel_id, channel_name=self.get_channel_name(channel_id), turn_id=turn_id, timestamp=now
                 )
                 await self._storage.save_state(self.state)
                 return "poke_back"
@@ -457,7 +567,7 @@ class EchoSeaRuntime:
                 if chosen_id is not None:
                     turn_payload["sticker_id"] = chosen_id
                     self.event_bus.publish(
-                        kind="turn", payload=turn_payload, channel_id=channel_id, turn_id=turn_id, timestamp=now
+                        kind="turn", payload=turn_payload, channel_id=channel_id, channel_name=self.get_channel_name(channel_id), turn_id=turn_id, timestamp=now
                     )
                     await self._storage.save_state(self.state)
                     return "send_sticker"
@@ -478,7 +588,7 @@ class EchoSeaRuntime:
                     turn_payload["degraded_from"] = "send_sticker"
                     turn_payload["reaction"] = {"target_id": target_id, "emoji": fallback_emoji}
                     self.event_bus.publish(
-                        kind="turn", payload=turn_payload, channel_id=channel_id, turn_id=turn_id, timestamp=now
+                        kind="turn", payload=turn_payload, channel_id=channel_id, channel_name=self.get_channel_name(channel_id), turn_id=turn_id, timestamp=now
                     )
                     await self._storage.save_state(self.state)
                     return "react_emoji"
@@ -538,7 +648,7 @@ class EchoSeaRuntime:
                 "urge": round(ch_state.urge, 1),
             }
             self.event_bus.publish(
-                kind="turn", payload=turn_payload, channel_id=channel_id, turn_id=turn_id, timestamp=self._clock.now()
+                kind="turn", payload=turn_payload, channel_id=channel_id, channel_name=self.get_channel_name(channel_id), turn_id=turn_id, timestamp=self._clock.now()
             )
 
             if res.feedback_record is not None:
@@ -624,6 +734,7 @@ class EchoSeaRuntime:
                         "lesson_note": evaluated.lesson_note,
                     },
                     channel_id=record.channel_id,
+                    channel_name=self.get_channel_name(record.channel_id),
                     timestamp=self._clock.now(),
                 )
                 await self._storage.save_state(self.state)
@@ -764,6 +875,7 @@ class EchoSeaRuntime:
             self.event_bus.publish(
                 kind="turn",
                 channel_id=channel_id,
+                channel_name=self.get_channel_name(channel_id),
                 turn_id=turn_id,
                 timestamp=self._clock.now(),
                 payload={
@@ -823,6 +935,7 @@ class EchoSeaRuntime:
             self.event_bus.publish(
                 kind="surf",
                 channel_id=target_ch,
+                channel_name=self.get_channel_name(target_ch),
                 payload={
                     "count": len(items),
                     "topics": [i.topic for i in items],
@@ -983,6 +1096,8 @@ class EchoSeaRuntime:
             "global_energy": round(self.state.global_state.energy, 1),
             "active_channels": {
                 cid: {
+                    "channel_name": self.get_channel_name(cid),
+                    "display_name": self.get_channel_name(cid),
                     "mood": round(ch.mood, 2),
                     "social_battery": round(ch.social_battery, 1),
                     "urge": round(ch.urge, 1),
@@ -1019,6 +1134,8 @@ class EchoSeaRuntime:
             "token_usage": self.token_usage_snapshot(),
             "channels": {
                 cid: {
+                    "channel_name": self.get_channel_name(cid),
+                    "display_name": self.get_channel_name(cid),
                     "mood": round(ch.mood, 2),
                     "social_battery": round(ch.social_battery, 1),
                     "urge": round(ch.urge, 1),
