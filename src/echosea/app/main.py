@@ -51,7 +51,7 @@ async def run_daemon(cfg: RuntimeConfig | None = None) -> None:
     )
 
     clock = SystemClock()
-    embedder = OpenAICompatEmbedding()
+    embedder = OpenAICompatEmbedding(config.models_yaml_path)
     pg_storage: PostgresStorage | None = None
     storage: StoragePort
     if config.pg_dsn:

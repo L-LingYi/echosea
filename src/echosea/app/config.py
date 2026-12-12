@@ -60,7 +60,8 @@ class RuntimeConfig:
 
     @classmethod
     def load(cls, repo_root: Path | None = None) -> "RuntimeConfig":
-        root = repo_root or Path(__file__).resolve().parents[3]
+        candidate = repo_root or Path(__file__).resolve().parents[3]
+        root = candidate if (candidate / "config" / "models.yaml").exists() else Path.cwd()
         models_path = Path(os.getenv("ECHOSEA_MODELS_YAML", str(root / "config" / "models.yaml")))
         identities_path = Path(
             os.getenv("ECHOSEA_IDENTITIES_YAML", str(root / "config" / "identities.yaml"))
