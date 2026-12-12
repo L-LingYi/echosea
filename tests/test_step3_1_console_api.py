@@ -1,0 +1,456 @@
+"""Step 3.1 verification: Console API, auth, SSE turn_id feedback re-attachment, sticker pin lock, and CRUD."""
+
+import asyncio
+import json
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+import pytest
+from starlette.testclient import TestClient
+
+from echosea.app.console_api import ConsoleServer, create_console_app
+from echosea.app.event_bus import EventBus
+from echosea.app.runtime import EchoSeaRuntime
+from echosea.cognition.feedback import FeedbackObserver
+from echosea.cognition.identity_resolver import IdentityResolver
+from echosea.cognition.prompt_loader import PromptLoader
+from echosea.cognition.sensory_buffer import SensoryBuffer
+from echosea.cognition.speaker import SpeakerEngine
+from echosea.cognition.subconscious import SubconsciousStream
+from echosea.cognition.world_sense import WorldSenseEngine
+from echosea.domain.events import EventType, UnifiedEvent
+from echosea.domain.memory import (
+    CorePersonaProposal,
+    DynamicMeme,
+    EpisodicMemory,
+    IdentityProfile,
+    LingeringThought,
+    MemeKind,
+    WorldContextItem,
+)
+from echosea.infra.adapters.qq_guard import QQGuard
+from echosea.infra.adapters.snowluma import SnowLumaAdapter
+from echosea.infra.adapters.sticker_repo import StickerRepo
+from echosea.infra.memory_store import InMemoryStorage
+from echosea.ports.clock import VirtualClock
+from echosea.ports.llm import LLMRequest, LLMResponse
+from echosea.ports.media import VisionResult
+from echosea.ports.web import FeedItem, WebSearchItem, WebSummary
+
+PROMPTS_DIR = Path(__file__).resolve().parents[1] / "config" / "prompts"
+TEST_TOKEN = "es3-test-secret-token-2026"
+
+
+class _StubRouter:
+    async def complete(self, request: LLMRequest) -> LLMResponse:
+        if request.channel.value == "main":
+            return LLMResponse(text="咋又摸鱼呢\n[SPLIT]\n今天吃啥了", model_used="stub")
+        if "curiosity_query" in request.system_prompt:
+            data = {
+                "monologue": "阿远又来水群了，回他两句",
+                "intent": "speak",
+                "reason": "熟人搭话",
+                "mood_delta": 0.1,
+                "urge_delta": 10.0,
+                "curiosity_query": "",
+                "voice_accent": False,
+            }
+            return LLMResponse(text=json.dumps(data, ensure_ascii=False), parsed_json=data, model_used="stub")
+        if "delta_battery" in request.system_prompt or "lesson_note" in request.system_prompt:
+            data = {
+                "outcome": "warm",
+                "delta_battery": 4.5,
+                "lesson_note": "接茬很自然",
+            }
+            return LLMResponse(text=json.dumps(data, ensure_ascii=False), parsed_json=data, model_used="stub")
+        data = {
+            "interesting": True,
+            "topic": "开源新模型发布",
+            "subjective_take": "感觉本地跑起来会很香",
+            "related_aliases": ["阿远"],
+        }
+        return LLMResponse(text=json.dumps(data, ensure_ascii=False), parsed_json=data, model_used="stub")
+
+
+class _StubWeb:
+    async def search(self, query: str, *, limit: int = 3) -> list[WebSearchItem]:
+        return []
+
+    async def fetch_feeds(self, sources: list[str], *, limit: int = 5) -> list[FeedItem]:
+        return [
+            FeedItem(
+                title="开源小模型实测",
+                url="https://example.com/news/1",
+                summary="速度翻倍显存减半",
+                source=sources[0] if sources else "tech",
+            )
+        ]
+
+    async def fetch_summary(self, url: str) -> WebSummary | None:
+        return None
+
+
+class _StubVision:
+    async def analyze_image(self, image_bytes: bytes, *, for_sticker: bool = False) -> VisionResult:
+        return VisionResult(
+            description="一只翻白眼的猫",
+            is_sticker=True,
+            emotion_tags=["无语", "猫猫"],
+            vibe_note="经典翻白眼",
+        )
+
+
+def _build_runtime(tmp_path: Path, *, sticker_max_items: int = 10) -> tuple[EchoSeaRuntime, VirtualClock, InMemoryStorage]:
+    clock = VirtualClock(datetime(2026, 5, 10, 20, 0, tzinfo=timezone.utc))
+    storage = InMemoryStorage()
+    guard = QQGuard.from_config({"enabled": True, "jitter_seconds": [0.0, 0.0]}, clock=clock)
+
+    async def _fake_rpc(_action: str, _params: dict[str, Any]) -> dict[str, Any]:
+        return {"status": "ok", "data": {"message_id": 1001}}
+
+    gateway = SnowLumaAdapter(
+        http_base_url="http://127.0.0.1:3000",
+        clock=clock,
+        guard=guard,
+        shadow_mode=False,
+        qzone_enabled=False,
+        rpc_transport=_fake_rpc,
+    )
+    router = _StubRouter()
+    prompts = PromptLoader(PROMPTS_DIR)
+    world_sense = WorldSenseEngine(web=_StubWeb(), router=router, storage=storage, clock=clock, prompts=prompts)
+    buffer = SensoryBuffer()
+    subconscious = SubconsciousStream(router=router, storage=storage, clock=clock, prompts=prompts, world_sense=world_sense)
+    speaker = SpeakerEngine(router=router, gateway=gateway, storage=storage, sensory_buffer=buffer, clock=clock, prompts=prompts)
+    feedback = FeedbackObserver(router=router, storage=storage, clock=clock, prompts=prompts)
+    sticker_repo = StickerRepo(
+        storage_dir=tmp_path / "stickers",
+        vision=_StubVision(),
+        guard=guard,
+        clock=clock,
+        max_items=sticker_max_items,
+    )
+    runtime = EchoSeaRuntime(
+        clock=clock,
+        storage=storage,
+        gateway=gateway,
+        identity_resolver=IdentityResolver(storage),
+        sensory_buffer=buffer,
+        subconscious=subconscious,
+        speaker=speaker,
+        feedback_observer=feedback,
+        world_sense=world_sense,
+        sticker_repo=sticker_repo,
+        guard=guard,
+        event_bus=EventBus(),
+        feedback_delay_seconds=0.02,
+        surf_feeds={"tech": "https://example.com/rss"},
+        debounce_override=0.0,
+    )
+    return runtime, clock, storage
+
+
+def test_health_unauthenticated_and_auth_enforcement(tmp_path: Path) -> None:
+    runtime, _, _ = _build_runtime(tmp_path)
+
+    # 1. Fail-closed when ECHOSEA_UI_TOKEN is unset
+    app_no_token = create_console_app(runtime, ui_token="")
+    client_no_token = TestClient(app_no_token)
+    assert client_no_token.get("/health").status_code == 200
+    assert client_no_token.get("/healthz").status_code == 200
+    assert client_no_token.get("/api/runtime").status_code == 503
+
+    # 2. Enforced when token is configured
+    app = create_console_app(runtime, ui_token=TEST_TOKEN)
+    client = TestClient(app)
+    assert client.get("/health").status_code == 200
+    assert client.get("/api/auth/verify").status_code == 401
+    assert client.get("/api/auth/verify", headers={"Authorization": "Bearer wrong"}).status_code == 401
+    assert client.get("/api/auth/verify", headers={"Authorization": f"Bearer {TEST_TOKEN}"}).status_code == 200
+    assert client.get(f"/api/auth/verify?token={TEST_TOKEN}").status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_sse_stream_and_turn_id_feedback_reattachment(tmp_path: Path) -> None:
+    runtime, clock, _ = _build_runtime(tmp_path)
+    ev = UnifiedEvent(
+        event_id="m-1",
+        platform="snowluma",
+        channel_id="group:999",
+        channel_type="group",
+        event_type=EventType.MESSAGE,
+        text="呆呆晚上好呀",
+        timestamp=clock.now(),
+        raw_meta={"platform_user_id": "10001", "display_name": "阿远"},
+    )
+    await runtime.on_event(ev)
+    # Wait for debounced speak turn + 20ms delayed feedback observer
+    for _ in range(30):
+        if any(e.kind == 'feedback' for e in runtime.event_bus.history()):
+            break
+        await asyncio.sleep(0.05)
+
+    history = runtime.event_bus.history()
+    turn_events = [e for e in history if e.kind == "turn"]
+    fb_events = [e for e in history if e.kind == "feedback"]
+    assert len(turn_events) == 1
+    assert len(fb_events) == 1
+    assert turn_events[0].turn_id is not None
+    assert turn_events[0].turn_id == fb_events[0].turn_id
+    # Buffered turn card must already have feedback attached in-place!
+    assert turn_events[0].payload["feedback"]["outcome"] == "warm"
+    assert turn_events[0].payload["bubbles"] == ["咋又摸鱼呢", "今天吃啥了"]
+
+    # Verify SSE replay formatting & Last-Event-ID incremental replay
+    app = create_console_app(runtime, ui_token=TEST_TOKEN)
+    client = TestClient(app)
+    resp = client.get(f"/api/stream?token={TEST_TOKEN}&replay_only=1")
+    assert resp.status_code == 200
+    assert "text/event-stream" in resp.headers["content-type"]
+    body = resp.text
+    assert "event: turn" in body
+    assert "event: feedback" in body
+    assert turn_events[0].turn_id in body
+
+    # Incremental replay after first event only emits feedback event
+    resp_inc = client.get(
+        f"/api/stream?token={TEST_TOKEN}&replay_only=1",
+        headers={"Last-Event-ID": turn_events[0].event_id},
+    )
+    assert "event: turn" not in resp_inc.text
+    assert "event: feedback" in resp_inc.text
+
+    await runtime.stop()
+
+
+def test_runtime_controls_and_manual_surf(tmp_path: Path) -> None:
+    runtime, _, _ = _build_runtime(tmp_path)
+    app = create_console_app(runtime, ui_token=TEST_TOKEN)
+    client = TestClient(app)
+    headers = {"Authorization": f"Bearer {TEST_TOKEN}"}
+
+    r0 = client.get("/api/runtime", headers=headers)
+    assert r0.status_code == 200
+    d0 = r0.json()
+    assert d0["shadow_mode"] is False
+    assert d0["qq_guard_enabled"] is True
+    assert d0["qzone_enabled"] is False
+    assert d0["circadian"]["is_awake"] is True
+
+    # Hot-toggle all three switches
+    r1 = client.patch(
+        "/api/runtime",
+        headers=headers,
+        json={"shadow_mode": True, "qq_guard_enabled": False, "qzone_enabled": True},
+    )
+    assert r1.status_code == 200
+    d1 = r1.json()
+    assert d1["shadow_mode"] is True
+    assert d1["qq_guard_enabled"] is False
+    assert d1["qzone_enabled"] is True
+    assert runtime._gateway.shadow_mode is True  # noqa: SLF001
+    assert runtime._guard.enabled is False  # noqa: SLF001
+
+    # Trigger manual surf
+    rs = client.post("/api/runtime/surf", headers=headers, json={"channel_id": "group:999"})
+    assert rs.status_code == 200
+    assert rs.json()["count"] == 1
+    assert rs.json()["items"][0]["topic"] == "开源新模型发布"
+
+
+@pytest.mark.asyncio
+async def test_identities_memories_proposals_memes_world_endpoints(tmp_path: Path) -> None:
+    runtime, clock, storage = _build_runtime(tmp_path)
+    now = clock.now()
+
+    await storage.upsert_identity(
+        IdentityProfile(
+            canonical_id="user-ayuan",
+            primary_alias="阿远",
+            nicknames=["远哥"],
+            platform_bindings={"snowluma:10001": "阿远"},
+            intimacy=0.7,
+            interaction_style="爱开玩笑",
+            profile_summary="总熬夜打代码",
+            updated_at=now,
+        )
+    )
+    await storage.add_episodic_memory(
+        EpisodicMemory(
+            memory_id="ep-1",
+            channel_id="group:999",
+            source_label="摸鱼群",
+            summary="阿远说周末要去露营",
+            source_excerpt="阿远: 这周六准备去山里搭帐篷",
+            mood_tags=["期待"],
+            participant_ids=["user-ayuan"],
+            created_at=now,
+        )
+    )
+    await storage.add_core_proposal(
+        CorePersonaProposal(
+            proposal_id="prop-1",
+            proposed_change="深夜更偏好短句轻吐槽",
+            rationale="最近深夜长句容易冷场",
+            source_excerpt="连续三次深夜发超过40字没人接",
+            created_at=now,
+        )
+    )
+    await storage.add_core_proposal(
+        CorePersonaProposal(
+            proposal_id="prop-2",
+            proposed_change="少用感叹号",
+            rationale="语气偏亢奋",
+            created_at=now + timedelta(seconds=1),
+        )
+    )
+    await storage.upsert_meme(
+        DynamicMeme(
+            meme_id="meme-1",
+            scope_channel_id="group:999",
+            kind=MemeKind.MEME,
+            phrase="草生",
+            meaning_and_vibe="好笑",
+            vitality=72.0,
+            last_triggered_at=now,
+            created_at=now,
+        )
+    )
+    await storage.add_world_context(
+        WorldContextItem(
+            item_id="w-1",
+            topic="新显卡价格跳水",
+            subjective_take="再等等说不定更便宜",
+            created_at=now,
+            expires_at=now + timedelta(hours=12),
+        )
+    )
+    await storage.add_lingering_thought(
+        LingeringThought(
+            thought_id="th-1",
+            channel_id="group:999",
+            thought_text="明天问问阿远露营下雨没",
+            evidence_excerpt="周六去山里搭帐篷",
+            created_at=now,
+            expires_at=now + timedelta(hours=24),
+        )
+    )
+
+    app = create_console_app(runtime, ui_token=TEST_TOKEN)
+    client = TestClient(app)
+    headers = {"Authorization": f"Bearer {TEST_TOKEN}"}
+
+    # Identities list & patch
+    ids = client.get("/api/identities", headers=headers).json()["items"]
+    assert len(ids) == 1 and ids[0]["canonical_id"] == "user-ayuan"
+    patched = client.patch(
+        "/api/identities/user-ayuan",
+        headers=headers,
+        json={"nicknames": ["远哥", "老远"], "intimacy": 0.85, "profile_summary": "喜欢露营和写代码"},
+    )
+    assert patched.status_code == 200
+    assert patched.json()["intimacy"] == 0.85
+    assert "老远" in patched.json()["nicknames"]
+
+    # Identity cross-channel memories & delete
+    mems = client.get("/api/identities/user-ayuan/memories", headers=headers).json()["items"]
+    assert len(mems) == 1
+    assert mems[0]["source_label"] == "摸鱼群"
+    assert client.delete("/api/memories/ep-1", headers=headers).status_code == 200
+    assert client.delete("/api/memories/ep-1", headers=headers).status_code == 404
+
+    # Proposals approve (with edited_change) & reject
+    props = client.get("/api/proposals?status=pending", headers=headers).json()["items"]
+    assert len(props) == 2
+    dec1 = client.post(
+        "/api/proposals/prop-1/decide",
+        headers=headers,
+        json={"decision": "approve", "edited_change": "深夜尽量用15字以内短句"},
+    )
+    assert dec1.status_code == 200
+    assert dec1.json()["status"] == "approved"
+    assert dec1.json()["proposed_change"] == "深夜尽量用15字以内短句"
+
+    dec2 = client.post("/api/proposals/prop-2/decide", headers=headers, json={"decision": "reject"})
+    assert dec2.status_code == 200
+    assert dec2.json()["status"] == "rejected"
+    assert len(client.get("/api/proposals?status=pending", headers=headers).json()["items"]) == 0
+
+    # Memes list & delete
+    assert len(client.get("/api/memes", headers=headers).json()["items"]) == 1
+    assert client.delete("/api/memes/meme-1", headers=headers).status_code == 200
+    assert len(client.get("/api/memes", headers=headers).json()["items"]) == 0
+
+    # World & lingering thoughts
+    world = client.get("/api/world", headers=headers).json()
+    assert len(world["world_items"]) == 1
+    assert len(world["lingering_thoughts"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_sticker_pinned_eviction_protection_image_and_disk_delete(tmp_path: Path) -> None:
+    runtime, _, _ = _build_runtime(tmp_path, sticker_max_items=2)
+    assert runtime.sticker_repo is not None
+    img1 = b"\x89PNG\r\n\x1a\nSTICKER_ONE"
+    img2 = b"\x89PNG\r\n\x1a\nSTICKER_TWO"
+    img3 = b"\x89PNG\r\n\x1a\nSTICKER_THREE"
+
+    s1 = await runtime.sticker_repo.ingest_sticker(img1, ext="png")
+    s2 = await runtime.sticker_repo.ingest_sticker(img2, ext="png")
+    assert s1 is not None and s2 is not None
+    # Make s1 lower vitality than s2, then PIN s1 via API
+    s1.vitality = 5.0
+    s2.vitality = 80.0
+
+    app = create_console_app(runtime, ui_token=TEST_TOKEN)
+    client = TestClient(app)
+    headers = {"Authorization": f"Bearer {TEST_TOKEN}"}
+
+    p1 = client.patch(
+        f"/api/stickers/{s1.sticker_id}",
+        headers=headers,
+        json={"pinned": True, "vibe_note": "镇群之宝", "emotion_tags": ["无语", "镇群"]},
+    )
+    assert p1.status_code == 200
+    assert p1.json()["pinned"] is True
+
+    # Ingest 3rd sticker -> s2 (unpinned, higher vitality) MUST be evicted instead of pinned s1!
+    s3 = await runtime.sticker_repo.ingest_sticker(img3, ext="png")
+    assert s3 is not None
+    assert runtime.sticker_repo.get_by_id(s1.sticker_id) is not None
+    assert runtime.sticker_repo.get_by_id(s2.sticker_id) is None
+
+    # Preview image via query token
+    img_resp = client.get(f"/api/stickers/{s1.sticker_id}/image?token={TEST_TOKEN}")
+    assert img_resp.status_code == 200
+    assert img_resp.content == img1
+
+    # Delete sticker removes both repo entry AND disk file
+    local_file = Path(s1.local_path)
+    assert local_file.exists()
+    del_resp = client.delete(f"/api/stickers/{s1.sticker_id}", headers=headers)
+    assert del_resp.status_code == 200
+    assert not local_file.exists()
+    assert runtime.sticker_repo.get_by_id(s1.sticker_id) is None
+
+
+@pytest.mark.asyncio
+async def test_console_server_live_socket_and_spa_fallback(tmp_path: Path) -> None:
+    runtime, _, _ = _build_runtime(tmp_path)
+    dist_dir = tmp_path / "dist"
+    dist_dir.mkdir()
+    (dist_dir / "index.html").write_text("<html><body>EchoSea Console</body></html>", encoding="utf-8")
+
+    app = create_console_app(runtime, ui_token=TEST_TOKEN, static_dir=dist_dir)
+    client = TestClient(app)
+    assert "EchoSea Console" in client.get("/").text
+    assert "EchoSea Console" in client.get("/identities").text
+    assert client.get("/api/does-not-exist").status_code == 404
+
+    server = ConsoleServer(runtime=runtime, host="127.0.0.1", port=0, ui_token=TEST_TOKEN, static_dir=dist_dir)
+    await server.start()
+    try:
+        assert server.bound_port > 0
+    finally:
+        await server.stop()

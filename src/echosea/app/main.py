@@ -1,4 +1,4 @@
-"""Daemon entrypoint for EchoSea v3: migrations, identity seed, health server, and SnowLuma WS loop."""
+"""Daemon entrypoint for EchoSea v3: migrations, identity seed, console/health server, and SnowLuma WS loop."""
 
 import asyncio
 import logging
@@ -6,7 +6,7 @@ import signal
 from pathlib import Path
 
 from echosea.app.config import RuntimeConfig
-from echosea.app.health import HealthServer
+from echosea.app.console_api import ConsoleServer
 from echosea.app.runtime import EchoSeaRuntime
 from echosea.cognition.dreamer import DreamConsolidator
 from echosea.cognition.feedback import FeedbackObserver
@@ -33,13 +33,15 @@ from echosea.ports.storage import StoragePort
 logger = logging.getLogger("echosea.main")
 
 
-async def _apply_pg_migration(pg_storage: PostgresStorage, sql_path: Path) -> None:
-    if not sql_path.exists():
-        return
-    sql = sql_path.read_text(encoding="utf-8")
-    async with pg_storage._pool.connection() as conn:  # noqa: SLF001
-        await conn.execute(sql)
-    logger.info("Applied idempotent PostgreSQL migration: %s", sql_path.name)
+async def _apply_pg_migrations(pg_storage: PostgresStorage, migrations_dir: Path, fallback_sql: Path) -> None:
+    sql_files = sorted(migrations_dir.glob("*.sql")) if migrations_dir.is_dir() else []
+    if not sql_files and fallback_sql.exists():
+        sql_files = [fallback_sql]
+    for sql_path in sql_files:
+        sql = sql_path.read_text(encoding="utf-8")
+        async with pg_storage._pool.connection() as conn:  # noqa: SLF001
+            await conn.execute(sql)
+        logger.info("Applied idempotent PostgreSQL migration: %s", sql_path.name)
 
 
 async def run_daemon(cfg: RuntimeConfig | None = None) -> None:
@@ -56,7 +58,7 @@ async def run_daemon(cfg: RuntimeConfig | None = None) -> None:
     storage: StoragePort
     if config.pg_dsn:
         pg_storage = await PostgresStorage.from_dsn(config.pg_dsn, embedder=embedder)
-        await _apply_pg_migration(pg_storage, config.migrations_sql_path)
+        await _apply_pg_migrations(pg_storage, config.migrations_dir, config.migrations_sql_path)
         storage = pg_storage
         logger.info("Connected isolated PostgreSQL storage (echosea_v3)")
     else:
@@ -122,15 +124,18 @@ async def run_daemon(cfg: RuntimeConfig | None = None) -> None:
         dreamer=dreamer,
         sticker_repo=sticker_repo,
         tts=tts,
+        guard=guard,
         feedback_delay_seconds=config.feedback_delay_seconds,
         surf_interval_seconds=config.surf_interval_seconds,
         surf_feeds=config.surf_feeds,
     )
 
-    health = HealthServer(
+    console = ConsoleServer(
+        runtime=runtime,
         host=config.health_host,
         port=config.health_port,
-        snapshot_fn=runtime.health_snapshot,
+        ui_token=config.ui_token,
+        static_dir=config.web_dist_dir,
     )
 
     stop_event = asyncio.Event()
@@ -142,7 +147,7 @@ async def run_daemon(cfg: RuntimeConfig | None = None) -> None:
             pass
 
     await runtime.start()
-    await health.start()
+    await console.start()
     ws_task = asyncio.create_task(gateway.listen_ws(runtime.on_event, stop_event=stop_event))
     try:
         await stop_event.wait()
@@ -150,7 +155,7 @@ async def run_daemon(cfg: RuntimeConfig | None = None) -> None:
         logger.info("Shutting down EchoSea v3 daemon...")
         ws_task.cancel()
         await asyncio.gather(ws_task, return_exceptions=True)
-        await health.stop()
+        await console.stop()
         await runtime.stop()
         if redis_cache is not None:
             await redis_cache.close()

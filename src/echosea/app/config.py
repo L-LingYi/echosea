@@ -35,6 +35,8 @@ class RuntimeConfig:
     identities_yaml_path: Path
     migrations_sql_path: Path
     prompts_dir: Path
+    migrations_dir: Path = Path("deploy/migrations")
+    web_dist_dir: Path = Path("web/dist")
     pg_dsn: str = ""
     redis_url: str = ""
     redis_db: int = 3
@@ -51,6 +53,7 @@ class RuntimeConfig:
     tts_resource_id: str = "seed-icl-2.0"
     health_host: str = "127.0.0.1"
     health_port: int = 8093
+    ui_token: str = ""
     log_level: str = "INFO"
     feedback_delay_seconds: float = 240.0
     surf_interval_seconds: float = 2700.0
@@ -66,8 +69,10 @@ class RuntimeConfig:
         identities_path = Path(
             os.getenv("ECHOSEA_IDENTITIES_YAML", str(root / "config" / "identities.yaml"))
         )
-        migrations_path = root / "deploy" / "migrations" / "001_init.sql"
+        migrations_dir = root / "deploy" / "migrations"
+        migrations_path = migrations_dir / "001_init.sql"
         prompts_dir = root / "config" / "prompts"
+        web_dist_dir = Path(os.getenv("ECHOSEA_WEB_DIST_DIR", str(root / "web" / "dist")))
 
         raw: dict[str, Any] = {}
         if models_path.exists():
@@ -84,7 +89,9 @@ class RuntimeConfig:
             models_yaml_path=models_path,
             identities_yaml_path=identities_path,
             migrations_sql_path=migrations_path,
+            migrations_dir=migrations_dir,
             prompts_dir=prompts_dir,
+            web_dist_dir=web_dist_dir,
             pg_dsn=os.getenv(pg_dsn_env, "").strip(),
             redis_url=os.getenv(redis_url_env, "").strip(),
             redis_db=int(os.getenv("ECHOSEA_V3_REDIS_DB", str(storage_cfg.get("redis_db", 3)))),
@@ -101,6 +108,7 @@ class RuntimeConfig:
             tts_resource_id=str(media_cfg.get("tts_resource_id", "seed-icl-2.0")),
             health_host=os.getenv("ECHOSEA_HEALTH_HOST", "127.0.0.1").strip(),
             health_port=int(os.getenv("ECHOSEA_HEALTH_PORT", "8093")),
+            ui_token=os.getenv("ECHOSEA_UI_TOKEN", "").strip(),
             log_level=os.getenv("ECHOSEA_LOG_LEVEL", "INFO").strip().upper(),
             feedback_delay_seconds=float(os.getenv("ECHOSEA_FEEDBACK_DELAY_SECONDS", "240")),
             surf_interval_seconds=float(os.getenv("ECHOSEA_SURF_INTERVAL_SECONDS", "2700")),

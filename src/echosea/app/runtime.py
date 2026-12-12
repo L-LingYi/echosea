@@ -1,13 +1,15 @@
-"""Resident asyncio cognitive runtime wiring SnowLuma, cognition loop, stickers, feedback, surf, and dream."""
+"""Resident asyncio cognitive runtime wiring SnowLuma, cognition loop, stickers, feedback, surf, dream, and EventBus."""
 
 import asyncio
 import logging
 import urllib.request
+import uuid
 from collections import deque
 from collections.abc import Awaitable, Callable
 from datetime import datetime
 from typing import Any
 
+from echosea.app.event_bus import EventBus
 from echosea.cognition.dreamer import DreamConsolidator
 from echosea.cognition.feedback import FeedbackObserver
 from echosea.cognition.identity_resolver import IdentityResolver
@@ -16,8 +18,9 @@ from echosea.cognition.speaker import SpeakerEngine
 from echosea.cognition.subconscious import SubconsciousStream
 from echosea.cognition.world_sense import WorldSenseEngine
 from echosea.domain.events import EventType, UnifiedEvent
-from echosea.domain.memory import UtteranceFeedback
+from echosea.domain.memory import UtteranceFeedback, WorldContextItem
 from echosea.domain.state import AgentState, CircadianConfig, GlobalState
+from echosea.infra.adapters.qq_guard import QQGuard
 from echosea.infra.adapters.sticker_repo import MAX_STICKER_BYTES, StickerRepo
 from echosea.ports.clock import Clock
 from echosea.ports.gateway import GatewayPort
@@ -62,6 +65,8 @@ class EchoSeaRuntime:
         dreamer: DreamConsolidator | None = None,
         sticker_repo: StickerRepo | None = None,
         tts: TTSPort | None = None,
+        guard: QQGuard | None = None,
+        event_bus: EventBus | None = None,
         state: AgentState | None = None,
         circadian: CircadianConfig | None = None,
         feedback_delay_seconds: float = 240.0,
@@ -82,6 +87,8 @@ class EchoSeaRuntime:
         self._dreamer = dreamer
         self._sticker_repo = sticker_repo
         self._tts = tts
+        self._guard = guard or getattr(gateway, "_guard", None)
+        self.event_bus = event_bus or EventBus()
         self.state = state or AgentState(global_state=GlobalState(last_updated_at=clock.now()))
         self._circadian = circadian or CircadianConfig()
         self._feedback_delay = feedback_delay_seconds
@@ -98,6 +105,18 @@ class EchoSeaRuntime:
         self._channel_locks: dict[str, asyncio.Lock] = {}
         self._bg_tasks: set[asyncio.Task[None]] = set()
         self._stop_event = asyncio.Event()
+
+    @property
+    def storage(self) -> StoragePort:
+        return self._storage
+
+    @property
+    def sticker_repo(self) -> StickerRepo | None:
+        return self._sticker_repo
+
+    @property
+    def clock(self) -> Clock:
+        return self._clock
 
     def _spawn(self, coro: Awaitable[Any]) -> asyncio.Task[None]:
         task = asyncio.create_task(coro)  # type: ignore[arg-type]
@@ -209,6 +228,16 @@ class EchoSeaRuntime:
                     entry.emotion_tags,
                     self._sticker_repo.count(),
                 )
+                self.event_bus.publish(
+                    kind="sticker",
+                    payload={
+                        "sticker_id": entry.sticker_id,
+                        "emotion_tags": entry.emotion_tags,
+                        "vibe_note": entry.vibe_note,
+                        "sticker_count": self._sticker_repo.count(),
+                    },
+                    timestamp=self._clock.now(),
+                )
         except Exception as exc:
             logger.debug("Sticker async ingest skipped: %s", exc)
 
@@ -261,7 +290,38 @@ class EchoSeaRuntime:
             )
 
             latest = batch.events[-1]
+            turn_id = f"turn-{uuid.uuid4().hex[:10]}"
+            sender_label = (
+                latest.sender.primary_alias
+                if latest.sender is not None
+                else str(latest.raw_meta.get("display_name") or latest.raw_meta.get("platform_user_id") or "")
+            )
+            turn_payload: dict[str, Any] = {
+                "sender": sender_label,
+                "input_text": latest.text,
+                "monologue": thought.monologue,
+                "intent": thought.intent,
+                "reason": thought.reason,
+                "curiosity_query": thought.curiosity_query,
+                "bubbles": [],
+                "interrupted": False,
+                "reaction": None,
+                "poke_target": None,
+                "sticker_id": None,
+                "voice_accent": False,
+                "state_snapshot": {
+                    "energy": round(self.state.global_state.energy, 1),
+                    "mood": round(ch_state.mood, 2),
+                    "social_battery": round(ch_state.social_battery, 1),
+                    "urge": round(ch_state.urge, 1),
+                },
+                "feedback": None,
+            }
+
             if thought.intent == "silent":
+                self.event_bus.publish(
+                    kind="turn", payload=turn_payload, channel_id=channel_id, turn_id=turn_id, timestamp=now
+                )
                 await self._storage.save_state(self.state)
                 return "silent"
 
@@ -270,6 +330,10 @@ class EchoSeaRuntime:
                 emoji = thought.emoji or "128"
                 await self._gateway.send_reaction(channel_id, target_id, emoji)
                 logger.info("[轻互动] 频道=%s | 贴表情=%s -> msg=%s", channel_id, emoji, target_id)
+                turn_payload["reaction"] = {"target_id": target_id, "emoji": emoji}
+                self.event_bus.publish(
+                    kind="turn", payload=turn_payload, channel_id=channel_id, turn_id=turn_id, timestamp=now
+                )
                 await self._storage.save_state(self.state)
                 return "react_emoji"
 
@@ -278,13 +342,23 @@ class EchoSeaRuntime:
                 if target_uid and self._gateway.capabilities.can_poke:
                     await self._gateway.send_poke(channel_id, target_uid)
                     logger.info("[轻互动] 频道=%s | 回戳 -> uid=%s", channel_id, target_uid)
+                    turn_payload["poke_target"] = target_uid
+                self.event_bus.publish(
+                    kind="turn", payload=turn_payload, channel_id=channel_id, turn_id=turn_id, timestamp=now
+                )
                 await self._storage.save_state(self.state)
                 return "poke_back"
 
             if thought.intent == "send_sticker":
-                sent = await self._try_send_sticker(channel_id, thought.sticker_tag or thought.monologue)
+                chosen_id = await self._try_send_sticker(channel_id, thought.sticker_tag or thought.monologue)
+                turn_payload["sticker_id"] = chosen_id
+                if chosen_id is None:
+                    turn_payload["intent"] = "silent"
+                self.event_bus.publish(
+                    kind="turn", payload=turn_payload, channel_id=channel_id, turn_id=turn_id, timestamp=now
+                )
                 await self._storage.save_state(self.state)
-                return "send_sticker" if sent else "silent"
+                return "send_sticker" if chosen_id else "silent"
 
             # intent == "speak"
             res = await self._speaker.speak(
@@ -299,44 +373,62 @@ class EchoSeaRuntime:
                 res.sent_bubbles,
                 res.interrupted,
             )
+            voice_sent = False
             if (
                 res.sent_bubbles
                 and thought.voice_accent
                 and self._tts is not None
                 and self._gateway.capabilities.can_send_voice
             ):
-                await self._try_send_voice_accent(channel_id, res.sent_bubbles[0])
+                voice_sent = await self._try_send_voice_accent(channel_id, res.sent_bubbles[0])
+
+            turn_payload["bubbles"] = list(res.sent_bubbles)
+            turn_payload["interrupted"] = bool(res.interrupted)
+            turn_payload["voice_accent"] = voice_sent
+            turn_payload["state_snapshot"] = {
+                "energy": round(self.state.global_state.energy, 1),
+                "mood": round(ch_state.mood, 2),
+                "social_battery": round(ch_state.social_battery, 1),
+                "urge": round(ch_state.urge, 1),
+            }
+            self.event_bus.publish(
+                kind="turn", payload=turn_payload, channel_id=channel_id, turn_id=turn_id, timestamp=self._clock.now()
+            )
 
             if res.feedback_record is not None:
-                self._schedule_feedback(res.feedback_record)
+                self._schedule_feedback(res.feedback_record, turn_id=turn_id)
 
             await self._storage.save_state(self.state)
             return "speak"
 
-    async def _try_send_sticker(self, channel_id: str, query_tag: str) -> bool:
+    async def _try_send_sticker(self, channel_id: str, query_tag: str) -> str | None:
         if self._sticker_repo is None or not self._gateway.capabilities.can_send_sticker:
-            return False
+            return None
         matches = self._sticker_repo.find_by_emotion(query_tag)
         if not matches:
-            return False
+            return None
         chosen = matches[0]
         await self._gateway.send_sticker(channel_id, chosen.local_path)
         chosen.last_used_at = self._clock.now()
         logger.info("[轻互动] 频道=%s | 甩表情包=%s (%s)", channel_id, chosen.sticker_id, chosen.emotion_tags)
-        return True
+        return chosen.sticker_id
 
-    async def _try_send_voice_accent(self, channel_id: str, text: str) -> None:
+    async def _try_send_voice_accent(self, channel_id: str, text: str) -> bool:
         if self._tts is None or not hasattr(self._gateway, "send_voice"):
-            return
+            return False
         try:
             tts_res = await self._tts.synthesize(text)
             if tts_res.audio_bytes:
                 await self._gateway.send_voice(channel_id, tts_res.audio_bytes)
                 logger.info("[语音点缀] 频道=%s | 字数=%d", channel_id, tts_res.char_count)
+                return True
         except Exception as exc:
             logger.warning("Voice accent synthesis/send failed: %s", exc)
+        return False
 
-    def _schedule_feedback(self, record: UtteranceFeedback) -> None:
+    def _schedule_feedback(self, record: UtteranceFeedback, *, turn_id: str | None = None) -> None:
+        target_turn_id = turn_id or record.utterance_id
+
         async def _eval_later() -> None:
             try:
                 if self._feedback_delay > 0:
@@ -358,6 +450,17 @@ class EchoSeaRuntime:
                     record.channel_id,
                     evaluated.outcome.value,
                     evaluated.lesson_note or "无",
+                )
+                self.event_bus.attach_feedback(
+                    target_turn_id,
+                    {
+                        "utterance_id": record.utterance_id,
+                        "outcome": evaluated.outcome.value,
+                        "delta_battery": round(evaluated.delta_battery, 2),
+                        "lesson_note": evaluated.lesson_note,
+                    },
+                    channel_id=record.channel_id,
+                    timestamp=self._clock.now(),
                 )
                 await self._storage.save_state(self.state)
             except asyncio.CancelledError:
@@ -388,17 +491,36 @@ class EchoSeaRuntime:
             except asyncio.TimeoutError:
                 if self._world_sense is None or not self._surf_feeds:
                     continue
-                target_ch = next(iter(self.state.channels.keys()), "group:default")
-                try:
-                    items = await self._world_sense.idle_surf(
-                        channel_id=target_ch,
-                        global_state=self.state.global_state,
-                        sources=list(self._surf_feeds.keys()),
-                    )
-                    if items:
-                        logger.info("[空闲冲浪] 消化新见闻 %d 条: %s", len(items), [i.topic for i in items])
-                except Exception as exc:
-                    logger.warning("Idle surf error: %s", exc)
+                await self.trigger_surf()
+
+    async def trigger_surf(self, channel_id: str | None = None) -> list[WorldContextItem]:
+        """Trigger one idle surf cycle on demand (used by both background loop and Console API)."""
+        if self._world_sense is None:
+            return []
+        target_ch = channel_id or next(iter(self.state.channels.keys()), "group:default")
+        sources = list(self._surf_feeds.keys()) or ["default"]
+        try:
+            items = await self._world_sense.idle_surf(
+                channel_id=target_ch,
+                global_state=self.state.global_state,
+                sources=sources,
+            )
+            if items:
+                logger.info("[空闲冲浪] 消化新见闻 %d 条: %s", len(items), [i.topic for i in items])
+            self.event_bus.publish(
+                kind="surf",
+                channel_id=target_ch,
+                payload={
+                    "count": len(items),
+                    "topics": [i.topic for i in items],
+                    "sources": sources,
+                },
+                timestamp=self._clock.now(),
+            )
+            return items
+        except Exception as exc:
+            logger.warning("Idle surf error: %s", exc)
+            return []
 
     async def _dream_loop(self) -> None:
         while not self._stop_event.is_set():
@@ -429,7 +551,7 @@ class EchoSeaRuntime:
                     except Exception as exc:
                         logger.warning("Dream consolidation failed for %s: %s", cid, exc)
 
-    # --- Health & Observability ---
+    # --- Health, Console Snapshot & Live Controls ---
     def health_snapshot(self) -> dict[str, Any]:
         now = self._clock.now()
         return {
@@ -450,3 +572,73 @@ class EchoSeaRuntime:
             "sticker_count": self._sticker_repo.count() if self._sticker_repo else 0,
             "tts_chars": int(getattr(self._tts, "total_chars", 0)),
         }
+
+    def runtime_status(self) -> dict[str, Any]:
+        """Rich runtime snapshot for GET /api/runtime."""
+        now = self._clock.now()
+        base = self.health_snapshot()
+        caps = self._gateway.capabilities
+        qzone_enabled = bool(caps.can_qzone_post or caps.can_qzone_browse)
+        if hasattr(self._gateway, "qzone") and hasattr(self._gateway.qzone, "enabled"):
+            qzone_enabled = bool(self._gateway.qzone.enabled)
+        return {
+            **base,
+            "circadian": {
+                "wake_hour": self._circadian.wake_hour,
+                "sleep_start_hour": self._circadian.sleep_start_hour,
+                "current_hour": now.hour,
+                "is_awake": not self._circadian.is_sleep_window(now.hour),
+            },
+            "qq_guard_enabled": bool(self._guard.enabled) if self._guard is not None else False,
+            "qzone_enabled": qzone_enabled,
+            "sticker_max_items": self._sticker_repo.max_items if self._sticker_repo else 0,
+            "surf_feeds": list(self._surf_feeds.keys()),
+            "channels": {
+                cid: {
+                    "mood": round(ch.mood, 2),
+                    "social_battery": round(ch.social_battery, 1),
+                    "urge": round(ch.urge, 1),
+                    "in_active_thread": ch.is_in_active_thread(now),
+                    "active_thread_until": ch.active_thread_until.isoformat()
+                    if ch.active_thread_until
+                    else None,
+                    "last_updated_at": ch.last_updated_at.isoformat() if ch.last_updated_at else None,
+                }
+                for cid, ch in self.state.channels.items()
+            },
+        }
+
+    def update_runtime_controls(
+        self,
+        *,
+        shadow_mode: bool | None = None,
+        qq_guard_enabled: bool | None = None,
+        qzone_enabled: bool | None = None,
+    ) -> dict[str, Any]:
+        """Hot-toggle runtime safety switches without restarting the daemon."""
+        if shadow_mode is not None:
+            if hasattr(self._gateway, "shadow_mode"):
+                setattr(self._gateway, "shadow_mode", bool(shadow_mode))
+            if hasattr(self._gateway, "qzone") and hasattr(self._gateway.qzone, "shadow_mode"):
+                self._gateway.qzone.shadow_mode = bool(shadow_mode)
+        if qq_guard_enabled is not None and self._guard is not None:
+            self._guard.enabled = bool(qq_guard_enabled)
+        if qzone_enabled is not None:
+            enabled = bool(qzone_enabled)
+            self._gateway.capabilities.can_qzone_post = enabled
+            self._gateway.capabilities.can_qzone_browse = enabled
+            if hasattr(self._gateway, "qzone") and hasattr(self._gateway.qzone, "enabled"):
+                self._gateway.qzone.enabled = enabled
+
+        snapshot = self.runtime_status()
+        self.event_bus.publish(
+            kind="state",
+            payload={
+                "shadow_mode": snapshot["shadow_mode"],
+                "qq_guard_enabled": snapshot["qq_guard_enabled"],
+                "qzone_enabled": snapshot["qzone_enabled"],
+                "global_energy": snapshot["global_energy"],
+            },
+            timestamp=self._clock.now(),
+        )
+        return snapshot
