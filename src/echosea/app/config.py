@@ -42,6 +42,7 @@ class RuntimeConfig:
     snowluma_http_url: str = "http://127.0.0.1:3000"
     snowluma_ws_url: str = "ws://127.0.0.1:3001"
     snowluma_access_token: str = ""
+    snowluma_http_access_token: str = ""
     shadow_mode: bool = False
     qzone_enabled: bool = False
     sticker_dir: Path = Path("data/stickers")
@@ -90,6 +91,7 @@ class RuntimeConfig:
             snowluma_http_url=(os.getenv("SNOWLUMA_HTTP_URL") or os.getenv("SNOWLUM_HTTP_URL") or "http://snowluma:3000").strip(),
             snowluma_ws_url=(os.getenv("SNOWLUMA_WS_URL") or os.getenv("SNOWLUM_WS_URL") or "ws://snowluma:3001/").strip(),
             snowluma_access_token=(os.getenv("SNOWLUMA_ACCESS_TOKEN") or os.getenv("SNOWLUM_ACCESS_TOKEN") or "").strip(),
+            snowluma_http_access_token=(os.getenv("SNOWLUMA_HTTP_ACCESS_TOKEN") or os.getenv("SNOWLUM_HTTP_ACCESS_TOKEN") or "").strip(),
             shadow_mode=_env_bool("ECHOSEA_SHADOW_MODE", bool(platform_cfg.get("shadow_mode", False))),
             qzone_enabled=_env_bool("ECHOSEA_QZONE_ENABLED", bool(platform_cfg.get("qzone_enabled", False))),
             sticker_dir=Path(os.getenv("ECHOSEA_STICKER_DIR", str(platform_cfg.get("sticker_dir", "data/stickers")))),

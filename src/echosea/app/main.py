@@ -80,6 +80,7 @@ async def run_daemon(cfg: RuntimeConfig | None = None) -> None:
         http_base_url=config.snowluma_http_url,
         ws_url=config.snowluma_ws_url,
         access_token=config.snowluma_access_token,
+        http_access_token=config.snowluma_http_access_token,
         clock=clock,
         guard=guard,
         shadow_mode=config.shadow_mode,

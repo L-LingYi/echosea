@@ -32,6 +32,7 @@ class OneBotV11Adapter:
         http_base_url: str,
         ws_url: str = "",
         access_token: str = "",
+        http_access_token: str = "",
         clock: Clock,
         guard: QQGuard,
         shadow_mode: bool = False,
@@ -41,6 +42,7 @@ class OneBotV11Adapter:
         self._http_base = http_base_url.rstrip("/")
         self._ws_url = ws_url
         self._token = access_token
+        self._http_token = http_access_token or access_token
         self._clock = clock
         self._guard = guard
         self.shadow_mode = shadow_mode
@@ -74,8 +76,8 @@ class OneBotV11Adapter:
 
     def _http_post_rpc(self, action: str, params: dict[str, Any], timeout: float) -> dict[str, Any]:
         headers = {"Content-Type": "application/json", "User-Agent": _UA}
-        if self._token:
-            headers["Authorization"] = f"Bearer {self._token}"
+        if self._http_token:
+            headers["Authorization"] = f"Bearer {self._http_token}"
         req = urllib.request.Request(
             f"{self._http_base}/{action}",
             data=json.dumps(params).encode("utf-8"),
