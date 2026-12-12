@@ -65,7 +65,7 @@ async def run_daemon(cfg: RuntimeConfig | None = None) -> None:
 
     redis_cache: RedisSensoryCache | None = None
     if config.redis_url:
-        redis_cache = await RedisSensoryCache.from_url(
+        redis_cache = RedisSensoryCache.from_url(
             config.redis_url,
             db=config.redis_db,
             prefix=config.redis_prefix,
