@@ -1,4 +1,4 @@
-"""Resident asyncio cognitive runtime wiring SnowLuma, cognition loop, stickers, feedback, surf, dream, and EventBus."""
+"""Resident asyncio cognitive runtime wiring SnowLuma, cognition loop, stickers, feedback, surf, dream, proactive bubble, and EventBus."""
 
 import asyncio
 import logging
@@ -6,19 +6,19 @@ import urllib.request
 import uuid
 from collections import deque
 from collections.abc import Awaitable, Callable
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 from echosea.app.event_bus import EventBus
 from echosea.cognition.dreamer import DreamConsolidator
 from echosea.cognition.feedback import FeedbackObserver
 from echosea.cognition.identity_resolver import IdentityResolver
-from echosea.cognition.sensory_buffer import SensoryBuffer
+from echosea.cognition.sensory_buffer import SensoryBatch, SensoryBuffer
 from echosea.cognition.speaker import SpeakerEngine
-from echosea.cognition.subconscious import SubconsciousStream
+from echosea.cognition.subconscious import SubconsciousStream, SubconsciousThought
 from echosea.cognition.world_sense import WorldSenseEngine
 from echosea.domain.events import EventType, UnifiedEvent
-from echosea.domain.memory import UtteranceFeedback, WorldContextItem
+from echosea.domain.memory import FeedbackOutcome, UtteranceFeedback, WorldContextItem
 from echosea.domain.state import AgentState, CircadianConfig, GlobalState
 from echosea.infra.adapters.qq_guard import QQGuard
 from echosea.infra.adapters.sticker_repo import MAX_STICKER_BYTES, StickerRepo
@@ -32,6 +32,24 @@ _UA = (
     "Mozilla/5.0 (compatible; Google-Agent; "
     "+https://developers.google.com/crawling/docs/crawlers-fetchers/google-agent)"
 )
+
+# Semantic fallback QQ face IDs when sticker library is empty or misses a tag
+_STICKER_EMOJI_MAP: list[tuple[tuple[str, ...], str]] = [
+    (("安慰", "抱抱", "摸摸", "贴贴", "心疼", "拍拍", "辛苦"), "49"),
+    (("笑", "哈哈", "乐", "爆笑", "离谱", "草"), "14"),
+    (("无语", "汗", "白眼", "尴尬", "离大谱", "沉默"), "27"),
+    (("哭", "难过", "委屈", "破防", "悲"), "5"),
+    (("赞", "牛", "强", "厉害", "好耶", "棒"), "76"),
+    (("喜欢", "爱", "比心", "开心", "暖"), "66"),
+]
+
+
+def _semantic_emoji_for_sticker(tag: str, monologue: str) -> str:
+    combined = f"{tag} {monologue}".lower()
+    for keywords, emoji_id in _STICKER_EMOJI_MAP:
+        if any(kw in combined for kw in keywords):
+            return emoji_id
+    return "128"
 
 
 def _download_image_sync(url: str, max_bytes: int = MAX_STICKER_BYTES) -> bytes:
@@ -74,6 +92,12 @@ class EchoSeaRuntime:
         surf_feeds: dict[str, str] | None = None,
         image_fetcher: Callable[[str], Awaitable[bytes]] | None = None,
         debounce_override: float | None = None,
+        proactive_bubble_enabled: bool = False,
+        proactive_check_interval_seconds: float = 1800.0,
+        proactive_min_energy: float = 65.0,
+        proactive_min_battery: float = 60.0,
+        proactive_min_idle_minutes: float = 45.0,
+        proactive_cold_cooldown_hours: float = 12.0,
     ) -> None:
         self._clock = clock
         self._storage = storage
@@ -96,6 +120,17 @@ class EchoSeaRuntime:
         self._surf_feeds = surf_feeds or {}
         self._fetch_image = image_fetcher or _default_fetch_image
         self._debounce_override = debounce_override
+
+        # Restrained proactive bubble settings & cold-room cooldown state
+        self.proactive_bubble_enabled = bool(proactive_bubble_enabled)
+        self._proactive_interval = float(proactive_check_interval_seconds)
+        self._proactive_min_energy = float(proactive_min_energy)
+        self._proactive_min_battery = float(proactive_min_battery)
+        self._proactive_min_idle_minutes = float(proactive_min_idle_minutes)
+        self._proactive_cold_cooldown_hours = float(proactive_cold_cooldown_hours)
+        self._proactive_cooldown_until: dict[str, datetime] = {}
+        self._used_proactive_ids: set[str] = set()
+        self._last_channel_activity: dict[str, datetime] = {}
 
         self._started_at: datetime = clock.now()
         self.last_active_at: datetime | None = None
@@ -125,7 +160,7 @@ class EchoSeaRuntime:
         return task
 
     async def start(self) -> None:
-        """Load persisted AgentState and start background circadian/surf/dream loops."""
+        """Load persisted AgentState and start background circadian/surf/dream/proactive loops."""
         loaded = await self._storage.load_state()
         if loaded is not None:
             self.state = loaded
@@ -136,10 +171,12 @@ class EchoSeaRuntime:
             self._spawn(self._world_sense_loop())
         if self._dreamer is not None:
             self._spawn(self._dream_loop())
+        self._spawn(self._proactive_loop())
         logger.info(
-            "EchoSeaRuntime started | energy=%.0f | shadow_mode=%s",
+            "EchoSeaRuntime started | energy=%.0f | shadow_mode=%s | proactive=%s",
             self.state.global_state.energy,
             getattr(self._gateway, "shadow_mode", False),
+            self.proactive_bubble_enabled,
         )
 
     async def stop(self) -> None:
@@ -166,6 +203,7 @@ class EchoSeaRuntime:
         )
         now = self._clock.now()
         self.last_active_at = now
+        self._last_channel_activity[enriched.channel_id] = now
         self._day_events.setdefault(enriched.channel_id, deque(maxlen=200)).append(enriched)
 
         if enriched.event_type == EventType.FRIEND_REQUEST:
@@ -350,29 +388,68 @@ class EchoSeaRuntime:
                 return "poke_back"
 
             if thought.intent == "send_sticker":
-                chosen_id = await self._try_send_sticker(channel_id, thought.sticker_tag or thought.monologue)
-                turn_payload["sticker_id"] = chosen_id
-                if chosen_id is None:
-                    turn_payload["intent"] = "silent"
-                self.event_bus.publish(
-                    kind="turn", payload=turn_payload, channel_id=channel_id, turn_id=turn_id, timestamp=now
-                )
-                await self._storage.save_state(self.state)
-                return "send_sticker" if chosen_id else "silent"
+                query_tag = thought.sticker_tag or thought.monologue
+                chosen_id = await self._try_send_sticker(channel_id, query_tag)
+                if chosen_id is not None:
+                    turn_payload["sticker_id"] = chosen_id
+                    self.event_bus.publish(
+                        kind="turn", payload=turn_payload, channel_id=channel_id, turn_id=turn_id, timestamp=now
+                    )
+                    await self._storage.save_state(self.state)
+                    return "send_sticker"
 
-            # intent == "speak"
+                # Graceful degradation: never swallow send_sticker silently on empty/miss library!
+                if self._gateway.capabilities.can_react_emoji:
+                    target_id = thought.reply_target_id or latest.event_id
+                    fallback_emoji = thought.emoji or _semantic_emoji_for_sticker(query_tag, thought.monologue)
+                    await self._gateway.send_reaction(channel_id, target_id, fallback_emoji)
+                    logger.info(
+                        "[轻互动降级] 频道=%s | 表情包库未命中(tag=%r) -> 降级贴表情=%s -> msg=%s",
+                        channel_id,
+                        query_tag,
+                        fallback_emoji,
+                        target_id,
+                    )
+                    turn_payload["intent"] = "react_emoji"
+                    turn_payload["degraded_from"] = "send_sticker"
+                    turn_payload["reaction"] = {"target_id": target_id, "emoji": fallback_emoji}
+                    self.event_bus.publish(
+                        kind="turn", payload=turn_payload, channel_id=channel_id, turn_id=turn_id, timestamp=now
+                    )
+                    await self._storage.save_state(self.state)
+                    return "react_emoji"
+
+                # Gateway does not support reactions either -> degrade to brief speaker reply
+                logger.info(
+                    "[轻互动降级] 频道=%s | 表情包库未命中且不支持贴表情(tag=%r) -> 降级简短发言",
+                    channel_id,
+                    query_tag,
+                )
+                turn_payload["intent"] = "speak"
+                turn_payload["degraded_from"] = "send_sticker"
+
+            # intent == "speak" (or degraded from send_sticker)
             res = await self._speaker.speak(
                 batch=batch,
                 thought=thought,
                 formatted_context=ctx,
                 state=self.state,
             )
-            logger.info(
-                "[发言] 频道=%s | 气泡=%s | 打断=%s",
-                channel_id,
-                res.sent_bubbles,
-                res.interrupted,
-            )
+            if not res.sent_bubbles and not res.interrupted:
+                logger.warning(
+                    "[发言截断/空响应] 频道=%s | 意图=%s 但未产出有效气泡 | raw_tail=%r",
+                    channel_id,
+                    turn_payload["intent"],
+                    res.raw_text[-200:],
+                )
+            else:
+                logger.info(
+                    "[发言] 频道=%s | 气泡=%s | 打断=%s",
+                    channel_id,
+                    res.sent_bubbles,
+                    res.interrupted,
+                )
+
             voice_sent = False
             if (
                 res.sent_bubbles
@@ -426,7 +503,13 @@ class EchoSeaRuntime:
             logger.warning("Voice accent synthesis/send failed: %s", exc)
         return False
 
-    def _schedule_feedback(self, record: UtteranceFeedback, *, turn_id: str | None = None) -> None:
+    def _schedule_feedback(
+        self,
+        record: UtteranceFeedback,
+        *,
+        turn_id: str | None = None,
+        is_proactive: bool = False,
+    ) -> None:
         target_turn_id = turn_id or record.utterance_id
 
         async def _eval_later() -> None:
@@ -451,6 +534,18 @@ class EchoSeaRuntime:
                     evaluated.outcome.value,
                     evaluated.lesson_note or "无",
                 )
+                if is_proactive and (
+                    not follow_ups or evaluated.outcome == FeedbackOutcome.COLD_IGNORED
+                ):
+                    until = self._clock.now() + timedelta(hours=self._proactive_cold_cooldown_hours)
+                    self._proactive_cooldown_until[record.channel_id] = until
+                    logger.info(
+                        "[主动冒泡退潮] 频道=%s 无人回应 -> 进入 %.1fh 冷场冷却 (至 %s)",
+                        record.channel_id,
+                        self._proactive_cold_cooldown_hours,
+                        until.strftime("%Y-%m-%d %H:%M"),
+                    )
+
                 self.event_bus.attach_feedback(
                     target_turn_id,
                     {
@@ -469,6 +564,155 @@ class EchoSeaRuntime:
                 logger.warning("Feedback observer failed for %s: %s", record.utterance_id, exc)
 
         self._spawn(_eval_later())
+
+    # --- Restrained Proactive Bubble (with Cold-Room Cooldown) ---
+    async def _proactive_loop(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                await asyncio.wait_for(self._stop_event.wait(), timeout=self._proactive_interval)
+                return
+            except asyncio.TimeoutError:
+                if not self.proactive_bubble_enabled:
+                    continue
+                for cid in list(self.state.channels.keys()):
+                    try:
+                        await self.maybe_proactive_bubble(cid)
+                    except Exception as exc:
+                        logger.warning("Proactive bubble check failed for %s: %s", cid, exc)
+
+    async def maybe_proactive_bubble(self, channel_id: str) -> bool:
+        """Restrained proactive bubble: awake + high energy + idle + personal thought/related world item only."""
+        if not self.proactive_bubble_enabled:
+            return False
+
+        now = self._clock.now()
+        self.state.global_state.drift_to(now, self._circadian)
+        if self._circadian.is_sleep_window(now.hour):
+            return False
+        if self.state.global_state.energy < self._proactive_min_energy:
+            return False
+
+        cooldown_until = self._proactive_cooldown_until.get(channel_id)
+        if cooldown_until is not None and now < cooldown_until:
+            return False
+
+        existing_ch = self.state.channels.get(channel_id)
+        recent = self._buffer.recent_history(channel_id)
+        if recent:
+            last_ts = recent[-1].timestamp
+        elif channel_id in self._last_channel_activity:
+            last_ts = self._last_channel_activity[channel_id]
+        elif existing_ch is not None:
+            last_ts = self._last_channel_activity.setdefault(channel_id, existing_ch.last_updated_at)
+        else:
+            last_ts = now
+        ch_state = self.state.get_channel(channel_id, now)
+        if ch_state.social_battery < self._proactive_min_battery:
+            return False
+        if ch_state.is_in_active_thread(now):
+            return False
+
+        # Ensure channel has been quiet long enough so we never butt into active chatter
+        if (now - last_ts).total_seconds() < self._proactive_min_idle_minutes * 60.0:
+            return False
+
+        # Strictly select personal lingering thought OR acquaintance-linked world item (never generic news)
+        cue_id = ""
+        monologue = ""
+        cue_context = ""
+
+        thoughts = await self._storage.list_active_thoughts(channel_id, now)
+        unused_thoughts = [t for t in thoughts if t.thought_id not in self._used_proactive_ids]
+        if unused_thoughts:
+            chosen = unused_thoughts[0]
+            cue_id = chosen.thought_id
+            chosen.used_at = now
+            monologue = f"突然想起之前惦记的事：{chosen.thought_text}"
+            cue_context = (
+                f"[主动冒泡起念（余韵惦记，随口一提即可，别像打卡）]\n"
+                f"- 念头：{chosen.thought_text}\n- 来源记忆：{chosen.evidence_excerpt}"
+            )
+        else:
+            world_items = await self._storage.list_valid_world_context(now, limit=6)
+            linked = [
+                w
+                for w in world_items
+                if w.related_aliases and w.item_id not in self._used_proactive_ids
+            ]
+            if linked:
+                w = linked[0]
+                cue_id = w.item_id
+                monologue = f"刚刷到个跟{'、'.join(w.related_aliases)}有关的：{w.topic}，{w.subjective_take}"
+                cue_context = (
+                    f"[主动冒泡起念（刷到和熟人相关的见闻，随口吐槽或分享一句，绝不播报新闻）]\n"
+                    f"- 相关熟人：{', '.join(w.related_aliases)}\n"
+                    f"- 话题：{w.topic}\n- 主观想法：{w.subjective_take}"
+                )
+
+        if not cue_id:
+            return False
+
+        lock = self._channel_locks.setdefault(channel_id, asyncio.Lock())
+        async with lock:
+            self._used_proactive_ids.add(cue_id)
+            ch_type = "private" if channel_id.startswith("private:") else "group"
+            synthetic = UnifiedEvent(
+                event_id=f"proactive-{uuid.uuid4().hex[:8]}",
+                event_type=EventType.MESSAGE,
+                platform=getattr(self._gateway, "platform_name", "snowluma"),
+                channel_id=channel_id,
+                channel_type=ch_type,  # type: ignore[arg-type]
+                timestamp=now,
+                text="",
+            )
+            batch = SensoryBatch(
+                channel_id=channel_id,
+                events=[synthetic],
+                recent_history=list(recent[-8:]),
+                epoch=self._buffer.current_epoch(channel_id),
+            )
+            thought = SubconsciousThought(
+                monologue=monologue,
+                intent="speak",
+                reason="proactive_bubble",
+            )
+            res = await self._speaker.speak(
+                batch=batch,
+                thought=thought,
+                formatted_context=cue_context,
+                state=self.state,
+            )
+            if not res.sent_bubbles and not res.interrupted:
+                logger.warning(
+                    "[主动冒泡截断/空响应] 频道=%s | raw_tail=%r",
+                    channel_id,
+                    res.raw_text[-200:],
+                )
+                return False
+
+            turn_id = f"turn-{uuid.uuid4().hex[:10]}"
+            logger.info("[主动冒泡] 频道=%s | 气泡=%s", channel_id, res.sent_bubbles)
+            self.event_bus.publish(
+                kind="turn",
+                channel_id=channel_id,
+                turn_id=turn_id,
+                timestamp=self._clock.now(),
+                payload={
+                    "sender": "主动冒泡",
+                    "input_text": "",
+                    "monologue": monologue,
+                    "intent": "speak",
+                    "reason": "proactive_bubble",
+                    "bubbles": list(res.sent_bubbles),
+                    "interrupted": bool(res.interrupted),
+                    "proactive": True,
+                    "feedback": None,
+                },
+            )
+            if res.feedback_record is not None:
+                self._schedule_feedback(res.feedback_record, turn_id=turn_id, is_proactive=True)
+            await self._storage.save_state(self.state)
+            return True
 
     # --- Background Life Loops ---
     async def _circadian_loop(self) -> None:
@@ -591,6 +835,7 @@ class EchoSeaRuntime:
             },
             "qq_guard_enabled": bool(self._guard.enabled) if self._guard is not None else False,
             "qzone_enabled": qzone_enabled,
+            "proactive_bubble_enabled": self.proactive_bubble_enabled,
             "sticker_max_items": self._sticker_repo.max_items if self._sticker_repo else 0,
             "surf_feeds": list(self._surf_feeds.keys()),
             "channels": {
@@ -614,6 +859,7 @@ class EchoSeaRuntime:
         shadow_mode: bool | None = None,
         qq_guard_enabled: bool | None = None,
         qzone_enabled: bool | None = None,
+        proactive_bubble_enabled: bool | None = None,
     ) -> dict[str, Any]:
         """Hot-toggle runtime safety switches without restarting the daemon."""
         if shadow_mode is not None:
@@ -629,6 +875,8 @@ class EchoSeaRuntime:
             self._gateway.capabilities.can_qzone_browse = enabled
             if hasattr(self._gateway, "qzone") and hasattr(self._gateway.qzone, "enabled"):
                 self._gateway.qzone.enabled = enabled
+        if proactive_bubble_enabled is not None:
+            self.proactive_bubble_enabled = bool(proactive_bubble_enabled)
 
         snapshot = self.runtime_status()
         self.event_bus.publish(
@@ -637,6 +885,7 @@ class EchoSeaRuntime:
                 "shadow_mode": snapshot["shadow_mode"],
                 "qq_guard_enabled": snapshot["qq_guard_enabled"],
                 "qzone_enabled": snapshot["qzone_enabled"],
+                "proactive_bubble_enabled": snapshot["proactive_bubble_enabled"],
                 "global_energy": snapshot["global_energy"],
             },
             timestamp=self._clock.now(),

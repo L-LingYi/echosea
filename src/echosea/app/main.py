@@ -95,10 +95,24 @@ async def run_daemon(cfg: RuntimeConfig | None = None) -> None:
     world_sense = WorldSenseEngine(web=web, router=router, storage=storage, clock=clock, prompts=prompts)
     buffer = SensoryBuffer()
     subconscious = SubconsciousStream(
-        router=router, storage=storage, clock=clock, prompts=prompts, world_sense=world_sense
+        router=router,
+        storage=storage,
+        clock=clock,
+        prompts=prompts,
+        world_sense=world_sense,
+        persona_name=config.persona_name,
+        self_aliases=config.self_aliases,
+        persona_anchors=config.persona_anchors,
     )
     speaker = SpeakerEngine(
-        router=router, gateway=gateway, storage=storage, sensory_buffer=buffer, clock=clock, prompts=prompts
+        router=router,
+        gateway=gateway,
+        storage=storage,
+        sensory_buffer=buffer,
+        clock=clock,
+        prompts=prompts,
+        persona_name=config.persona_name,
+        self_aliases=config.self_aliases,
     )
     feedback = FeedbackObserver(router=router, storage=storage, clock=clock, prompts=prompts)
     dreamer = DreamConsolidator(router=router, storage=storage, clock=clock, prompts=prompts)
@@ -128,6 +142,12 @@ async def run_daemon(cfg: RuntimeConfig | None = None) -> None:
         feedback_delay_seconds=config.feedback_delay_seconds,
         surf_interval_seconds=config.surf_interval_seconds,
         surf_feeds=config.surf_feeds,
+        proactive_bubble_enabled=config.proactive_bubble_enabled,
+        proactive_check_interval_seconds=config.proactive_check_interval_seconds,
+        proactive_min_energy=config.proactive_min_energy,
+        proactive_min_battery=config.proactive_min_battery,
+        proactive_min_idle_minutes=config.proactive_min_idle_minutes,
+        proactive_cold_cooldown_hours=config.proactive_cold_cooldown_hours,
     )
 
     console = ConsoleServer(

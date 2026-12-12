@@ -124,6 +124,9 @@ def create_console_app(
             shadow_mode=body["shadow_mode"] if "shadow_mode" in body else None,
             qq_guard_enabled=body["qq_guard_enabled"] if "qq_guard_enabled" in body else None,
             qzone_enabled=body["qzone_enabled"] if "qzone_enabled" in body else None,
+            proactive_bubble_enabled=body["proactive_bubble_enabled"]
+            if "proactive_bubble_enabled" in body
+            else None,
         )
         return JSONResponse(updated)
 
