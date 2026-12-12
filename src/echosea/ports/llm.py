@@ -29,6 +29,7 @@ class LLMResponse(BaseModel):
     model_used: str = ""
     prompt_tokens: int = 0
     completion_tokens: int = 0
+    cached_tokens: int = 0
 
 
 class BrainRouter(Protocol):

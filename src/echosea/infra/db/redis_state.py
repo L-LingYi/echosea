@@ -94,3 +94,30 @@ class RedisSensoryCache:
 
     async def is_on_cooldown(self, *, platform: str, action: str, target: str) -> bool:
         return bool(await self._redis.exists(self.key("cd", platform, action, target)))
+
+    # --- Daily Token Usage Persistence (survives container restarts) ---
+    async def save_daily_token_usage(
+        self, date_key: str, data: dict[str, Any], *, ttl_seconds: int = 172800
+    ) -> None:
+        await self._redis.set(
+            self.key("tokens", date_key),
+            json.dumps(data, ensure_ascii=False),
+            ex=ttl_seconds,
+        )
+
+    async def load_daily_token_usage(self, date_key: str) -> dict[str, Any] | None:
+        raw = await self._redis.get(self.key("tokens", date_key))
+        if not raw:
+            return None
+        try:
+            parsed = json.loads(raw)
+            return parsed if isinstance(parsed, dict) else None
+        except json.JSONDecodeError:
+            return None
+
+    async def close(self) -> None:
+        close_fn = getattr(self._redis, "aclose", None) or getattr(self._redis, "close", None)
+        if close_fn is not None:
+            res = close_fn()
+            if hasattr(res, "__await__"):
+                await res

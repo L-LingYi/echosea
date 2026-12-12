@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 import urllib.request
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -32,13 +33,24 @@ def _extract_json(text: str) -> dict[str, Any] | None:
 class OpenAICompatRouter:
     """Routes each BrainChannel to its configured model + fallback via OpenAI-compat API."""
 
-    def __init__(self, config_path: Path | str | None = None) -> None:
+    def __init__(
+        self,
+        config_path: Path | str | None = None,
+        *,
+        on_usage: Callable[[BrainChannel, LLMResponse], None] | None = None,
+    ) -> None:
         if config_path is None:
             config_path = Path(__file__).resolve().parents[3] / "config" / "models.yaml"
         self._config_path = Path(config_path)
         self._cfg: dict[str, Any] = yaml.safe_load(
             self._config_path.read_text(encoding="utf-8")
         )
+        self._on_usage: Callable[[BrainChannel, LLMResponse], None] | None = on_usage
+
+    def set_usage_hook(
+        self, hook: Callable[[BrainChannel, LLMResponse], None] | None
+    ) -> None:
+        self._on_usage = hook
 
     def reload(self) -> None:
         """Hot-reload models.yaml without restarting the cognitive loop."""
@@ -92,7 +104,7 @@ class OpenAICompatRouter:
         last_err: Exception | None = None
         for model_name in models:
             try:
-                return await asyncio.to_thread(
+                resp = await asyncio.to_thread(
                     self._post_chat,
                     base_url=base_url,
                     api_key=api_key,
@@ -103,6 +115,12 @@ class OpenAICompatRouter:
                     extra_headers=extra_headers,
                     extra_body=extra_body,
                 )
+                if self._on_usage is not None:
+                    try:
+                        self._on_usage(request.channel, resp)
+                    except Exception:
+                        pass
+                return resp
             except Exception as exc:
                 last_err = exc
         raise RuntimeError(f"All models failed for {request.channel.value}: {last_err}")
@@ -153,11 +171,20 @@ class OpenAICompatRouter:
             body = json.loads(resp.read().decode("utf-8"))
 
         content = body["choices"][0]["message"]["content"] or ""
-        usage = body.get("usage", {})
+        usage = body.get("usage") or {}
+        prompt_details = usage.get("prompt_tokens_details") or {}
+        opencode_tokens = (usage.get("opencode") or {}).get("tokens") or {}
+        cached_tokens = int(
+            prompt_details.get("cached_tokens")
+            or usage.get("prompt_cache_hit_tokens")
+            or opencode_tokens.get("cache_read")
+            or 0
+        )
         return LLMResponse(
             text=content,
             parsed_json=_extract_json(content) if request.expect_json else None,
             model_used=model,
-            prompt_tokens=int(usage.get("prompt_tokens", 0)),
-            completion_tokens=int(usage.get("completion_tokens", 0)),
+            prompt_tokens=int(usage.get("prompt_tokens", 0) or 0),
+            completion_tokens=int(usage.get("completion_tokens", 0) or 0),
+            cached_tokens=cached_tokens,
         )

@@ -112,6 +112,8 @@ class EchoSeaRuntime:
         sticker_repo: StickerRepo | None = None,
         tts: TTSPort | None = None,
         guard: QQGuard | None = None,
+        redis_cache: Any | None = None,
+        router: Any | None = None,
         event_bus: EventBus | None = None,
         state: AgentState | None = None,
         circadian: CircadianConfig | None = None,
@@ -140,6 +142,8 @@ class EchoSeaRuntime:
         self._sticker_repo = sticker_repo
         self._tts = tts
         self._guard = guard or getattr(gateway, "_guard", None)
+        self._redis_cache = redis_cache
+        self._router = router
         self.event_bus = event_bus or EventBus()
         self.state = state or AgentState(global_state=GlobalState(last_updated_at=clock.now()))
         self._circadian = circadian or CircadianConfig()
@@ -169,6 +173,12 @@ class EchoSeaRuntime:
         self._bg_tasks: set[asyncio.Task[None]] = set()
         self._stop_event = asyncio.Event()
 
+        # Daily per-brain token usage accumulator (resets on local calendar date)
+        self._token_date: str = clock.now().strftime("%Y-%m-%d")
+        self._token_by_brain: dict[str, dict[str, int]] = self._empty_token_buckets()
+        if self._router is not None and hasattr(self._router, "set_usage_hook"):
+            self._router.set_usage_hook(self._on_llm_usage)
+
     @property
     def storage(self) -> StoragePort:
         return self._storage
@@ -192,6 +202,7 @@ class EchoSeaRuntime:
         loaded = await self._storage.load_state()
         if loaded is not None:
             self.state = loaded
+        await self._load_daily_tokens()
         self._started_at = self._clock.now()
         self._stop_event.clear()
         self._spawn(self._circadian_loop())
@@ -855,6 +866,113 @@ class EchoSeaRuntime:
                         logger.warning("Dream consolidation failed for %s: %s", cid, exc)
                         self._publish_runtime_error(stage="dream", exc=exc, channel_id=cid)
 
+    @staticmethod
+    def _empty_token_buckets() -> dict[str, dict[str, int]]:
+        return {
+            "subconscious": {"prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0, "total_tokens": 0, "requests": 0},
+            "main": {"prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0, "total_tokens": 0, "requests": 0},
+            "dream": {"prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0, "total_tokens": 0, "requests": 0},
+        }
+
+    def _ensure_token_date(self) -> str:
+        today = self._clock.now().strftime("%Y-%m-%d")
+        if today != self._token_date:
+            self._token_date = today
+            self._token_by_brain = self._empty_token_buckets()
+        return today
+
+    async def _load_daily_tokens(self) -> None:
+        if self._redis_cache is None or not hasattr(self._redis_cache, "load_daily_token_usage"):
+            return
+        today = self._ensure_token_date()
+        try:
+            saved = await self._redis_cache.load_daily_token_usage(today)
+            if not saved or saved.get("date") != today:
+                return
+            by_brain = saved.get("by_brain")
+            if isinstance(by_brain, dict):
+                fresh = self._empty_token_buckets()
+                for brain, vals in by_brain.items():
+                    if not isinstance(vals, dict):
+                        continue
+                    bucket = fresh.setdefault(
+                        str(brain),
+                        {"prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0, "total_tokens": 0, "requests": 0},
+                    )
+                    for k in ("prompt_tokens", "completion_tokens", "cached_tokens", "total_tokens", "requests"):
+                        bucket[k] = int(vals.get(k, 0) or 0)
+                self._token_by_brain = fresh
+        except Exception as exc:
+            logger.debug("Failed to load daily token usage from Redis: %s", exc)
+
+    async def _persist_daily_tokens(self, snapshot: dict[str, Any]) -> None:
+        if self._redis_cache is None or not hasattr(self._redis_cache, "save_daily_token_usage"):
+            return
+        try:
+            await self._redis_cache.save_daily_token_usage(str(snapshot["date"]), snapshot)
+        except Exception as exc:
+            logger.debug("Failed to persist daily token usage to Redis: %s", exc)
+
+    def _on_llm_usage(self, channel: Any, resp: Any) -> None:
+        brain = channel.value if hasattr(channel, "value") else str(channel)
+        self.record_token_usage(
+            brain,
+            prompt_tokens=int(getattr(resp, "prompt_tokens", 0) or 0),
+            completion_tokens=int(getattr(resp, "completion_tokens", 0) or 0),
+            cached_tokens=int(getattr(resp, "cached_tokens", 0) or 0),
+        )
+
+    def record_token_usage(
+        self,
+        brain: str,
+        *,
+        prompt_tokens: int,
+        completion_tokens: int,
+        cached_tokens: int = 0,
+    ) -> dict[str, Any]:
+        self._ensure_token_date()
+        key = str(brain or "main")
+        bucket = self._token_by_brain.setdefault(
+            key,
+            {"prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0, "total_tokens": 0, "requests": 0},
+        )
+        p = max(0, int(prompt_tokens))
+        c = max(0, int(completion_tokens))
+        cached = max(0, int(cached_tokens))
+        bucket["prompt_tokens"] += p
+        bucket["completion_tokens"] += c
+        bucket["cached_tokens"] += cached
+        bucket["total_tokens"] += p + c
+        bucket["requests"] += 1
+
+        snapshot = self.token_usage_snapshot()
+        try:
+            asyncio.get_running_loop()
+            self._spawn(self._persist_daily_tokens(snapshot))
+        except RuntimeError:
+            pass
+        self.event_bus.publish(
+            kind="state",
+            payload={"token_usage": snapshot},
+            timestamp=self._clock.now(),
+        )
+        return snapshot
+
+    def token_usage_snapshot(self) -> dict[str, Any]:
+        today = self._ensure_token_date()
+        total = {"prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0, "total_tokens": 0, "requests": 0}
+        by_brain_copy: dict[str, dict[str, int]] = {}
+        for brain, vals in self._token_by_brain.items():
+            row = {k: int(vals.get(k, 0)) for k in total}
+            by_brain_copy[brain] = row
+            for k in total:
+                total[k] += row[k]
+        return {
+            "date": today,
+            "total": total,
+            "by_brain": by_brain_copy,
+        }
+
     # --- Health, Console Snapshot & Live Controls ---
     def health_snapshot(self) -> dict[str, Any]:
         now = self._clock.now()
@@ -898,6 +1016,7 @@ class EchoSeaRuntime:
             "proactive_bubble_enabled": self.proactive_bubble_enabled,
             "sticker_max_items": self._sticker_repo.max_items if self._sticker_repo else 0,
             "surf_feeds": list(self._surf_feeds.keys()),
+            "token_usage": self.token_usage_snapshot(),
             "channels": {
                 cid: {
                     "mood": round(ch.mood, 2),

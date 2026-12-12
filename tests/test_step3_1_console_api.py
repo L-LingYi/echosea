@@ -568,3 +568,51 @@ async def test_runtime_cognitive_error_publishes_sse_error_event(tmp_path: Path)
     client = TestClient(app)
     resp = client.get(f"/api/stream?token={TEST_TOKEN}&replay_only=1")
     assert "event: error" in resp.text
+
+
+@pytest.mark.asyncio
+async def test_daily_token_usage_tracking_redis_persistence_and_date_reset(tmp_path: Path) -> None:
+    """Per-brain daily token usage persists via Redis, streams via state SSE, and resets next day."""
+    saved_store: dict[str, dict[str, Any]] = {}
+
+    class _FakeRedis:
+        async def save_daily_token_usage(self, date_key: str, data: dict[str, Any]) -> None:
+            saved_store[date_key] = data
+
+        async def load_daily_token_usage(self, date_key: str) -> dict[str, Any] | None:
+            return saved_store.get(date_key)
+
+    runtime, clock, _ = _build_runtime(tmp_path)
+    runtime._redis_cache = _FakeRedis()  # noqa: SLF001
+
+    runtime.record_token_usage("subconscious", prompt_tokens=120, completion_tokens=30, cached_tokens=40)
+    runtime.record_token_usage("main", prompt_tokens=400, completion_tokens=80, cached_tokens=100)
+    await asyncio.sleep(0.02)
+
+    snap = runtime.runtime_status()["token_usage"]
+    assert snap["date"] == "2026-05-10"
+    assert snap["total"]["prompt_tokens"] == 520
+    assert snap["total"]["completion_tokens"] == 110
+    assert snap["total"]["cached_tokens"] == 140
+    assert snap["total"]["total_tokens"] == 630
+    assert snap["total"]["requests"] == 2
+    assert snap["by_brain"]["subconscious"]["requests"] == 1
+    assert snap["by_brain"]["main"]["total_tokens"] == 480
+    assert "2026-05-10" in saved_store
+
+    # Verify SSE state event broadcast token_usage
+    state_events = [e for e in runtime.event_bus.history() if e.kind == "state" and "token_usage" in e.payload]
+    assert len(state_events) >= 2
+
+    # Verify fresh runtime restores today's usage from Redis
+    runtime2, _, _ = _build_runtime(tmp_path)
+    runtime2._redis_cache = _FakeRedis()  # noqa: SLF001
+    await runtime2._load_daily_tokens()  # noqa: SLF001
+    assert runtime2.token_usage_snapshot()["total"]["total_tokens"] == 630
+
+    # Advance to next calendar day -> counters reset cleanly
+    clock.advance(days=1)
+    next_snap = runtime.token_usage_snapshot()
+    assert next_snap["date"] == "2026-05-11"
+    assert next_snap["total"]["total_tokens"] == 0
+    assert next_snap["total"]["requests"] == 0
