@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   AlertCircle,
   Brain,
@@ -113,14 +114,19 @@ export function SettingsSheet({
     }
   }, [open, loadConfig]);
 
-  // Close on Escape
+  // Close on Escape & lock background scroll
   useEffect(() => {
     if (!open) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") onClose();
     };
     window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      window.removeEventListener("keydown", onKeyDown);
+    };
   }, [open, onClose]);
 
   const isDirty = useMemo(() => {
@@ -128,7 +134,7 @@ export function SettingsSheet({
     return JSON.stringify(baseline) !== JSON.stringify(draft);
   }, [baseline, draft]);
 
-  if (!open) return null;
+  if (!open || typeof document === "undefined") return null;
 
   const handleReset = () => {
     if (!baseline) return;
@@ -295,9 +301,9 @@ export function SettingsSheet({
 
   const activeCh = draft ? draft.channels[activeBrain] : null;
 
-  return (
+  return createPortal(
     <div
-      className="fixed inset-0 z-50 flex flex-col bg-[#F5F5F7]/92 backdrop-blur-2xl transition-opacity dark:bg-[#09090B]/94"
+      className="fixed inset-0 z-[60] flex flex-col bg-[#F5F5F7]/92 backdrop-blur-2xl transition-opacity dark:bg-[#09090B]/94"
       role="dialog"
       aria-modal="true"
       aria-label="配置中心"
@@ -1086,6 +1092,7 @@ export function SettingsSheet({
           </div>
         </div>
       )}
-    </div>
+    </div>,
+    document.body
   );
 }

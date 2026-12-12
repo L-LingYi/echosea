@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { createPortal } from "react-dom";
 import { AnimatePresence, motion } from "framer-motion";
 import { Check, Loader2, Lock, Plus, Trash2, Unlock, X } from "lucide-react";
 import {
@@ -108,14 +109,25 @@ export function StickerLightbox({
     }
   };
 
-  return (
+  useEffect(() => {
+    if (!sticker) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    return () => {
+      document.body.style.overflow = prevOverflow;
+    };
+  }, [sticker]);
+
+  if (typeof document === "undefined") return null;
+
+  return createPortal(
     <AnimatePresence>
       {sticker && (
         <div
           role="dialog"
           aria-modal="true"
           aria-label="表情包详情"
-          className="fixed inset-0 z-50 flex items-end justify-center sm:items-center sm:p-4"
+          className="fixed inset-0 z-[60] flex items-end justify-center sm:items-center sm:p-4"
         >
           <motion.div
             initial={{ opacity: 0 }}
@@ -131,7 +143,7 @@ export function StickerLightbox({
             animate={{ y: 0, opacity: 1 }}
             exit={{ y: "100%", opacity: 0.92 }}
             transition={{ type: "spring", stiffness: 360, damping: 32 }}
-            className="glass-surface relative z-10 flex max-h-[90dvh] w-full max-w-[480px] flex-col rounded-t-[28px] border-t border-black/[0.08] px-5 pt-3 pb-[max(20px,env(safe-area-inset-bottom))] shadow-2xl dark:border-white/[0.12] sm:rounded-[26px] sm:border sm:pb-6"
+            className="glass-surface relative z-10 flex max-h-[90dvh] w-full max-w-[480px] flex-col rounded-t-[28px] border-t border-black/[0.08] px-5 pt-3 pb-[max(24px,env(safe-area-inset-bottom))] shadow-2xl dark:border-white/[0.12] sm:rounded-[26px] sm:border sm:pb-6"
           >
             <div className="mx-auto mb-3 h-1 w-10 shrink-0 rounded-full bg-zinc-300 dark:bg-zinc-700 sm:hidden" />
 
@@ -320,6 +332,7 @@ export function StickerLightbox({
           </motion.div>
         </div>
       )}
-    </AnimatePresence>
+    </AnimatePresence>,
+    document.body
   );
 }
