@@ -63,7 +63,7 @@ class StoragePort(Protocol):
     ) -> list[UtteranceFeedback]: ...
 
     async def list_warm_highlights(
-        self, channel_id: str, *, limit: int = 3
+        self, channel_id: str | None = None, *, limit: int = 3
     ) -> list[UtteranceFeedback]: ...
 
     # --- Lingering Thoughts & World Context ---

@@ -43,6 +43,28 @@ def detect_self_alias_hits(
     return hits
 
 
+def build_cross_channel_hint(
+    *,
+    prev_channel_id: str,
+    prev_channel_type: str,
+    prev_ts: datetime,
+    current_channel_id: str,
+    now: datetime,
+    window_minutes: int = 15,
+) -> str:
+    """Build a privacy-safe continuity hint when the same acquaintance switches channels within 15m."""
+    if not prev_channel_id or prev_channel_id == current_channel_id:
+        return ""
+    elapsed = (now - prev_ts).total_seconds()
+    if elapsed < 0 or elapsed > window_minutes * 60:
+        return ""
+    time_label = "不到 1 分钟前" if elapsed < 60 else f"{max(1, int(round(elapsed / 60.0)))} 分钟前"
+    is_prev_dm = prev_channel_type in {"dm", "private"} or prev_channel_id.startswith(("dm:", "private:"))
+    if is_prev_dm:
+        return f"提示：该熟人 {time_label}刚在私聊找过你，可自然流露连续感，但严禁泄露私聊具体内容"
+    return f"提示：该熟人 {time_label}刚在另一个群聊和你互动过，可自然承接状态，别像刚认识一样重复寒暄"
+
+
 def format_subconscious_context(
     *,
     now: datetime,
@@ -58,6 +80,7 @@ def format_subconscious_context(
     persona_name: str = "",
     self_aliases: list[str] | None = None,
     persona_anchors: list[str] | None = None,
+    cross_channel_hint: str = "",
 ) -> str:
     """Build explicit sectioned prompt input with source-tagged unified memories and self-alias awareness."""
     latest = latest_events[-1]
@@ -101,6 +124,9 @@ def format_subconscious_context(
         sections.append(f"[当前发言人档案]\n- {_format_identity(latest.sender)}")
     else:
         sections.append("[当前发言人档案]\n- 未知系统事件")
+
+    if cross_channel_hint:
+        sections.append(f"[跨频道近况提示]\n- {cross_channel_hint}")
 
     if latest.quoted is not None:
         sections.append(

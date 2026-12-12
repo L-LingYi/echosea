@@ -72,7 +72,11 @@ class SubconsciousStream:
         self._persona_anchors = list(persona_anchors or [])
 
     async def process(
-        self, batch: SensoryBatch, state: AgentState
+        self,
+        batch: SensoryBatch,
+        state: AgentState,
+        *,
+        cross_channel_hint: str = "",
     ) -> tuple[SubconsciousThought, str]:
         now = self._clock.now()
         ch_state = state.get_channel(batch.channel_id, now)
@@ -95,6 +99,7 @@ class SubconsciousStream:
             persona_name=self._persona_name,
             self_aliases=self._self_aliases,
             persona_anchors=self._persona_anchors,
+            cross_channel_hint=cross_channel_hint,
         )
 
         thought = await self._invoke(system_prompt, ctx)

@@ -563,19 +563,38 @@ class PostgresStorage:
         return [self._row_to_feedback(r) for r in rows]
 
     async def list_warm_highlights(
-        self, channel_id: str, *, limit: int = 3
+        self, channel_id: str | None = None, *, limit: int = 3
     ) -> list[UtteranceFeedback]:
-        sql = """
-            SELECT utterance_id, channel_id, bot_bubbles, used_meme_ids,
-                   inner_monologue, state_snapshot, outcome, delta_battery,
-                   lesson_note, created_at, evaluated_at
-            FROM utterance_feedback
-            WHERE channel_id = %s AND outcome = 'warm'
-            ORDER BY COALESCE(evaluated_at, created_at) DESC
-            LIMIT %s
-        """
+        is_dm_target = bool(channel_id and channel_id.startswith(("dm:", "private:")))
+        if is_dm_target:
+            sql = """
+                SELECT utterance_id, channel_id, bot_bubbles, used_meme_ids,
+                       inner_monologue, state_snapshot, outcome, delta_battery,
+                       lesson_note, created_at, evaluated_at
+                FROM utterance_feedback
+                WHERE outcome = 'warm'
+                  AND jsonb_array_length(bot_bubbles) > 0
+                  AND (channel_id = %s OR (channel_id NOT LIKE 'dm:%%' AND channel_id NOT LIKE 'private:%%'))
+                ORDER BY COALESCE(evaluated_at, created_at) DESC
+                LIMIT %s
+            """
+            params: tuple[Any, ...] = (channel_id, limit)
+        else:
+            sql = """
+                SELECT utterance_id, channel_id, bot_bubbles, used_meme_ids,
+                       inner_monologue, state_snapshot, outcome, delta_battery,
+                       lesson_note, created_at, evaluated_at
+                FROM utterance_feedback
+                WHERE outcome = 'warm'
+                  AND jsonb_array_length(bot_bubbles) > 0
+                  AND channel_id NOT LIKE 'dm:%%'
+                  AND channel_id NOT LIKE 'private:%%'
+                ORDER BY COALESCE(evaluated_at, created_at) DESC
+                LIMIT %s
+            """
+            params = (limit,)
         async with self._pool.connection() as conn:
-            cur = await conn.execute(sql, (channel_id, limit))
+            cur = await conn.execute(sql, params)
             rows = await cur.fetchall()
         return [self._row_to_feedback(r) for r in rows]
 

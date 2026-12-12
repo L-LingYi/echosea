@@ -11,6 +11,7 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from echosea.app.event_bus import EventBus
+from echosea.cognition.context_formatter import build_cross_channel_hint
 from echosea.cognition.dreamer import DreamConsolidator
 from echosea.cognition.feedback import FeedbackObserver
 from echosea.cognition.identity_resolver import IdentityResolver
@@ -164,6 +165,10 @@ class EchoSeaRuntime:
         self._used_proactive_ids: set[str] = set()
         self._last_channel_activity: dict[str, datetime] = {}
         self._channel_names: dict[str, str] = {}
+        # Cross-channel self-repetition guard (only bot's own sent bubbles within 15m)
+        self._recent_bot_bubbles: deque[tuple[datetime, str]] = deque(maxlen=16)
+        # Per-acquaintance last interaction (canonical_id -> (channel_id, channel_type, timestamp))
+        self._person_last_interaction: dict[str, tuple[str, str, datetime]] = {}
 
         self._started_at: datetime = clock.now()
         self.last_active_at: datetime | None = None
@@ -473,6 +478,48 @@ class EchoSeaRuntime:
             },
         )
 
+    # --- Cross-Channel Anti-Repetition & Acquaintance Continuity ---
+    def record_bot_bubbles(self, bubbles: list[str], now: datetime) -> None:
+        for text in bubbles:
+            cleaned = text.strip()
+            if cleaned:
+                self._recent_bot_bubbles.append((now, cleaned))
+
+    def get_recent_bot_bubbles(
+        self, now: datetime, *, window_minutes: int = 15, limit: int = 6
+    ) -> list[str]:
+        cutoff = now - timedelta(minutes=window_minutes)
+        valid = [text for ts, text in self._recent_bot_bubbles if ts >= cutoff]
+        return valid[-limit:]
+
+    def _build_sender_continuity_hint(
+        self, latest: UnifiedEvent, channel_id: str, now: datetime
+    ) -> str:
+        if latest.sender is None or not latest.sender.canonical_id:
+            return ""
+        prev = self._person_last_interaction.get(latest.sender.canonical_id)
+        if prev is None:
+            return ""
+        prev_cid, prev_ctype, prev_ts = prev
+        return build_cross_channel_hint(
+            prev_channel_id=prev_cid,
+            prev_channel_type=prev_ctype,
+            prev_ts=prev_ts,
+            current_channel_id=channel_id,
+            now=now,
+            window_minutes=15,
+        )
+
+    def _record_sender_interaction(
+        self, latest: UnifiedEvent, channel_id: str, now: datetime
+    ) -> None:
+        if latest.sender is not None and latest.sender.canonical_id:
+            self._person_last_interaction[latest.sender.canonical_id] = (
+                channel_id,
+                latest.channel_type,
+                now,
+            )
+
     # --- Core Cognitive Turn ---
     async def process_channel_now(self, channel_id: str) -> str:
         """Drain pending batch for channel_id and execute full subconscious -> action cycle."""
@@ -487,8 +534,12 @@ class EchoSeaRuntime:
             ch_state = self.state.get_channel(channel_id, now)
             ch_state.drift_to(now)
 
+            latest = batch.events[-1]
+            continuity_hint = self._build_sender_continuity_hint(latest, channel_id, now)
             try:
-                thought, ctx = await self._subconscious.process(batch, self.state)
+                thought, ctx = await self._subconscious.process(
+                    batch, self.state, cross_channel_hint=continuity_hint
+                )
             except Exception as exc:
                 logger.exception("Channel %s subconscious failed: %s", channel_id, exc)
                 self._publish_runtime_error(stage="subconscious", exc=exc, channel_id=channel_id)
@@ -501,7 +552,7 @@ class EchoSeaRuntime:
                 thought.reason,
             )
 
-            latest = batch.events[-1]
+            self._record_sender_interaction(latest, channel_id, now)
             turn_id = f"turn-{uuid.uuid4().hex[:10]}"
             sender_label = (
                 latest.sender.primary_alias
@@ -609,6 +660,7 @@ class EchoSeaRuntime:
                     thought=thought,
                     formatted_context=ctx,
                     state=self.state,
+                    recent_bot_bubbles=self.get_recent_bot_bubbles(now),
                 )
             except Exception as exc:
                 logger.exception("Channel %s speaker failed: %s", channel_id, exc)
@@ -638,6 +690,8 @@ class EchoSeaRuntime:
             ):
                 voice_sent = await self._try_send_voice_accent(channel_id, res.sent_bubbles[0])
 
+            if res.sent_bubbles:
+                self.record_bot_bubbles(res.sent_bubbles, self._clock.now())
             turn_payload["bubbles"] = list(res.sent_bubbles)
             turn_payload["interrupted"] = bool(res.interrupted)
             turn_payload["voice_accent"] = voice_sent
@@ -861,7 +915,10 @@ class EchoSeaRuntime:
                 thought=thought,
                 formatted_context=cue_context,
                 state=self.state,
+                recent_bot_bubbles=self.get_recent_bot_bubbles(now),
             )
+            if res.sent_bubbles:
+                self.record_bot_bubbles(res.sent_bubbles, self._clock.now())
             if not res.sent_bubbles and not res.interrupted:
                 logger.warning(
                     "[主动冒泡截断/空响应] 频道=%s | raw_tail=%r",

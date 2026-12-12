@@ -151,13 +151,22 @@ class InMemoryStorage:
         return lessons[:limit]
 
     async def list_warm_highlights(
-        self, channel_id: str, *, limit: int = 3
+        self, channel_id: str | None = None, *, limit: int = 3
     ) -> list[UtteranceFeedback]:
-        warm = [
-            f
-            for f in self._feedbacks.values()
-            if f.channel_id == channel_id and f.outcome == FeedbackOutcome.WARM and f.bot_bubbles
-        ]
+        is_dm_target = bool(channel_id and channel_id.startswith(("dm:", "private:")))
+        warm: list[UtteranceFeedback] = []
+        for f in self._feedbacks.values():
+            if f.outcome != FeedbackOutcome.WARM or not f.bot_bubbles:
+                continue
+            f_is_dm = f.channel_id.startswith(("dm:", "private:"))
+            if is_dm_target:
+                if f_is_dm and f.channel_id != channel_id:
+                    continue
+            else:
+                # Cross-group or global recall: never leak DM/private highlights
+                if f_is_dm:
+                    continue
+            warm.append(f)
         warm.sort(key=lambda f: f.evaluated_at or f.created_at, reverse=True)
         return warm[:limit]
 
