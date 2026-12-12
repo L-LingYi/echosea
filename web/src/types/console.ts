@@ -1,0 +1,204 @@
+export type TabId = "pulse" | "bonds" | "stickers" | "evolution";
+
+export type IntentType =
+  | "speak"
+  | "silent"
+  | "react_emoji"
+  | "poke_back"
+  | "send_sticker";
+
+export type EventKind = "turn" | "feedback" | "state" | "surf" | "sticker";
+
+export type ThoughtFilter =
+  | "all"
+  | "speak"
+  | "silent"
+  | "light"
+  | "feedback";
+
+export interface CircadianInfo {
+  wake_hour: number;
+  sleep_start_hour: number;
+  current_hour: number;
+  is_awake: boolean;
+}
+
+export interface ChannelSnapshot {
+  mood: number;
+  social_battery: number;
+  urge: number;
+  in_active_thread?: boolean;
+  active_thread_until?: string | null;
+  last_updated_at?: string | null;
+}
+
+export interface RuntimeStatus {
+  status: string;
+  ws_connected: boolean;
+  shadow_mode: boolean;
+  global_energy: number;
+  active_channels: Record<string, ChannelSnapshot>;
+  channels?: Record<string, ChannelSnapshot>;
+  last_active_at: string | null;
+  uptime_seconds: number;
+  sticker_count: number;
+  tts_chars: number;
+  circadian: CircadianInfo;
+  qq_guard_enabled: boolean;
+  qzone_enabled: boolean;
+  proactive_bubble_enabled: boolean;
+  sticker_max_items: number;
+  surf_feeds: string[];
+}
+
+export interface FeedbackPayload {
+  utterance_id?: string;
+  outcome: string;
+  delta_battery: number;
+  lesson_note: string;
+}
+
+export interface TurnStateSnapshot {
+  energy: number;
+  mood: number;
+  social_battery: number;
+  urge: number;
+}
+
+export interface TurnPayload {
+  sender: string;
+  input_text: string;
+  monologue: string;
+  intent: IntentType;
+  reason: string;
+  curiosity_query?: string | null;
+  degraded_from?: string | null;
+  bubbles: string[];
+  interrupted: boolean;
+  reaction?: { target_id: string; emoji: string } | null;
+  poke_target?: string | null;
+  sticker_id?: string | null;
+  voice_accent?: boolean;
+  state_snapshot?: TurnStateSnapshot;
+  feedback?: FeedbackPayload | null;
+}
+
+export interface ConsoleEvent<P = Record<string, unknown>> {
+  event_id: string;
+  kind: EventKind;
+  channel_id: string;
+  turn_id?: string | null;
+  timestamp: string;
+  payload: P;
+}
+
+export interface TurnEvent extends ConsoleEvent<TurnPayload> {
+  kind: "turn";
+}
+
+export interface SurfResponse {
+  count: number;
+  items: Array<{
+    item_id?: string;
+    topic?: string;
+    summary?: string;
+    source?: string;
+  }>;
+}
+
+export interface EnergyPoint {
+  ts: number;
+  energy: number;
+}
+
+export interface IdentityProfile {
+  canonical_id: string;
+  primary_alias: string;
+  nicknames: string[];
+  platform_bindings: Record<string, string>;
+  intimacy: number;
+  interaction_style: string;
+  profile_summary: string;
+  updated_at: string;
+}
+
+export interface EpisodicMemory {
+  memory_id: string;
+  channel_id: string;
+  source_label: string;
+  summary: string;
+  source_excerpt: string;
+  mood_tags: string[];
+  participant_ids: string[];
+  importance: number;
+  created_at: string;
+  last_recalled_at?: string | null;
+}
+
+export interface StickerEntry {
+  sticker_id: string;
+  sha256: string;
+  local_path: string;
+  emotion_tags: string[];
+  vibe_note: string;
+  vitality: number;
+  pinned: boolean;
+  created_at: string;
+  last_used_at?: string | null;
+}
+
+export interface StickerListResponse {
+  count: number;
+  max_items: number;
+  items: StickerEntry[];
+}
+
+export interface CorePersonaProposal {
+  proposal_id: string;
+  proposed_change: string;
+  rationale: string;
+  source_excerpt: string;
+  status: "pending" | "approved" | "rejected" | "evicted";
+  created_at: string;
+}
+
+export interface DynamicMeme {
+  meme_id: string;
+  scope_channel_id: string;
+  kind: "meme" | "slang" | "habit" | "alias_hint" | string;
+  phrase: string;
+  meaning_and_vibe: string;
+  vitality: number;
+  hit_count: number;
+  positive_hits: number;
+  negative_hits: number;
+  last_triggered_at: string;
+  created_at: string;
+}
+
+export interface WorldContextItem {
+  item_id: string;
+  topic: string;
+  subjective_take: string;
+  source_url: string;
+  related_aliases: string[];
+  created_at: string;
+  expires_at: string;
+}
+
+export interface LingeringThought {
+  thought_id: string;
+  channel_id: string;
+  thought_text: string;
+  evidence_excerpt: string;
+  mood_affinity: string;
+  source: "dream" | "world_sense";
+  created_at: string;
+  expires_at: string;
+  used_at?: string | null;
+}
+
+export interface WorldSnapshotResponse {
+  world_items: WorldContextItem[];
+  lingering_thoughts: LingeringThought[];
+}
