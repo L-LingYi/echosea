@@ -1,6 +1,7 @@
-"""In-memory StoragePort implementation for Stage 1 testing and CLI replay."""
+"""In-memory StoragePort implementation for Stage 1 testing, console tests, and CLI replay."""
 
 from datetime import datetime
+from typing import Literal, cast
 
 from echosea.domain.memory import (
     MAX_CORE_PROPOSALS_PENDING,
@@ -17,7 +18,7 @@ from echosea.domain.state import AgentState
 
 
 class InMemoryStorage:
-    """Zero-dependency StoragePort matching PostgreSQL semantics for Stage 1."""
+    """Zero-dependency StoragePort matching PostgreSQL semantics."""
 
     def __init__(self) -> None:
         self._identities: dict[str, IdentityProfile] = {}
@@ -46,6 +47,14 @@ class InMemoryStorage:
                 hits.append(profile)
         return hits
 
+    async def list_identities(self) -> list[IdentityProfile]:
+        items = list(self._identities.values())
+        items.sort(key=lambda p: (p.intimacy, p.updated_at), reverse=True)
+        return items
+
+    async def get_identity(self, canonical_id: str) -> IdentityProfile | None:
+        return self._identities.get(canonical_id)
+
     async def upsert_identity(self, profile: IdentityProfile) -> None:
         self._identities[profile.canonical_id] = profile
         for binding_key in profile.platform_bindings:
@@ -68,6 +77,34 @@ class InMemoryStorage:
         )
         return scoped[:limit]
 
+    async def list_episodes_for_identity(
+        self, canonical_id: str, *, limit: int = 50
+    ) -> list[EpisodicMemory]:
+        profile = self._identities.get(canonical_id)
+        aliases = (
+            [a.strip().lower() for a in [profile.primary_alias, *profile.nicknames] if a.strip()]
+            if profile is not None
+            else []
+        )
+        matched: list[EpisodicMemory] = []
+        for ep in self._episodes:
+            if canonical_id in ep.participant_ids:
+                matched.append(ep)
+                continue
+            if aliases:
+                haystack = f"{ep.summary} {ep.source_excerpt}".lower()
+                if any(alias in haystack for alias in aliases):
+                    matched.append(ep)
+        matched.sort(key=lambda e: e.created_at, reverse=True)
+        return matched[:limit]
+
+    async def delete_episodic_memory(self, memory_id: str) -> bool:
+        for idx, ep in enumerate(self._episodes):
+            if ep.memory_id == memory_id:
+                del self._episodes[idx]
+                return True
+        return False
+
     # --- Dynamic Meme Pool ---
     async def list_active_memes(
         self, channel_id: str, *, min_vitality: float = 10.0
@@ -80,8 +117,16 @@ class InMemoryStorage:
         scoped.sort(key=lambda m: m.vitality, reverse=True)
         return scoped
 
+    async def list_all_memes(self, *, min_vitality: float = 0.0) -> list[DynamicMeme]:
+        scoped = [m for m in self._memes.values() if m.vitality >= min_vitality]
+        scoped.sort(key=lambda m: (m.vitality, m.last_triggered_at), reverse=True)
+        return scoped
+
     async def upsert_meme(self, meme: DynamicMeme) -> None:
         self._memes[meme.meme_id] = meme
+
+    async def delete_meme(self, meme_id: str) -> bool:
+        return self._memes.pop(meme_id, None) is not None
 
     async def prune_dead_memes(self, *, threshold: float = 0.0) -> int:
         dead_ids = [mid for mid, m in self._memes.items() if m.vitality <= threshold]
@@ -131,6 +176,13 @@ class InMemoryStorage:
         active.sort(key=lambda t: t.created_at, reverse=True)
         return active
 
+    async def list_all_active_thoughts(
+        self, now: datetime, *, limit: int = 30
+    ) -> list[LingeringThought]:
+        active = [t for t in self._thoughts.values() if t.is_active(now)]
+        active.sort(key=lambda t: t.created_at, reverse=True)
+        return active[:limit]
+
     async def add_world_context(self, item: WorldContextItem) -> None:
         self._world_items[item.item_id] = item
 
@@ -151,6 +203,28 @@ class InMemoryStorage:
 
     async def list_pending_proposals(self) -> list[CorePersonaProposal]:
         return [p for p in self._proposals if p.status == "pending"]
+
+    async def list_proposals(
+        self, *, status: str | None = None
+    ) -> list[CorePersonaProposal]:
+        items = [p for p in self._proposals if status is None or p.status == status]
+        items.sort(key=lambda p: p.created_at, reverse=True)
+        return items
+
+    async def update_proposal(
+        self,
+        proposal_id: str,
+        *,
+        status: str,
+        proposed_change: str | None = None,
+    ) -> CorePersonaProposal | None:
+        for prop in self._proposals:
+            if prop.proposal_id == proposal_id:
+                prop.status = cast(Literal["pending", "approved", "rejected", "evicted"], status)
+                if proposed_change is not None:
+                    prop.proposed_change = proposed_change.strip()
+                return prop
+        return None
 
     # --- Agent State ---
     async def load_state(self) -> AgentState | None:

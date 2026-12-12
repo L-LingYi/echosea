@@ -146,5 +146,6 @@ class CorePersonaProposal(BaseModel):
     proposal_id: str
     proposed_change: str
     rationale: str
+    source_excerpt: str = ""
     status: Literal["pending", "approved", "rejected", "evicted"] = "pending"
     created_at: datetime

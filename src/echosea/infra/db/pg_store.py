@@ -123,6 +123,70 @@ class PostgresStorage:
             for r in rows
         ]
 
+    async def list_identities(self) -> list[IdentityProfile]:
+        sql_ids = """
+            SELECT canonical_id, primary_alias, nicknames, intimacy,
+                   interaction_style, profile_summary, updated_at
+            FROM identities
+            ORDER BY intimacy DESC, updated_at DESC
+        """
+        sql_binds = """
+            SELECT canonical_id, platform, platform_user_id, last_display_name
+            FROM identity_bindings
+        """
+        async with self._pool.connection() as conn:
+            cur_i = await conn.execute(sql_ids)
+            rows = await cur_i.fetchall()
+            cur_b = await conn.execute(sql_binds)
+            bind_rows = await cur_b.fetchall()
+        binds_map: dict[str, dict[str, str]] = {}
+        for cid, platform, uid, display in bind_rows:
+            binds_map.setdefault(cid, {})[f"{platform}:{uid}"] = display or ""
+        return [
+            IdentityProfile(
+                canonical_id=r[0],
+                primary_alias=r[1],
+                nicknames=list(r[2] or []),
+                platform_bindings=binds_map.get(r[0], {}),
+                intimacy=float(r[3]),
+                interaction_style=r[4] or "",
+                profile_summary=r[5] or "",
+                updated_at=r[6],
+            )
+            for r in rows
+        ]
+
+    async def get_identity(self, canonical_id: str) -> IdentityProfile | None:
+        sql_id = """
+            SELECT canonical_id, primary_alias, nicknames, intimacy,
+                   interaction_style, profile_summary, updated_at
+            FROM identities
+            WHERE canonical_id = %s
+        """
+        sql_binds = """
+            SELECT platform, platform_user_id, last_display_name
+            FROM identity_bindings
+            WHERE canonical_id = %s
+        """
+        async with self._pool.connection() as conn:
+            cur_i = await conn.execute(sql_id, (canonical_id,))
+            row = await cur_i.fetchone()
+            if row is None:
+                return None
+            cur_b = await conn.execute(sql_binds, (canonical_id,))
+            bind_rows = await cur_b.fetchall()
+        bindings = {f"{p}:{u}": (d or "") for p, u, d in bind_rows}
+        return IdentityProfile(
+            canonical_id=row[0],
+            primary_alias=row[1],
+            nicknames=list(row[2] or []),
+            platform_bindings=bindings,
+            intimacy=float(row[3]),
+            interaction_style=row[4] or "",
+            profile_summary=row[5] or "",
+            updated_at=row[6],
+        )
+
     async def upsert_identity(self, profile: IdentityProfile) -> None:
         clean_summary = sanitize_credentials(profile.profile_summary)
         sql_id = """
@@ -279,6 +343,65 @@ class PostgresStorage:
             for r in rows
         ]
 
+    async def list_episodes_for_identity(
+        self, canonical_id: str, *, limit: int = 50
+    ) -> list[EpisodicMemory]:
+        profile = await self.get_identity(canonical_id)
+        aliases = (
+            [a.strip() for a in [profile.primary_alias, *profile.nicknames] if a.strip()]
+            if profile is not None
+            else []
+        )
+        if aliases:
+            patterns = [f"%{a}%" for a in aliases]
+            sql = """
+                SELECT memory_id, channel_id, source_label, summary, source_excerpt,
+                       mood_tags, participant_ids, importance, created_at, last_recalled_at
+                FROM episodic_memories
+                WHERE %s = ANY(participant_ids)
+                   OR summary ILIKE ANY(%s)
+                   OR source_excerpt ILIKE ANY(%s)
+                ORDER BY created_at DESC
+                LIMIT %s
+            """
+            params: tuple[Any, ...] = (canonical_id, patterns, patterns, limit)
+        else:
+            sql = """
+                SELECT memory_id, channel_id, source_label, summary, source_excerpt,
+                       mood_tags, participant_ids, importance, created_at, last_recalled_at
+                FROM episodic_memories
+                WHERE %s = ANY(participant_ids)
+                ORDER BY created_at DESC
+                LIMIT %s
+            """
+            params = (canonical_id, limit)
+        async with self._pool.connection() as conn:
+            cur = await conn.execute(sql, params)
+            rows = await cur.fetchall()
+        return [
+            EpisodicMemory(
+                memory_id=r[0],
+                channel_id=r[1],
+                source_label=r[2] or "",
+                summary=r[3],
+                source_excerpt=r[4],
+                mood_tags=list(r[5] or []),
+                participant_ids=list(r[6] or []),
+                importance=float(r[7]),
+                created_at=r[8],
+                last_recalled_at=r[9],
+            )
+            for r in rows
+        ]
+
+    async def delete_episodic_memory(self, memory_id: str) -> bool:
+        async with self._pool.connection() as conn:
+            cur = await conn.execute(
+                "DELETE FROM episodic_memories WHERE memory_id = %s",
+                (memory_id,),
+            )
+            return int(cur.rowcount or 0) > 0
+
     # --- Dynamic Meme Pool ---
     async def list_active_memes(
         self, channel_id: str, *, min_vitality: float = 10.0
@@ -343,6 +466,43 @@ class PostgresStorage:
                     meme.created_at,
                 ),
             )
+
+    async def list_all_memes(self, *, min_vitality: float = 0.0) -> list[DynamicMeme]:
+        sql = """
+            SELECT meme_id, scope_channel_id, kind, phrase, meaning_and_vibe,
+                   vitality, hit_count, positive_hits, negative_hits,
+                   last_triggered_at, created_at
+            FROM dynamic_memes
+            WHERE vitality >= %s
+            ORDER BY vitality DESC, last_triggered_at DESC
+        """
+        async with self._pool.connection() as conn:
+            cur = await conn.execute(sql, (min_vitality,))
+            rows = await cur.fetchall()
+        return [
+            DynamicMeme(
+                meme_id=r[0],
+                scope_channel_id=r[1],
+                kind=MemeKind(r[2]),
+                phrase=r[3],
+                meaning_and_vibe=r[4],
+                vitality=float(r[5]),
+                hit_count=int(r[6]),
+                positive_hits=int(r[7]),
+                negative_hits=int(r[8]),
+                last_triggered_at=r[9],
+                created_at=r[10],
+            )
+            for r in rows
+        ]
+
+    async def delete_meme(self, meme_id: str) -> bool:
+        async with self._pool.connection() as conn:
+            cur = await conn.execute(
+                "DELETE FROM dynamic_memes WHERE meme_id = %s",
+                (meme_id,),
+            )
+            return int(cur.rowcount or 0) > 0
 
     async def prune_dead_memes(self, *, threshold: float = 0.0) -> int:
         async with self._pool.connection() as conn:
@@ -484,6 +644,29 @@ class PostgresStorage:
             for r in rows
         ]
 
+    async def list_all_active_thoughts(
+        self, now: datetime, *, limit: int = 30
+    ) -> list[LingeringThought]:
+        sql = """
+            SELECT thought_id, channel_id, thought_text, evidence_excerpt,
+                   mood_affinity, source, created_at, expires_at, used_at
+            FROM lingering_thoughts
+            WHERE used_at IS NULL AND expires_at > %s
+            ORDER BY created_at DESC
+            LIMIT %s
+        """
+        async with self._pool.connection() as conn:
+            cur = await conn.execute(sql, (now, limit))
+            rows = await cur.fetchall()
+        return [
+            LingeringThought(
+                thought_id=r[0], channel_id=r[1], thought_text=r[2],
+                evidence_excerpt=r[3], mood_affinity=r[4], source=r[5],
+                created_at=r[6], expires_at=r[7], used_at=r[8],
+            )
+            for r in rows
+        ]
+
     async def add_world_context(self, item: WorldContextItem) -> None:
         sql = """
             INSERT INTO world_context_items (
@@ -543,31 +726,90 @@ class PostgresStorage:
                 )
             await conn.execute(
                 """
-                INSERT INTO core_persona_proposals (proposal_id, proposed_change, rationale, status, created_at)
-                VALUES (%s, %s, %s, %s, %s)
+                INSERT INTO core_persona_proposals (
+                    proposal_id, proposed_change, rationale, source_excerpt, status, created_at
+                ) VALUES (%s, %s, %s, %s, %s, %s)
                 """,
                 (
                     proposal.proposal_id,
                     proposal.proposed_change,
                     proposal.rationale,
+                    sanitize_credentials(proposal.source_excerpt),
                     proposal.status,
                     proposal.created_at,
                 ),
             )
 
     async def list_pending_proposals(self) -> list[CorePersonaProposal]:
+        return await self.list_proposals(status="pending")
+
+    async def list_proposals(
+        self, *, status: str | None = None
+    ) -> list[CorePersonaProposal]:
         async with self._pool.connection() as conn:
-            cur = await conn.execute(
-                "SELECT proposal_id, proposed_change, rationale, status, created_at "
-                "FROM core_persona_proposals WHERE status = 'pending' ORDER BY created_at DESC"
-            )
+            if status is None:
+                cur = await conn.execute(
+                    "SELECT proposal_id, proposed_change, rationale, source_excerpt, status, created_at "
+                    "FROM core_persona_proposals ORDER BY created_at DESC"
+                )
+            else:
+                cur = await conn.execute(
+                    "SELECT proposal_id, proposed_change, rationale, source_excerpt, status, created_at "
+                    "FROM core_persona_proposals WHERE status = %s ORDER BY created_at DESC",
+                    (status,),
+                )
             rows = await cur.fetchall()
         return [
             CorePersonaProposal(
-                proposal_id=r[0], proposed_change=r[1], rationale=r[2], status=r[3], created_at=r[4]
+                proposal_id=r[0],
+                proposed_change=r[1],
+                rationale=r[2],
+                source_excerpt=r[3] or "",
+                status=r[4],
+                created_at=r[5],
             )
             for r in rows
         ]
+
+    async def update_proposal(
+        self,
+        proposal_id: str,
+        *,
+        status: str,
+        proposed_change: str | None = None,
+    ) -> CorePersonaProposal | None:
+        async with self._pool.connection() as conn:
+            if proposed_change is not None:
+                cur = await conn.execute(
+                    """
+                    UPDATE core_persona_proposals
+                    SET status = %s, proposed_change = %s
+                    WHERE proposal_id = %s
+                    RETURNING proposal_id, proposed_change, rationale, source_excerpt, status, created_at
+                    """,
+                    (status, proposed_change.strip(), proposal_id),
+                )
+            else:
+                cur = await conn.execute(
+                    """
+                    UPDATE core_persona_proposals
+                    SET status = %s
+                    WHERE proposal_id = %s
+                    RETURNING proposal_id, proposed_change, rationale, source_excerpt, status, created_at
+                    """,
+                    (status, proposal_id),
+                )
+            row = await cur.fetchone()
+        if row is None:
+            return None
+        return CorePersonaProposal(
+            proposal_id=row[0],
+            proposed_change=row[1],
+            rationale=row[2],
+            source_excerpt=row[3] or "",
+            status=row[4],
+            created_at=row[5],
+        )
 
     # --- Agent State ---
     async def load_state(self) -> AgentState | None:

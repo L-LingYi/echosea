@@ -1,4 +1,4 @@
-"""Personal sticker library with 5MB cap, sha256 pre-Vision dedup, and 300-item vitality pruning."""
+"""Personal sticker library with 5MB cap, sha256 pre-Vision dedup, pinned protection, and vitality pruning."""
 
 import hashlib
 import uuid
@@ -22,12 +22,13 @@ class StickerEntry(BaseModel):
     emotion_tags: list[str] = Field(default_factory=list)
     vibe_note: str = ""
     vitality: float = Field(default=50.0, ge=0.0, le=100.0)
+    pinned: bool = False
     created_at: datetime
     last_used_at: datetime | None = None
 
 
 class StickerRepo:
-    """Manages stolen stickers with strict cost/disk guards (dedup before Vision, cap=300)."""
+    """Manages stolen stickers with strict cost/disk guards (dedup before Vision, cap=300, pin lock)."""
 
     def __init__(
         self,
@@ -48,11 +49,68 @@ class StickerRepo:
         self._max_bytes = max_bytes
         self._by_hash: dict[str, StickerEntry] = {}
 
+    @property
+    def max_items(self) -> int:
+        return self._max_items
+
+    @property
+    def storage_dir(self) -> Path:
+        return self._dir
+
     def count(self) -> int:
         return len(self._by_hash)
 
     def get_by_hash(self, sha256: str) -> StickerEntry | None:
         return self._by_hash.get(sha256)
+
+    def get_by_id(self, sticker_id: str) -> StickerEntry | None:
+        for entry in self._by_hash.values():
+            if entry.sticker_id == sticker_id:
+                return entry
+        return None
+
+    def list_stickers(self, *, query: str = "", tag: str = "") -> list[StickerEntry]:
+        q = query.strip().lower()
+        t = tag.strip().lower()
+        items = list(self._by_hash.values())
+        if q:
+            items = [
+                s
+                for s in items
+                if q in s.vibe_note.lower()
+                or any(q in et.lower() for et in s.emotion_tags)
+                or q in s.sticker_id.lower()
+            ]
+        if t:
+            items = [s for s in items if any(t == et.lower() or t in et.lower() for et in s.emotion_tags)]
+        items.sort(key=lambda s: (s.pinned, s.vitality, s.created_at), reverse=True)
+        return items
+
+    def update_sticker(
+        self,
+        sticker_id: str,
+        *,
+        vibe_note: str | None = None,
+        emotion_tags: list[str] | None = None,
+        pinned: bool | None = None,
+    ) -> StickerEntry | None:
+        entry = self.get_by_id(sticker_id)
+        if entry is None:
+            return None
+        if vibe_note is not None:
+            entry.vibe_note = vibe_note.strip()
+        if emotion_tags is not None:
+            entry.emotion_tags = [tag.strip() for tag in emotion_tags if tag.strip()]
+        if pinned is not None:
+            entry.pinned = bool(pinned)
+        return entry
+
+    def delete_sticker(self, sticker_id: str) -> bool:
+        entry = self.get_by_id(sticker_id)
+        if entry is None:
+            return False
+        self._evict(entry)
+        return True
 
     def find_by_emotion(self, tag: str) -> list[StickerEntry]:
         lowered = tag.strip().lower()
@@ -61,7 +119,7 @@ class StickerRepo:
             for s in self._by_hash.values()
             if any(lowered in t.lower() for t in s.emotion_tags) or lowered in s.vibe_note.lower()
         ]
-        matches.sort(key=lambda s: s.vitality, reverse=True)
+        matches.sort(key=lambda s: (s.pinned, s.vitality), reverse=True)
         return matches
 
     async def ingest_sticker(
@@ -93,9 +151,12 @@ class StickerRepo:
         if not vision_res.is_sticker:
             return None
 
-        # Enforce capacity limit by evicting lowest-vitality entry & deleting disk file
+        # Enforce capacity limit by evicting lowest-vitality UNPINNED entry & deleting disk file
         while len(self._by_hash) >= self._max_items:
-            victim = min(self._by_hash.values(), key=lambda s: (s.vitality, s.created_at))
+            evictable = [s for s in self._by_hash.values() if not s.pinned]
+            if not evictable:
+                return None  # All slots pinned; do not evict locked stickers
+            victim = min(evictable, key=lambda s: (s.vitality, s.created_at))
             self._evict(victim)
 
         safe_ext = ext.lstrip(".").lower() or "jpg"
@@ -109,6 +170,7 @@ class StickerRepo:
             emotion_tags=list(vision_res.emotion_tags),
             vibe_note=vision_res.vibe_note or vision_res.description,
             vitality=50.0,
+            pinned=False,
             created_at=self._clock.now(),
         )
         self._by_hash[digest] = entry
