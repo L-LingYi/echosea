@@ -16,6 +16,7 @@ from starlette.responses import FileResponse, JSONResponse, Response, StreamingR
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
+from echosea.app.config_store import ConfigValidationError
 from echosea.app.runtime import EchoSeaRuntime
 
 logger = logging.getLogger("echosea.console_api")
@@ -128,6 +129,31 @@ def create_console_app(
             if "proactive_bubble_enabled" in body
             else None,
         )
+        return JSONResponse(updated)
+
+    # --- Config Center (models.yaml only; never touches .env secrets) ---
+    async def get_config(request: Request) -> JSONResponse:
+        if (err := _guard(request)) is not None:
+            return err
+        return JSONResponse(runtime.get_editable_config())
+
+    async def patch_config(request: Request) -> JSONResponse:
+        if (err := _guard(request)) is not None:
+            return err
+        body = await _read_json(request)
+        try:
+            updated = runtime.apply_editable_config(body)
+        except ConfigValidationError as exc:
+            return JSONResponse(
+                {"error": "invalid_config", "detail": str(exc)},
+                status_code=422,
+            )
+        except OSError as exc:
+            logger.error("Failed to persist models.yaml: %s", exc)
+            return JSONResponse(
+                {"error": "config_write_failed", "detail": "配置文件写入失败，请检查容器挂载权限"},
+                status_code=500,
+            )
         return JSONResponse(updated)
 
     async def trigger_surf(request: Request) -> JSONResponse:
@@ -340,6 +366,8 @@ def create_console_app(
         Route("/api/stream", event_stream, methods=["GET"]),
         Route("/api/runtime", get_runtime, methods=["GET"]),
         Route("/api/runtime", patch_runtime, methods=["PATCH"]),
+        Route("/api/config", get_config, methods=["GET"]),
+        Route("/api/config", patch_config, methods=["PATCH"]),
         Route("/api/runtime/surf", trigger_surf, methods=["POST"]),
         Route("/api/identities", list_identities, methods=["GET"]),
         Route("/api/identities/{canonical_id}", patch_identity, methods=["PATCH"]),

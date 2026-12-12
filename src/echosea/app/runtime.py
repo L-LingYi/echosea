@@ -8,8 +8,10 @@ import uuid
 from collections import deque
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Any
 
+from echosea.app.config_store import read_editable_config, write_editable_config
 from echosea.app.event_bus import EventBus
 from echosea.cognition.context_formatter import build_cross_channel_hint
 from echosea.cognition.dreamer import DreamConsolidator
@@ -115,6 +117,7 @@ class EchoSeaRuntime:
         guard: QQGuard | None = None,
         redis_cache: Any | None = None,
         router: Any | None = None,
+        models_yaml_path: Path | str | None = None,
         event_bus: EventBus | None = None,
         state: AgentState | None = None,
         circadian: CircadianConfig | None = None,
@@ -145,6 +148,12 @@ class EchoSeaRuntime:
         self._guard = guard or getattr(gateway, "_guard", None)
         self._redis_cache = redis_cache
         self._router = router
+        if models_yaml_path is not None:
+            self._models_yaml_path = Path(models_yaml_path)
+        elif router is not None and hasattr(router, "config_path"):
+            self._models_yaml_path = Path(router.config_path)
+        else:
+            self._models_yaml_path = Path(__file__).resolve().parents[3] / "config" / "models.yaml"
         self.event_bus = event_bus or EventBus()
         self.state = state or AgentState(global_state=GlobalState(last_updated_at=clock.now()))
         self._circadian = circadian or CircadianConfig()
@@ -1244,3 +1253,69 @@ class EchoSeaRuntime:
             timestamp=self._clock.now(),
         )
         return snapshot
+
+    # --- Config Center Read & Hot-Reload ---
+    def get_editable_config(self) -> dict[str, Any]:
+        """Return secret-free editable configuration snapshot from models.yaml."""
+        return read_editable_config(
+            self._models_yaml_path,
+            fallback_surf_feeds=self._surf_feeds,
+        )
+
+    def apply_editable_config(self, patch_data: dict[str, Any]) -> dict[str, Any]:
+        """Validate, atomically write models.yaml, hot-reload runtime components, and broadcast state."""
+        updated = write_editable_config(
+            self._models_yaml_path,
+            patch_data,
+            fallback_surf_feeds=self._surf_feeds,
+        )
+
+        # 1. Reload LLM router config (models, fallback, temperature, max_tokens, extra_body)
+        if self._router is not None and hasattr(self._router, "reload"):
+            self._router.reload()
+
+        # 2. Refresh persona across subconscious & speaker
+        persona = updated["persona"]
+        if hasattr(self._subconscious, "update_persona"):
+            self._subconscious.update_persona(
+                persona_name=persona["name"],
+                self_aliases=persona["self_aliases"],
+                persona_anchors=persona["anchors"],
+            )
+        if hasattr(self._speaker, "update_persona"):
+            self._speaker.update_persona(
+                persona_name=persona["name"],
+                self_aliases=persona["self_aliases"],
+            )
+
+        # 3. Refresh TTS voice_mode, proactive bubble thresholds, and surf RSS feeds
+        behavior = updated["behavior"]
+        if self._tts is not None and hasattr(self._tts, "voice_mode"):
+            setattr(self._tts, "voice_mode", behavior["voice_mode"])
+
+        self.proactive_bubble_enabled = bool(behavior["proactive_bubble_enabled"])
+        self._proactive_min_energy = float(behavior["proactive_min_energy"])
+        self._proactive_min_battery = float(behavior["proactive_min_battery"])
+        self._proactive_min_idle_minutes = float(behavior["proactive_min_idle_minutes"])
+        self._proactive_cold_cooldown_hours = float(behavior["proactive_cold_cooldown_hours"])
+
+        new_feeds = {item["name"]: item["url"] for item in behavior.get("surf_feeds", [])}
+        self._surf_feeds = new_feeds
+        if self._world_sense is not None:
+            web_client = getattr(self._world_sense, "_web", None)
+            if web_client is not None and hasattr(web_client, "update_feeds"):
+                web_client.update_feeds(new_feeds)
+
+        # 4. Notify connected console clients via SSE state event
+        snapshot = self.runtime_status()
+        self.event_bus.publish(
+            kind="state",
+            payload={
+                "proactive_bubble_enabled": snapshot["proactive_bubble_enabled"],
+                "surf_feeds": snapshot["surf_feeds"],
+                "global_energy": snapshot["global_energy"],
+                "config_updated": True,
+            },
+            timestamp=self._clock.now(),
+        )
+        return updated

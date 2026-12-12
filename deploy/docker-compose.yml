@@ -15,7 +15,7 @@ services:
     ports:
       - "127.0.0.1:8093:8093"
     volumes:
-      - ../config:/app/config:ro
+      - ../config:/app/config:rw
       - ../data/stickers:/app/data/stickers
     networks:
       - companion_net

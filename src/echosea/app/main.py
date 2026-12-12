@@ -141,6 +141,7 @@ async def run_daemon(cfg: RuntimeConfig | None = None) -> None:
         guard=guard,
         redis_cache=redis_cache,
         router=router,
+        models_yaml_path=config.models_yaml_path,
         feedback_delay_seconds=config.feedback_delay_seconds,
         surf_interval_seconds=config.surf_interval_seconds,
         surf_feeds=config.surf_feeds,

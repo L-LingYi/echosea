@@ -79,6 +79,10 @@ class LiveWebSense:
         self._feed_urls = feed_urls or {}
         self._search_timeout = search_timeout
 
+    def update_feeds(self, feed_urls: dict[str, str]) -> None:
+        """Hot-update RSS/Atom feed list."""
+        self._feed_urls = dict(feed_urls)
+
     async def search(self, query: str, *, limit: int = 3) -> list[WebSearchItem]:
         cleaned = query.strip()
         if not cleaned:

@@ -71,6 +71,18 @@ class SubconsciousStream:
         self._self_aliases = list(self_aliases) if self_aliases is not None else ["小呆呆", "呆呆"]
         self._persona_anchors = list(persona_anchors or [])
 
+    def update_persona(
+        self,
+        *,
+        persona_name: str,
+        self_aliases: list[str],
+        persona_anchors: list[str],
+    ) -> None:
+        """Hot-update persona identity fields without restarting."""
+        self._persona_name = persona_name
+        self._self_aliases = list(self_aliases)
+        self._persona_anchors = list(persona_anchors)
+
     async def process(
         self,
         batch: SensoryBatch,

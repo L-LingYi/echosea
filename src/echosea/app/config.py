@@ -7,6 +7,8 @@ from typing import Any
 
 import yaml
 
+from echosea.app.config_store import parse_surf_feeds_from_raw
+
 
 def _env_bool(name: str, default: bool) -> bool:
     raw = os.getenv(name)
@@ -136,7 +138,13 @@ class RuntimeConfig:
             log_level=os.getenv("ECHOSEA_LOG_LEVEL", "INFO").strip().upper(),
             feedback_delay_seconds=float(os.getenv("ECHOSEA_FEEDBACK_DELAY_SECONDS", "240")),
             surf_interval_seconds=float(os.getenv("ECHOSEA_SURF_INTERVAL_SECONDS", "2700")),
-            surf_feeds=_parse_feed_urls(os.getenv("ECHOSEA_SURF_FEEDS", "")),
+            surf_feeds={
+                item["name"]: item["url"]
+                for item in parse_surf_feeds_from_raw(
+                    raw,
+                    fallback_surf_feeds=_parse_feed_urls(os.getenv("ECHOSEA_SURF_FEEDS", "")),
+                )
+            },
             persona_name=persona_name,
             self_aliases=self_aliases,
             persona_anchors=persona_anchors,

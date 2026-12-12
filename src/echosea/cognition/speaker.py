@@ -204,6 +204,22 @@ class SpeakerEngine:
             intimacy=1.0,
         )
 
+    def update_persona(
+        self,
+        *,
+        persona_name: str,
+        self_aliases: list[str],
+    ) -> None:
+        """Hot-update speaker self identity snapshot."""
+        aliases = [a for a in self_aliases if a != persona_name]
+        self._bot_snapshot = IdentitySnapshot(
+            canonical_id="bot-daidai",
+            display_name=persona_name,
+            primary_alias=persona_name,
+            known_aliases=aliases,
+            intimacy=1.0,
+        )
+
     async def _default_pause(self, bubble: str) -> None:
         await asyncio.sleep(min(1.8, 0.35 + len(bubble) * 0.04))
 

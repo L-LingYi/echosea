@@ -52,6 +52,10 @@ class OpenAICompatRouter:
     ) -> None:
         self._on_usage = hook
 
+    @property
+    def config_path(self) -> Path:
+        return self._config_path
+
     def reload(self) -> None:
         """Hot-reload models.yaml without restarting the cognitive loop."""
         self._cfg = yaml.safe_load(self._config_path.read_text(encoding="utf-8"))
@@ -90,9 +94,15 @@ class OpenAICompatRouter:
         extra_body = ch_cfg.get("extra_body") if isinstance(ch_cfg.get("extra_body"), dict) else {}
         cfg_max_tokens = ch_cfg.get("max_tokens")
         effective_max_tokens = (
-            max(request.max_tokens, int(cfg_max_tokens))
+            int(cfg_max_tokens)
             if cfg_max_tokens is not None
             else request.max_tokens
+        )
+        cfg_temp = ch_cfg.get("temperature")
+        effective_temp = (
+            float(cfg_temp)
+            if cfg_temp is not None
+            else request.temperature
         )
 
         timeout = float(ch_cfg.get("timeout_seconds", 30.0))
@@ -111,6 +121,7 @@ class OpenAICompatRouter:
                     model=model_name,
                     request=request,
                     max_tokens=effective_max_tokens,
+                    temperature=effective_temp,
                     timeout=timeout,
                     extra_headers=extra_headers,
                     extra_body=extra_body,
@@ -133,6 +144,7 @@ class OpenAICompatRouter:
         model: str,
         request: LLMRequest,
         max_tokens: int,
+        temperature: float,
         timeout: float,
         extra_headers: dict[str, str],
         extra_body: dict[str, Any] | None = None,
@@ -145,7 +157,7 @@ class OpenAICompatRouter:
                 {"role": "user", "content": request.user_prompt},
             ],
             "max_tokens": max_tokens,
-            "temperature": request.temperature,
+            "temperature": temperature,
         }
         if request.expect_json:
             payload["response_format"] = {"type": "json_object"}
