@@ -37,9 +37,9 @@ channels:
     timeout_seconds: 30.0
     temperature: 0.4
     max_tokens: 2048                   # 防思考模型耗尽额度截断 JSON（不改变短句约束）
-    # 如通道支持关闭思考，可取消注释以压低延迟：
-    # extra_body:
-    #   enable_thinking: false
+    # OpenCode Go reasoning_effort=none
+    extra_body:
+      reasoning_effort: "none"
 
   main:
     provider: "openai_compat"
