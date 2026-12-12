@@ -46,6 +46,7 @@ _WRAP_QUOTE_PAIRS: tuple[tuple[str, str], ...] = (
 @dataclass
 class SpeakResult:
     sent_bubbles: list[str] = field(default_factory=list)
+    planned_bubbles: list[str] = field(default_factory=list)
     used_meme_ids: list[str] = field(default_factory=list)
     interrupted: bool = False
     dropped_by_barge_in: list[str] = field(default_factory=list)
@@ -53,6 +54,7 @@ class SpeakResult:
     constraints: HardConstraints | None = None
     feedback_record: UtteranceFeedback | None = None
     raw_text: str = ""
+    voice_mode_active: bool = False
 
 
 def _strip_code_fence(text: str) -> str:
@@ -231,6 +233,8 @@ class SpeakerEngine:
         formatted_context: str,
         state: AgentState,
         recent_bot_bubbles: list[str] | None = None,
+        voice_mode_active: bool = False,
+        defer_send: bool = False,
     ) -> SpeakResult:
         now = self._clock.now()
         ch_state = state.get_channel(batch.channel_id, now)
@@ -269,9 +273,20 @@ class SpeakerEngine:
                 + dedup_lines
             )
 
+        voice_block = ""
+        if voice_mode_active:
+            tone_hint = f"\n参考语气：{thought.voice_tone.strip()}" if getattr(thought, "voice_tone", "").strip() else ""
+            voice_block = (
+                "\n\n[本轮输出方式：语音点缀]\n"
+                "本轮你将直接发一条简短口语语音（不会再重复发文字气泡），请直接说出 1 句 5~45 字的自然口语，"
+                "不要写“明天再发语音”“懒得发语音”之类的矛盾话，也不要夹带颜文字、Emoji 或链接。"
+                f"{tone_hint}"
+            )
+
         user_prompt = (
             f"[此刻内心独白（仅作潜台词，严禁照抄句式或原词复述）]\n"
             f"{thought.monologue}"
+            f"{voice_block}"
             f"{anti_repeat_block}"
             f"{hl_block}\n\n"
             f"{formatted_context}"
@@ -288,21 +303,67 @@ class SpeakerEngine:
             )
         )
         raw_bubbles, meme_ids = parse_plain_text_bubbles(
-            resp.text, resp.parsed_json, max_bubbles=3
+            resp.text, resp.parsed_json, max_bubbles=1 if voice_mode_active else 3
         )
         report = enforce_bubble_constraints(raw_bubbles, constraints)
+        planned = list(report.bubbles[:1] if voice_mode_active else report.bubbles)
 
+        if defer_send:
+            return SpeakResult(
+                sent_bubbles=[],
+                planned_bubbles=planned,
+                used_meme_ids=meme_ids,
+                interrupted=False,
+                dropped_by_barge_in=[],
+                filter_report=report,
+                constraints=constraints,
+                feedback_record=None,
+                raw_text=resp.text,
+                voice_mode_active=voice_mode_active,
+            )
+
+        sent, interrupted, dropped_barge, feedback = await self.deliver_text_bubbles(
+            batch=batch,
+            thought=thought,
+            state=state,
+            bubbles=planned,
+            meme_ids=meme_ids,
+        )
+
+        return SpeakResult(
+            sent_bubbles=sent,
+            planned_bubbles=planned,
+            used_meme_ids=meme_ids,
+            interrupted=interrupted,
+            dropped_by_barge_in=dropped_barge,
+            filter_report=report,
+            constraints=constraints,
+            feedback_record=feedback,
+            raw_text=resp.text,
+            voice_mode_active=voice_mode_active,
+        )
+
+    async def deliver_text_bubbles(
+        self,
+        *,
+        batch: SensoryBatch,
+        thought: SubconsciousThought,
+        state: AgentState,
+        bubbles: list[str],
+        meme_ids: list[str] | None = None,
+    ) -> tuple[list[str], bool, list[str], UtteranceFeedback | None]:
+        """Send text bubbles with typing pause and barge-in, then commit state & feedback."""
         sent: list[str] = []
         dropped_barge: list[str] = []
         interrupted = False
         reply_id = thought.reply_target_id or None
 
-        for idx, text in enumerate(report.bubbles):
+        for idx, text in enumerate(bubbles):
             if idx > 0:
                 await self._typing_pause(text)
             if self._buffer.current_epoch(batch.channel_id) != batch.epoch:
                 interrupted = True
-                dropped_barge = report.bubbles[idx:]
+                dropped_barge = bubbles[idx:]
                 break
             await self._gateway.send_bubble(
                 OutgoingBubble(
@@ -312,6 +373,29 @@ class SpeakerEngine:
                 )
             )
             sent.append(text)
+
+        feedback = await self.commit_utterance(
+            batch=batch,
+            thought=thought,
+            state=state,
+            sent_bubbles=sent,
+            meme_ids=meme_ids or [],
+        )
+        return sent, interrupted, dropped_barge, feedback
+
+    async def commit_utterance(
+        self,
+        *,
+        batch: SensoryBatch,
+        thought: SubconsciousThought,
+        state: AgentState,
+        sent_bubbles: list[str],
+        meme_ids: list[str] | None = None,
+    ) -> UtteranceFeedback | None:
+        """Record bot utterances (text or voice) into buffer, state, and pending feedback."""
+        if not sent_bubbles:
+            return None
+        for text in sent_bubbles:
             self._buffer.record_bot_utterance(
                 UnifiedEvent(
                     event_id=f"bot-{uuid.uuid4().hex[:8]}",
@@ -324,36 +408,24 @@ class SpeakerEngine:
                     text=text,
                 )
             )
-
-        feedback: UtteranceFeedback | None = None
-        if sent:
-            now_after = self._clock.now()
-            state.global_state.spend_energy(1.5)
-            ch_state.apply_interaction(battery_delta=-2.0, urge_delta=-18.0, now=now_after)
-            ch_state.mark_active_thread(now_after, window_seconds=180)
-            feedback = UtteranceFeedback(
-                utterance_id=f"utt-{uuid.uuid4().hex[:8]}",
-                channel_id=batch.channel_id,
-                bot_bubbles=sent,
-                used_meme_ids=meme_ids,
-                inner_monologue=thought.monologue,
-                state_snapshot={
-                    "energy": state.global_state.energy,
-                    "mood": ch_state.mood,
-                    "social_battery": ch_state.social_battery,
-                },
-                outcome=FeedbackOutcome.PENDING,
-                created_at=now_after,
-            )
-            await self._storage.save_feedback(feedback)
-
-        return SpeakResult(
-            sent_bubbles=sent,
-            used_meme_ids=meme_ids,
-            interrupted=interrupted,
-            dropped_by_barge_in=dropped_barge,
-            filter_report=report,
-            constraints=constraints,
-            feedback_record=feedback,
-            raw_text=resp.text,
+        now_after = self._clock.now()
+        ch_state = state.get_channel(batch.channel_id, now_after)
+        state.global_state.spend_energy(1.5)
+        ch_state.apply_interaction(battery_delta=-2.0, urge_delta=-18.0, now=now_after)
+        ch_state.mark_active_thread(now_after, window_seconds=180)
+        feedback = UtteranceFeedback(
+            utterance_id=f"utt-{uuid.uuid4().hex[:8]}",
+            channel_id=batch.channel_id,
+            bot_bubbles=list(sent_bubbles),
+            used_meme_ids=list(meme_ids or []),
+            inner_monologue=thought.monologue,
+            state_snapshot={
+                "energy": state.global_state.energy,
+                "mood": ch_state.mood,
+                "social_battery": ch_state.social_battery,
+            },
+            outcome=FeedbackOutcome.PENDING,
+            created_at=now_after,
         )
+        await self._storage.save_feedback(feedback)
+        return feedback

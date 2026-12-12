@@ -252,17 +252,16 @@ async def test_runtime_wires_poke_friend_sticker_reaction_speak_voice_and_feedba
         )
         await asyncio.sleep(0.08)
 
-        # Native quote on first bubble
+        # Accent voice sent via record segment WITHOUT duplicating text bubble
         assert any(
+            a == "send_group_msg" and p["message"][0]["type"] == "record"
+            for a, p in rpc_calls
+        )
+        assert not any(
             a == "send_group_msg"
             and len(p["message"]) >= 2
             and p["message"][0]["type"] == "reply"
             and p["message"][0]["data"]["id"] == "msg-4"
-            for a, p in rpc_calls
-        )
-        # Accent voice sent via record segment
-        assert any(
-            a == "send_group_msg" and p["message"][0]["type"] == "record"
             for a, p in rpc_calls
         )
         assert tts.total_chars > 0

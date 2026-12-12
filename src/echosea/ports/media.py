@@ -26,7 +26,9 @@ class VisionResult(BaseModel):
 
 
 class TTSPort(Protocol):
-    async def synthesize(self, text: str) -> TTSResult: ...
+    async def synthesize(
+        self, text: str, *, tone: str = "", speech_rate: int = 0
+    ) -> TTSResult: ...
 
 
 class STTPort(Protocol):

@@ -1,6 +1,7 @@
 """Resident asyncio cognitive runtime wiring SnowLuma, cognition loop, stickers, feedback, surf, dream, proactive bubble, and EventBus."""
 
 import asyncio
+import inspect
 import logging
 import re
 import urllib.request
@@ -26,6 +27,7 @@ from echosea.domain.memory import FeedbackOutcome, UtteranceFeedback, WorldConte
 from echosea.domain.state import AgentState, CircadianConfig, GlobalState
 from echosea.infra.adapters.qq_guard import QQGuard
 from echosea.infra.adapters.sticker_repo import MAX_STICKER_BYTES, StickerRepo
+from echosea.infra.media_clients import sanitize_for_tts
 from echosea.ports.clock import Clock
 from echosea.ports.gateway import GatewayPort
 from echosea.ports.media import TTSPort
@@ -663,6 +665,13 @@ class EchoSeaRuntime:
                 turn_payload["degraded_from"] = "send_sticker"
 
             # intent == "speak" (or degraded from send_sticker)
+            tts_mode = str(getattr(self._tts, "voice_mode", "accent_only") or "accent_only").strip().lower()
+            voice_mode_active = bool(
+                thought.voice_accent
+                and self._tts is not None
+                and tts_mode != "off"
+                and self._gateway.capabilities.can_send_voice
+            )
             try:
                 res = await self._speaker.speak(
                     batch=batch,
@@ -670,11 +679,53 @@ class EchoSeaRuntime:
                     formatted_context=ctx,
                     state=self.state,
                     recent_bot_bubbles=self.get_recent_bot_bubbles(now),
+                    voice_mode_active=voice_mode_active,
+                    defer_send=voice_mode_active,
                 )
             except Exception as exc:
                 logger.exception("Channel %s speaker failed: %s", channel_id, exc)
                 self._publish_runtime_error(stage="main", exc=exc, channel_id=channel_id)
                 return "error"
+
+            voice_sent = False
+            if voice_mode_active and res.planned_bubbles:
+                candidate = sanitize_for_tts(res.planned_bubbles[0])[:60].strip()
+                speech_rate = 0
+                if self.state.global_state.energy < 35.0:
+                    speech_rate = -8
+                elif ch_state.mood > 0.45 or ch_state.urge > 60.0:
+                    speech_rate = 6
+                if candidate:
+                    voice_sent = await self._try_send_voice_accent(
+                        channel_id,
+                        candidate,
+                        tone=getattr(thought, "voice_tone", ""),
+                        speech_rate=speech_rate,
+                    )
+                if voice_sent:
+                    # Voice succeeded -> do NOT send duplicate text bubble
+                    res.sent_bubbles = [candidate]
+                    res.feedback_record = await self._speaker.commit_utterance(
+                        batch=batch,
+                        thought=thought,
+                        state=self.state,
+                        sent_bubbles=res.sent_bubbles,
+                        meme_ids=res.used_meme_ids,
+                    )
+                else:
+                    # Voice failed or sanitized empty -> gracefully fall back to text bubble
+                    sent, interrupted, dropped, fb = await self._speaker.deliver_text_bubbles(
+                        batch=batch,
+                        thought=thought,
+                        state=self.state,
+                        bubbles=res.planned_bubbles,
+                        meme_ids=res.used_meme_ids,
+                    )
+                    res.sent_bubbles = sent
+                    res.interrupted = interrupted
+                    res.dropped_by_barge_in = dropped
+                    res.feedback_record = fb
+
             if not res.sent_bubbles and not res.interrupted:
                 logger.warning(
                     "[发言截断/空响应] 频道=%s | 意图=%s 但未产出有效气泡 | raw_tail=%r",
@@ -684,20 +735,12 @@ class EchoSeaRuntime:
                 )
             else:
                 logger.info(
-                    "[发言] 频道=%s | 气泡=%s | 打断=%s",
+                    "[发言] 频道=%s | 语音=%s | 气泡=%s | 打断=%s",
                     channel_id,
+                    voice_sent,
                     res.sent_bubbles,
                     res.interrupted,
                 )
-
-            voice_sent = False
-            if (
-                res.sent_bubbles
-                and thought.voice_accent
-                and self._tts is not None
-                and self._gateway.capabilities.can_send_voice
-            ):
-                voice_sent = await self._try_send_voice_accent(channel_id, res.sent_bubbles[0])
 
             if res.sent_bubbles:
                 self.record_bot_bubbles(res.sent_bubbles, self._clock.now())
@@ -732,14 +775,39 @@ class EchoSeaRuntime:
         logger.info("[轻互动] 频道=%s | 甩表情包=%s (%s)", channel_id, chosen.sticker_id, chosen.emotion_tags)
         return chosen.sticker_id
 
-    async def _try_send_voice_accent(self, channel_id: str, text: str) -> bool:
+    async def _try_send_voice_accent(
+        self,
+        channel_id: str,
+        text: str,
+        *,
+        tone: str = "",
+        speech_rate: int = 0,
+    ) -> bool:
         if self._tts is None or not hasattr(self._gateway, "send_voice"):
             return False
+        tts_mode = str(getattr(self._tts, "voice_mode", "accent_only") or "accent_only").strip().lower()
+        if tts_mode == "off":
+            return False
+        cleaned = sanitize_for_tts(text)[:60].strip()
+        if not cleaned:
+            return False
         try:
-            tts_res = await self._tts.synthesize(text)
+            sig = inspect.signature(self._tts.synthesize)
+            kwargs: dict[str, Any] = {}
+            if "tone" in sig.parameters:
+                kwargs["tone"] = tone
+            if "speech_rate" in sig.parameters:
+                kwargs["speech_rate"] = speech_rate
+            tts_res = await self._tts.synthesize(cleaned, **kwargs)
             if tts_res.audio_bytes:
                 await self._gateway.send_voice(channel_id, tts_res.audio_bytes)
-                logger.info("[语音点缀] 频道=%s | 字数=%d", channel_id, tts_res.char_count)
+                logger.info(
+                    "[语音点缀] 频道=%s | 字数=%d | 语速=%d | 语气=%r",
+                    channel_id,
+                    tts_res.char_count,
+                    speech_rate,
+                    tone[:24] if tone else "",
+                )
                 return True
         except Exception as exc:
             logger.warning("Voice accent synthesis/send failed: %s", exc)

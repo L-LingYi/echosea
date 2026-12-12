@@ -16,6 +16,46 @@ _UA = (
     "+https://developers.google.com/crawling/docs/crawlers-fetchers/google-agent)"
 )
 _SENTENCE_RE = re.compile(r"(?<=[。！？!?\n])")
+_URL_RE = re.compile(r"(?:https?://\S+|www\.\S+)", re.IGNORECASE)
+_MD_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]+\)")
+_MD_SYNTAX_RE = re.compile(r"[*_~`#>]+")
+_EMOJI_RE = re.compile(
+    "[\U0001F300-\U0001FAFF\U00002600-\U000027BF\U0000FE0F\U0000200D\U0001F1E6-\U0001F1FF]+"
+)
+_KAOMOJI_PAREN_RE = re.compile(
+    r"[（(][^()（）\u4e00-\u9fffA-Za-z0-9]{2,}[)）]"
+)
+_KAOMOJI_INLINE_RE = re.compile(
+    r"(?:>_<|T_T|=_=|\^[_oO\-\.]\^|QAQ|qwq|QwQ|orz|OTZ|XD|:D|:-?\)|:-?\()",
+    re.IGNORECASE,
+)
+_KAOMOJI_SYMBOLS_RE = re.compile(r"[\u2500-\u257F\u25A0-\u25FF°▽ωдД∀◡﹏ಥ╯︵┻━]+")
+_REPEAT_PUNCT_RE = re.compile(r"([~～!！?？。.,，…·\-])\1{1,}")
+_HAS_SPEAKABLE_RE = re.compile(r"[\u4e00-\u9fffA-Za-z0-9]")
+
+
+def sanitize_for_tts(text: str) -> str:
+    """Clean chat text for natural TTS: strip URLs, Markdown, Emoji, kaomoji, and noisy punctuation."""
+    s = (text or "").strip()
+    if not s:
+        return ""
+    s = _MD_LINK_RE.sub(r"\1", s)
+    s = _URL_RE.sub("", s)
+    s = _EMOJI_RE.sub("", s)
+    s = _KAOMOJI_PAREN_RE.sub("", s)
+    s = _KAOMOJI_INLINE_RE.sub("", s)
+    s = _KAOMOJI_SYMBOLS_RE.sub("", s)
+    s = _MD_SYNTAX_RE.sub("", s)
+    # Turn multi-newlines into a natural spoken pause
+    s = re.sub(r"\s*\n+\s*", "，", s)
+    # Normalize repeated weird punctuation
+    s = _REPEAT_PUNCT_RE.sub(r"\1", s)
+    s = re.sub(r"[~～]+", "，", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    s = s.strip("，,、;；:：~～-—· ")
+    if not _HAS_SPEAKABLE_RE.search(s):
+        return ""
+    return s
 
 
 def split_tts_segments(text: str, *, max_chars: int = 120) -> list[str]:
@@ -69,14 +109,30 @@ class DoubaoSeedICLTTS:
         self._timeout = timeout
         self.total_chars: int = 0  # Usage tracking in chars only (never dollars)
 
-    async def synthesize(self, text: str) -> TTSResult:
-        segments = split_tts_segments(text, max_chars=120)
+    async def synthesize(
+        self, text: str, *, tone: str = "", speech_rate: int = 0
+    ) -> TTSResult:
+        cleaned = sanitize_for_tts(text)
+        if not cleaned:
+            return TTSResult(audio_bytes=b"", char_count=0, segments=0)
+
+        segments = split_tts_segments(cleaned, max_chars=120)
         if not segments:
             return TTSResult(audio_bytes=b"", char_count=0, segments=0)
 
+        clamped_rate = max(-50, min(100, int(speech_rate)))
+        clean_tone = (tone or "").strip()
+
         chunks: list[bytes] = []
-        for seg in segments:
-            audio = await asyncio.to_thread(self._call_segment, seg)
+        for idx, seg in enumerate(segments):
+            # context_texts only applies to the first sentence of a request
+            seg_tone = clean_tone if idx == 0 else ""
+            audio = await asyncio.to_thread(
+                self._call_segment,
+                seg,
+                tone=seg_tone,
+                speech_rate=clamped_rate,
+            )
             chunks.append(audio)
 
         chars = sum(len(s) for s in segments)
@@ -88,7 +144,9 @@ class DoubaoSeedICLTTS:
             segments=len(segments),
         )
 
-    def _call_segment(self, text: str) -> bytes:
+    def _call_segment(
+        self, text: str, *, tone: str = "", speech_rate: int = 0
+    ) -> bytes:
         api_key = (os.getenv("DOUBAO_TTS_API_KEY", "") or os.getenv("DOUBAO_TTS_TOKEN", "")).strip()
         voice_type = os.getenv("DOUBAO_TTS_VOICE_TYPE", "").strip()
         app_id = os.getenv("DOUBAO_TTS_APP_ID", "").strip()
@@ -96,7 +154,14 @@ class DoubaoSeedICLTTS:
         if "/api/v3/tts/" in self._endpoint:
             if not (api_key and voice_type):
                 raise RuntimeError("Missing DOUBAO_TTS_API_KEY (or DOUBAO_TTS_TOKEN) / DOUBAO_TTS_VOICE_TYPE")
-            return self._call_v3_unidirectional(text, api_key=api_key, speaker=voice_type, app_id=app_id)
+            return self._call_v3_unidirectional(
+                text,
+                api_key=api_key,
+                speaker=voice_type,
+                app_id=app_id,
+                tone=tone,
+                speech_rate=speech_rate,
+            )
 
         if not (app_id and api_key and voice_type):
             raise RuntimeError("Missing DOUBAO_TTS_APP_ID / DOUBAO_TTS_TOKEN / DOUBAO_TTS_VOICE_TYPE")
@@ -123,7 +188,14 @@ class DoubaoSeedICLTTS:
         return base64.b64decode(body["data"])
 
     def _call_v3_unidirectional(
-        self, text: str, *, api_key: str, speaker: str, app_id: str = ""
+        self,
+        text: str,
+        *,
+        api_key: str,
+        speaker: str,
+        app_id: str = "",
+        tone: str = "",
+        speech_rate: int = 0,
     ) -> bytes:
         headers: dict[str, str] = {
             "Content-Type": "application/json",
@@ -144,11 +216,14 @@ class DoubaoSeedICLTTS:
                 "format": "mp3",
                 "sample_rate": 24000,
                 "loudness_rate": 0,
-                "speech_rate": 0,
+                "speech_rate": int(speech_rate),
             },
         }
         if self._resource_id == "seed-icl-2.0" or speaker.startswith("S_"):
-            req_params["additions"] = json.dumps({"model_type": 4}, ensure_ascii=False)
+            additions: dict[str, Any] = {"model_type": 4}
+            if tone.strip():
+                additions["context_texts"] = [tone.strip()]
+            req_params["additions"] = json.dumps(additions, ensure_ascii=False)
 
         payload = {"user": {"uid": "echosea-v3"}, "req_params": req_params}
         req = urllib.request.Request(

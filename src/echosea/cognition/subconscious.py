@@ -23,6 +23,7 @@ class SubconsciousThought(BaseModel):
     sticker_tag: str = ""
     poke_target_id: str = ""
     voice_accent: bool = False
+    voice_tone: str = ""
     curiosity_query: str = ""
     reply_target_id: str = ""
     reason: str = ""
