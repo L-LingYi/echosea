@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import re
 import urllib.request
 import uuid
 from collections import deque
@@ -42,6 +43,33 @@ _STICKER_EMOJI_MAP: list[tuple[tuple[str, ...], str]] = [
     (("赞", "牛", "强", "厉害", "好耶", "棒"), "76"),
     (("喜欢", "爱", "比心", "开心", "暖"), "66"),
 ]
+
+
+_SECRET_RE = re.compile(r"(Bearer\s+[A-Za-z0-9._\-]+|oc_sk_[A-Za-z0-9_\-]+|sk-[A-Za-z0-9_\-]+)", re.IGNORECASE)
+_HTTP_CODE_RE = re.compile(r"\b(401|403|404|408|429|500|502|503|504)\b")
+
+
+def _summarize_runtime_error(exc: Exception) -> tuple[str, int | None]:
+    raw = _SECRET_RE.sub("[REDACTED]", str(exc) or type(exc).__name__)
+    code_match = _HTTP_CODE_RE.search(raw)
+    status_code = int(code_match.group(1)) if code_match else None
+    low = raw.lower()
+    if status_code == 401 or "unauthorized" in low or "invalid api key" in low:
+        prefix = "模型鉴权失败 (401)：请检查 API Key 是否过期或无效"
+    elif status_code == 403 or "forbidden" in low:
+        prefix = "模型访问被拒绝 (403)：请检查账号权限或请求头"
+    elif status_code == 429 or "rate limit" in low or "too many requests" in low:
+        prefix = "模型触发限流 (429)：当前额度或频率受限，稍后自动恢复"
+    elif "timed out" in low or "timeout" in low or isinstance(exc, TimeoutError):
+        prefix = "模型请求超时：上游响应过慢"
+    elif status_code and status_code >= 500:
+        prefix = f"上游模型服务异常 ({status_code})"
+    else:
+        prefix = f"认知回合异常 ({type(exc).__name__})"
+    detail = raw.strip().replace("\n", " ")
+    if len(detail) > 160:
+        detail = detail[:157] + "..."
+    return f"{prefix} · {detail}" if detail else prefix, status_code
 
 
 def _semantic_emoji_for_sticker(tag: str, monologue: str) -> str:
@@ -304,6 +332,26 @@ class EchoSeaRuntime:
 
         self._debounce_tasks[channel_id] = self._spawn(_delayed())
 
+    def _publish_runtime_error(
+        self,
+        *,
+        stage: str,
+        exc: Exception,
+        channel_id: str = "",
+    ) -> None:
+        summary, status_code = _summarize_runtime_error(exc)
+        self.event_bus.publish(
+            kind="error",
+            channel_id=channel_id,
+            timestamp=self._clock.now(),
+            payload={
+                "stage": stage,
+                "error_type": type(exc).__name__,
+                "status_code": status_code,
+                "message": summary,
+            },
+        )
+
     # --- Core Cognitive Turn ---
     async def process_channel_now(self, channel_id: str) -> str:
         """Drain pending batch for channel_id and execute full subconscious -> action cycle."""
@@ -318,7 +366,12 @@ class EchoSeaRuntime:
             ch_state = self.state.get_channel(channel_id, now)
             ch_state.drift_to(now)
 
-            thought, ctx = await self._subconscious.process(batch, self.state)
+            try:
+                thought, ctx = await self._subconscious.process(batch, self.state)
+            except Exception as exc:
+                logger.exception("Channel %s subconscious failed: %s", channel_id, exc)
+                self._publish_runtime_error(stage="subconscious", exc=exc, channel_id=channel_id)
+                return "error"
             logger.info(
                 "[潜意识] 频道=%s | 独白=%r | 意图=%s | 理由=%s",
                 channel_id,
@@ -429,12 +482,17 @@ class EchoSeaRuntime:
                 turn_payload["degraded_from"] = "send_sticker"
 
             # intent == "speak" (or degraded from send_sticker)
-            res = await self._speaker.speak(
-                batch=batch,
-                thought=thought,
-                formatted_context=ctx,
-                state=self.state,
-            )
+            try:
+                res = await self._speaker.speak(
+                    batch=batch,
+                    thought=thought,
+                    formatted_context=ctx,
+                    state=self.state,
+                )
+            except Exception as exc:
+                logger.exception("Channel %s speaker failed: %s", channel_id, exc)
+                self._publish_runtime_error(stage="main", exc=exc, channel_id=channel_id)
+                return "error"
             if not res.sent_bubbles and not res.interrupted:
                 logger.warning(
                     "[发言截断/空响应] 频道=%s | 意图=%s 但未产出有效气泡 | raw_tail=%r",
@@ -764,6 +822,7 @@ class EchoSeaRuntime:
             return items
         except Exception as exc:
             logger.warning("Idle surf error: %s", exc)
+            self._publish_runtime_error(stage="surf", exc=exc, channel_id=target_ch)
             return []
 
     async def _dream_loop(self) -> None:
@@ -794,6 +853,7 @@ class EchoSeaRuntime:
                         evs.clear()
                     except Exception as exc:
                         logger.warning("Dream consolidation failed for %s: %s", cid, exc)
+                        self._publish_runtime_error(stage="dream", exc=exc, channel_id=cid)
 
     # --- Health, Console Snapshot & Live Controls ---
     def health_snapshot(self) -> dict[str, Any]:

@@ -11,7 +11,7 @@ from pydantic import BaseModel, Field
 DEFAULT_HISTORY_LIMIT = 100
 SUBSCRIBER_QUEUE_MAXSIZE = 64
 
-EventKind = Literal["turn", "feedback", "state", "surf", "sticker"]
+EventKind = Literal["turn", "feedback", "state", "surf", "sticker", "error"]
 
 
 class ConsoleEvent(BaseModel):
@@ -91,6 +91,16 @@ class EventBus:
                 return items[idx + 1 :]
         return items
 
+    def register_queue(self) -> asyncio.Queue[ConsoleEvent]:
+        """Register a dedicated subscriber queue for long-lived SSE streaming."""
+        queue: asyncio.Queue[ConsoleEvent] = asyncio.Queue(maxsize=SUBSCRIBER_QUEUE_MAXSIZE)
+        self._subscribers.add(queue)
+        return queue
+
+    def unregister_queue(self, queue: asyncio.Queue[ConsoleEvent]) -> None:
+        """Remove a previously registered subscriber queue."""
+        self._subscribers.discard(queue)
+
     def _fanout(self, event: ConsoleEvent) -> None:
         for queue in list(self._subscribers):
             if queue.full():
@@ -104,11 +114,10 @@ class EventBus:
                 pass
 
     async def subscribe(self) -> AsyncIterator[ConsoleEvent]:
-        queue: asyncio.Queue[ConsoleEvent] = asyncio.Queue(maxsize=SUBSCRIBER_QUEUE_MAXSIZE)
-        self._subscribers.add(queue)
+        queue = self.register_queue()
         try:
             while True:
                 event = await queue.get()
                 yield event
         finally:
-            self._subscribers.discard(queue)
+            self.unregister_queue(queue)

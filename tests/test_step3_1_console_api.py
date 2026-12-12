@@ -454,3 +454,117 @@ async def test_console_server_live_socket_and_spa_fallback(tmp_path: Path) -> No
         assert server.bound_port > 0
     finally:
         await server.stop()
+
+
+@pytest.mark.asyncio
+async def test_sse_survives_keepalive_timeout_and_delivers_subsequent_events(tmp_path: Path) -> None:
+    """SSE connection must remain open after keepalive timeout and deliver subsequent events."""
+    import httpx
+
+    runtime, clock, _ = _build_runtime(tmp_path)
+    server = ConsoleServer(
+        runtime=runtime,
+        host="127.0.0.1",
+        port=0,
+        ui_token=TEST_TOKEN,
+        sse_keepalive_seconds=0.05,
+    )
+    await server.start()
+    try:
+        url = f"http://127.0.0.1:{server.bound_port}/api/stream?token={TEST_TOKEN}"
+        got_keepalive = False
+        got_post_keepalive_event = False
+
+        async with httpx.AsyncClient(timeout=5.0) as client:
+            async with client.stream("GET", url) as resp:
+                assert resp.status_code == 200
+                line_iter = resp.aiter_lines()
+
+                # 1. Wait until keepalive comment arrives after > sse_keepalive_seconds of silence
+                async for line in line_iter:
+                    if line.startswith(": keepalive"):
+                        got_keepalive = True
+                        break
+                assert got_keepalive is True
+
+                # 2. Publish a brand new event AFTER keepalive -> MUST arrive on the SAME connection
+                runtime.event_bus.publish(
+                    kind="turn",
+                    channel_id="group:999",
+                    turn_id="turn-after-keepalive",
+                    payload={"monologue": "心跳之后依然在线", "intent": "silent", "bubbles": []},
+                    timestamp=clock.now(),
+                )
+
+                async for line in line_iter:
+                    if "turn-after-keepalive" in line:
+                        got_post_keepalive_event = True
+                        break
+                assert got_post_keepalive_event is True
+    finally:
+        await server.stop()
+
+
+@pytest.mark.asyncio
+async def test_runtime_cognitive_error_publishes_sse_error_event(tmp_path: Path) -> None:
+    """Model failure (e.g. 401 key expired) must emit a sanitized error event to SSE."""
+
+    class _FailingRouter:
+        async def complete(self, _request: LLMRequest) -> LLMResponse:
+            raise RuntimeError("HTTP Error 401: Unauthorized Bearer oc_sk_secret_value_123")
+
+    clock = VirtualClock(datetime(2026, 5, 10, 20, 0, tzinfo=timezone.utc))
+    storage = InMemoryStorage()
+    guard = QQGuard.from_config({"enabled": True, "jitter_seconds": [0.0, 0.0]}, clock=clock)
+
+    async def _fake_rpc(_action: str, _params: dict[str, Any]) -> dict[str, Any]:
+        return {"message_id": 1}
+
+    gateway = SnowLumaAdapter(
+        http_base_url="http://127.0.0.1:3000",
+        clock=clock,
+        guard=guard,
+        rpc_transport=_fake_rpc,
+    )
+    failing_router = _FailingRouter()
+    prompts = PromptLoader(PROMPTS_DIR)
+    buffer = SensoryBuffer()
+    runtime = EchoSeaRuntime(
+        clock=clock,
+        storage=storage,
+        gateway=gateway,
+        identity_resolver=IdentityResolver(storage),
+        sensory_buffer=buffer,
+        subconscious=SubconsciousStream(router=failing_router, storage=storage, clock=clock, prompts=prompts),
+        speaker=SpeakerEngine(router=failing_router, gateway=gateway, storage=storage, sensory_buffer=buffer, clock=clock, prompts=prompts),
+        feedback_observer=FeedbackObserver(router=failing_router, storage=storage, clock=clock, prompts=prompts),
+        guard=guard,
+        event_bus=EventBus(),
+        debounce_override=0.0,
+    )
+    ev = UnifiedEvent(
+        event_id="m-err-1",
+        platform="snowluma",
+        channel_id="group:999",
+        channel_type="group",
+        event_type=EventType.MESSAGE,
+        text="呆呆在吗",
+        timestamp=clock.now(),
+        raw_meta={"platform_user_id": "10001", "display_name": "阿远"},
+    )
+    buffer.push(ev)
+    outcome = await runtime.process_channel_now("group:999")
+    assert outcome == "error"
+
+    err_events = [e for e in runtime.event_bus.history() if e.kind == "error"]
+    assert len(err_events) == 1
+    assert err_events[0].channel_id == "group:999"
+    assert err_events[0].payload["status_code"] == 401
+    assert err_events[0].payload["stage"] == "subconscious"
+    assert "oc_sk_secret" not in err_events[0].payload["message"]
+    assert "[REDACTED]" in err_events[0].payload["message"]
+
+    app = create_console_app(runtime, ui_token=TEST_TOKEN)
+    client = TestClient(app)
+    resp = client.get(f"/api/stream?token={TEST_TOKEN}&replay_only=1")
+    assert "event: error" in resp.text

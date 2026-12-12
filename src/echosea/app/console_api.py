@@ -85,20 +85,20 @@ def create_console_app(
             if replay_only:
                 return
 
-            sub = runtime.event_bus.subscribe()
+            queue = runtime.event_bus.register_queue()
             try:
                 while True:
                     if await request.is_disconnected():
                         break
                     try:
-                        ev = await asyncio.wait_for(sub.__anext__(), timeout=sse_keepalive_seconds)
+                        ev = await asyncio.wait_for(queue.get(), timeout=sse_keepalive_seconds)
                         yield _format_sse(ev.event_id, ev.kind, ev.model_dump(mode="json"))
                     except asyncio.TimeoutError:
                         yield ": keepalive\n\n"
-            except (asyncio.CancelledError, StopAsyncIteration):
+            except asyncio.CancelledError:
                 return
             finally:
-                await sub.aclose()
+                runtime.event_bus.unregister_queue(queue)
 
         return StreamingResponse(
             _gen(),
