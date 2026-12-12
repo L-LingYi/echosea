@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { Loader2, LogOut, Moon, Sun, Waves } from "lucide-react";
+import { Loader2, LogOut, Moon, Settings, Sun, Waves } from "lucide-react";
 import {
   ApiError,
   clearStoredToken,
   fetchProposals,
+  fetchRuntime,
   loadStoredToken,
   saveStoredToken,
   verifyToken,
@@ -11,6 +12,7 @@ import {
 import { AliveAura } from "./components/AliveAura";
 import { BottomDock } from "./components/BottomDock";
 import { LockScreen } from "./components/LockScreen";
+import { SettingsSheet } from "./components/SettingsSheet";
 import { useConsoleStream } from "./hooks/useConsoleStream";
 import { useTheme } from "./hooks/useTheme";
 import { EvolutionPage } from "./pages/EvolutionPage";
@@ -29,6 +31,7 @@ export function App() {
   const [activeTab, setActiveTab] = useState<TabId>("pulse");
   const [selectedChannelId, setSelectedChannelId] = useState<string>("");
   const [pendingProposals, setPendingProposals] = useState<number>(0);
+  const [settingsOpen, setSettingsOpen] = useState<boolean>(false);
 
   const handleUnauthorized = useCallback(() => {
     clearStoredToken();
@@ -173,6 +176,15 @@ export function App() {
         <div className="flex items-center gap-1.5">
           <button
             type="button"
+            onClick={() => setSettingsOpen(true)}
+            aria-label="打开配置中心"
+            title="配置中心"
+            className="glass-pill flex h-11 w-11 items-center justify-center rounded-full border border-black/[0.06] text-zinc-700 transition hover:scale-105 active:scale-95 dark:border-white/[0.08] dark:text-zinc-200"
+          >
+            <Settings className="h-[18px] w-[18px]" />
+          </button>
+          <button
+            type="button"
             onClick={cycleMode}
             aria-label="切换浅色/深色模式"
             className="glass-pill flex h-11 w-11 items-center justify-center rounded-full border border-black/[0.06] text-zinc-700 transition hover:scale-105 active:scale-95 dark:border-white/[0.08] dark:text-zinc-200"
@@ -225,6 +237,18 @@ export function App() {
         activeTab={activeTab}
         onSelect={setActiveTab}
         pendingProposals={pendingProposals}
+      />
+
+      <SettingsSheet
+        open={settingsOpen}
+        token={token}
+        onClose={() => setSettingsOpen(false)}
+        onUnauthorized={handleUnauthorized}
+        onSaved={() => {
+          fetchRuntime(token)
+            .then((rt) => setRuntime(rt))
+            .catch(() => {});
+        }}
       />
     </div>
   );

@@ -1,6 +1,8 @@
 import type {
   CorePersonaProposal,
   DynamicMeme,
+  EditableConfig,
+  EditableConfigPatch,
   EpisodicMemory,
   IdentityProfile,
   RuntimeStatus,
@@ -15,12 +17,14 @@ const TOKEN_STORAGE_KEY = "echosea_ui_token";
 export class ApiError extends Error {
   status: number;
   code: string;
+  detail?: string;
 
-  constructor(status: number, code: string, message?: string) {
-    super(message || code);
+  constructor(status: number, code: string, message?: string, detail?: string) {
+    super(detail || message || code);
     this.name = "ApiError";
     this.status = status;
     this.code = code;
+    this.detail = detail;
   }
 }
 
@@ -69,13 +73,15 @@ async function requestJson<T>(
 
   if (!res.ok) {
     let code = `http_${res.status}`;
+    let detail: string | undefined;
     try {
-      const errBody = (await res.json()) as { error?: string };
+      const errBody = (await res.json()) as { error?: string; detail?: string };
       if (errBody?.error) code = errBody.error;
+      if (errBody?.detail) detail = errBody.detail;
     } catch {
       // Non-JSON error body
     }
-    throw new ApiError(res.status, code);
+    throw new ApiError(res.status, code, detail, detail);
   }
 
   return (await res.json()) as T;
@@ -273,4 +279,20 @@ export async function deleteMeme(
 
 export async function fetchWorld(token: string): Promise<WorldSnapshotResponse> {
   return requestJson<WorldSnapshotResponse>("/api/world", token);
+}
+
+// --- Config Center ---
+
+export async function fetchConfig(token: string): Promise<EditableConfig> {
+  return requestJson<EditableConfig>("/api/config", token);
+}
+
+export async function patchConfig(
+  token: string,
+  patch: EditableConfigPatch
+): Promise<EditableConfig> {
+  return requestJson<EditableConfig>("/api/config", token, {
+    method: "PATCH",
+    body: JSON.stringify(patch),
+  });
 }

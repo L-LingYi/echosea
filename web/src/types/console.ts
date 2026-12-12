@@ -240,3 +240,49 @@ export interface WorldSnapshotResponse {
   world_items: WorldContextItem[];
   lingering_thoughts: LingeringThought[];
 }
+
+export type BrainChannelKey = "subconscious" | "main" | "dream";
+
+export type ReasoningEffort = "" | "none" | "low" | "medium" | "high";
+
+export interface PersonaConfig {
+  name: string;
+  self_aliases: string[];
+  anchors: string[];
+}
+
+export interface BrainChannelConfig {
+  model: string;
+  fallback_model: string;
+  temperature: number;
+  max_tokens: number;
+  reasoning_effort: ReasoningEffort;
+}
+
+export interface SurfFeedConfig {
+  name: string;
+  url: string;
+}
+
+export interface BehaviorConfig {
+  voice_mode: "accent_only" | "off";
+  proactive_bubble_enabled: boolean;
+  proactive_min_energy: number;
+  proactive_min_battery: number;
+  proactive_min_idle_minutes: number;
+  proactive_cold_cooldown_hours: number;
+  surf_feeds: SurfFeedConfig[];
+}
+
+export interface EditableConfig {
+  persona: PersonaConfig;
+  channels: Record<BrainChannelKey, BrainChannelConfig>;
+  behavior: BehaviorConfig;
+  model_presets: string[];
+}
+
+export interface EditableConfigPatch {
+  persona?: PersonaConfig;
+  channels?: Partial<Record<BrainChannelKey, BrainChannelConfig>>;
+  behavior?: BehaviorConfig;
+}
