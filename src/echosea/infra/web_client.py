@@ -1,15 +1,28 @@
-"""Live WebSensePort client supporting Tavily/SearXNG search, RSS/Atom feeds, and page summary."""
+"""Live WebSensePort client supporting Tavily, DeepSeek Official Search, SearXNG, RSS/JSON feeds, and page summary."""
 
 import asyncio
 import html
 import json
+import logging
 import os
 import re
+import time
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
+from typing import Any
 
 from echosea.ports.web import FeedItem, WebSearchItem, WebSummary
+
+logger = logging.getLogger("echosea.web")
+
+VALID_SEARCH_STRATEGIES = (
+    "tavily_first",
+    "deepseek_first",
+    "tavily_only",
+    "deepseek_only",
+    "searxng_only",
+)
 
 _UA = (
     "Mozilla/5.0 (compatible; Google-Agent; "
@@ -72,7 +85,7 @@ def _strip_html(raw: str) -> str:
 
 
 def parse_json_feed(raw_text: str, *, source: str = "", limit: int = 5) -> list[FeedItem]:
-    """Parse first-party JSON hot lists (Weibo, Bilibili, Douyin) and JSON Feed 1.1."""
+    """Parse first-party JSON hot lists (Weibo, Bilibili, Douyin, Tieba, Zhihu Daily) and JSON Feed 1.1."""
     items: list[FeedItem] = []
     try:
         data = json.loads(raw_text)
@@ -213,43 +226,176 @@ def parse_feed_payload(raw_text: str, *, source: str = "", limit: int = 5) -> li
     return parse_rss_or_atom(stripped, source=source, limit=limit)
 
 
+def get_search_engine_status() -> dict[str, bool]:
+    """Return boolean readiness flags for configured web search engines (never exposing keys)."""
+    return {
+        "tavily_configured": bool(os.getenv("TAVILY_API_KEY", "").strip()),
+        "deepseek_configured": bool(
+            (os.getenv("DEEPSEEK_SEARCH_API_KEY", "") or os.getenv("DEEPSEEK_API_KEY", "")).strip()
+        ),
+        "searxng_configured": bool(os.getenv("SEARXNG_BASE_URL", "").strip()),
+    }
+
+
 class LiveWebSense:
-    """Production WebSensePort with 4s silent-search timeout and RSS/Atom feed fetching."""
+    """Production WebSensePort with dual Tavily + DeepSeek Search fallback, SearXNG, and feeds."""
 
     def __init__(
         self,
         *,
         feed_urls: dict[str, str] | None = None,
-        search_timeout: float = 4.0,
+        search_timeout: float = 5.0,
+        search_strategy: str = "tavily_first",
     ) -> None:
         self._feed_urls = feed_urls or {}
         self._search_timeout = search_timeout
+        self._search_strategy = (
+            search_strategy if search_strategy in VALID_SEARCH_STRATEGIES else "tavily_first"
+        )
+
+    @property
+    def search_strategy(self) -> str:
+        return self._search_strategy
+
+    def update_search_strategy(self, strategy: str) -> None:
+        """Hot-update search engine routing strategy."""
+        cleaned = (strategy or "").strip()
+        if cleaned in VALID_SEARCH_STRATEGIES:
+            self._search_strategy = cleaned
 
     def update_feeds(self, feed_urls: dict[str, str]) -> None:
-        """Hot-update RSS/Atom feed list."""
+        """Hot-update RSS/Atom/JSON feed list."""
         self._feed_urls = dict(feed_urls)
+
+    def _resolve_engine_order(self, strategy: str | None = None) -> list[str]:
+        s = strategy or self._search_strategy
+        if s == "deepseek_first":
+            return ["deepseek", "tavily", "searxng"]
+        if s == "tavily_only":
+            return ["tavily"]
+        if s == "deepseek_only":
+            return ["deepseek"]
+        if s == "searxng_only":
+            return ["searxng"]
+        return ["tavily", "deepseek", "searxng"]
 
     async def search(self, query: str, *, limit: int = 3) -> list[WebSearchItem]:
         cleaned = query.strip()
         if not cleaned:
             return []
         try:
-            return await asyncio.wait_for(
-                asyncio.to_thread(self._search_sync, cleaned, limit),
-                timeout=self._search_timeout,
+            _, items, _ = await asyncio.wait_for(
+                asyncio.to_thread(self._search_sync_with_meta, cleaned, limit, self._search_strategy),
+                timeout=max(self._search_timeout + 2.0, 7.0),
             )
+            return items
         except Exception:
             return []
 
-    def _search_sync(self, query: str, limit: int) -> list[WebSearchItem]:
-        tavily_key = os.getenv("TAVILY_API_KEY", "")
-        if tavily_key:
-            return self._search_tavily(query, limit, tavily_key)
+    async def test_search(
+        self, query: str, *, limit: int = 3, strategy_override: str | None = None
+    ) -> dict[str, Any]:
+        """Run a live search probe and return engine name, latency, and top results."""
+        cleaned = query.strip()
+        effective = (
+            strategy_override
+            if strategy_override in VALID_SEARCH_STRATEGIES
+            else self._search_strategy
+        )
+        if not cleaned:
+            return {
+                "ok": False,
+                "query": "",
+                "strategy": effective,
+                "engine": "none",
+                "elapsed_ms": 0,
+                "items": [],
+                "errors": ["查询词不能为空"],
+            }
+        t0 = time.perf_counter()
+        try:
+            engine, items, errors = await asyncio.wait_for(
+                asyncio.to_thread(self._search_sync_with_meta, cleaned, limit, effective),
+                timeout=max(self._search_timeout * 2.0, 10.0),
+            )
+        except Exception as exc:
+            elapsed_ms = int(round((time.perf_counter() - t0) * 1000))
+            return {
+                "ok": False,
+                "query": cleaned,
+                "strategy": effective,
+                "engine": "none",
+                "elapsed_ms": elapsed_ms,
+                "items": [],
+                "errors": [f"搜索超时或异常: {exc}"],
+            }
+        elapsed_ms = int(round((time.perf_counter() - t0) * 1000))
+        return {
+            "ok": bool(items),
+            "query": cleaned,
+            "strategy": effective,
+            "engine": engine,
+            "elapsed_ms": elapsed_ms,
+            "items": [
+                {
+                    "title": it.title,
+                    "url": it.url,
+                    "snippet": it.snippet,
+                    "source": it.source,
+                }
+                for it in items[:limit]
+            ],
+            "errors": errors,
+        }
 
-        searx_url = os.getenv("SEARXNG_BASE_URL", "").rstrip("/")
-        if searx_url:
-            return self._search_searxng(query, limit, searx_url)
-        return []
+    def _search_sync(self, query: str, limit: int) -> list[WebSearchItem]:
+        _, items, _ = self._search_sync_with_meta(query, limit, self._search_strategy)
+        return items
+
+    def _search_sync_with_meta(
+        self, query: str, limit: int, strategy: str
+    ) -> tuple[str, list[WebSearchItem], list[str]]:
+        errors: list[str] = []
+        for engine in self._resolve_engine_order(strategy):
+            if engine == "tavily":
+                tavily_key = os.getenv("TAVILY_API_KEY", "").strip()
+                if not tavily_key:
+                    continue
+                try:
+                    items = self._search_tavily(query, limit, tavily_key)
+                    if items:
+                        return "tavily", items, errors
+                    errors.append("tavily: 未返回结果")
+                except Exception as exc:
+                    logger.warning("[搜索] Tavily 搜索失败，尝试降级: %s", exc)
+                    errors.append(f"tavily: {exc}")
+            elif engine == "deepseek":
+                ds_key = (
+                    os.getenv("DEEPSEEK_SEARCH_API_KEY", "") or os.getenv("DEEPSEEK_API_KEY", "")
+                ).strip()
+                if not ds_key:
+                    continue
+                try:
+                    items = self._search_deepseek(query, limit, ds_key)
+                    if items:
+                        return "deepseek", items, errors
+                    errors.append("deepseek: 未返回结果")
+                except Exception as exc:
+                    logger.warning("[搜索] DeepSeek 搜索失败，尝试降级: %s", exc)
+                    errors.append(f"deepseek: {exc}")
+            elif engine == "searxng":
+                searx_url = os.getenv("SEARXNG_BASE_URL", "").strip().rstrip("/")
+                if not searx_url:
+                    continue
+                try:
+                    items = self._search_searxng(query, limit, searx_url)
+                    if items:
+                        return "searxng", items, errors
+                    errors.append("searxng: 未返回结果")
+                except Exception as exc:
+                    logger.warning("[搜索] SearXNG 搜索失败: %s", exc)
+                    errors.append(f"searxng: {exc}")
+        return "none", [], errors
 
     def _search_tavily(self, query: str, limit: int, api_key: str) -> list[WebSearchItem]:
         req = urllib.request.Request(
@@ -269,6 +415,55 @@ class LiveWebSense:
             )
             for r in body.get("results", [])[:limit]
         ]
+
+    def _search_deepseek(self, query: str, limit: int, api_key: str) -> list[WebSearchItem]:
+        payload = {
+            "query": query[:128],
+            "count": max(1, int(limit)),
+            "need_content": False,
+        }
+        req = urllib.request.Request(
+            "https://api.deepseek.com/v1/tools/search",
+            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {api_key}",
+                "User-Agent": _UA,
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=self._search_timeout) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+        raw_results = body.get("results") or body.get("data") or []
+        out: list[WebSearchItem] = []
+        for r in raw_results[:limit]:
+            if not isinstance(r, dict):
+                continue
+            title = str(r.get("title") or "").strip()
+            url = str(r.get("url") or "").strip()
+            snippet = str(r.get("summary") or r.get("snippet") or r.get("content") or "").strip()[:320]
+            if title or snippet:
+                out.append(WebSearchItem(title=title, snippet=snippet, url=url, source="deepseek"))
+        return out
+
+    def _fetch_deepseek_url(self, url: str, api_key: str) -> WebSummary | None:
+        req = urllib.request.Request(
+            "https://api.deepseek.com/v1/tools/fetch",
+            data=json.dumps({"url": url}).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {api_key}",
+                "User-Agent": _UA,
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=max(self._search_timeout, 8.0)) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+        title = str(body.get("title") or url).strip()
+        content = str(body.get("content") or body.get("markdown") or body.get("summary") or "").strip()
+        if not content:
+            return None
+        return WebSummary(url=url, title=title, summary=content[:1500])
 
     def _search_searxng(self, query: str, limit: int, base_url: str) -> list[WebSearchItem]:
         qs = urllib.parse.urlencode({"q": query, "format": "json"})
@@ -324,12 +519,23 @@ class LiveWebSense:
             return None
         try:
             raw_html = await asyncio.to_thread(self._get_text, url, 6.0)
+            title_match = re.search(r"<title[^>]*>(.*?)</title>", raw_html, re.IGNORECASE | re.DOTALL)
+            title = _strip_html(title_match.group(1)) if title_match else url
+            text = _strip_html(raw_html)[:1500]
+            if len(text) >= 40:
+                return WebSummary(url=url, title=title, summary=text)
         except Exception:
-            return None
-        title_match = re.search(r"<title[^>]*>(.*?)</title>", raw_html, re.IGNORECASE | re.DOTALL)
-        title = _strip_html(title_match.group(1)) if title_match else url
-        text = _strip_html(raw_html)[:1500]
-        return WebSummary(url=url, title=title, summary=text)
+            pass
+
+        ds_key = (
+            os.getenv("DEEPSEEK_SEARCH_API_KEY", "") or os.getenv("DEEPSEEK_API_KEY", "")
+        ).strip()
+        if ds_key:
+            try:
+                return await asyncio.to_thread(self._fetch_deepseek_url, url, ds_key)
+            except Exception as exc:
+                logger.warning("[网页抓取] DeepSeek fetch 回退失败: %s", exc)
+        return None
 
     @staticmethod
     def _get_text(url: str, timeout: float) -> str:

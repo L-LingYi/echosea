@@ -91,7 +91,7 @@ async def run_daemon(cfg: RuntimeConfig | None = None) -> None:
 
     router = OpenAICompatRouter(config.models_yaml_path)
     prompts = PromptLoader(config.prompts_dir)
-    web = LiveWebSense(feed_urls=config.surf_feeds)
+    web = LiveWebSense(feed_urls=config.surf_feeds, search_strategy=config.search_strategy)
     world_sense = WorldSenseEngine(web=web, router=router, storage=storage, clock=clock, prompts=prompts)
     buffer = SensoryBuffer()
     subconscious = SubconsciousStream(

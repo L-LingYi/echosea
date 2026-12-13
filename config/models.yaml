@@ -92,6 +92,7 @@ platform_defaults:
   shadow_mode: false
   sticker_dir: "data/stickers"
   sticker_max_items: 300
+  search_strategy: "tavily_first"
   # 克制版主动冒泡（默认关闭，仅清醒高精力 + 熟人余韵/相关见闻触发，冷场自动退潮）
   proactive_bubble_enabled: false
   proactive_check_interval_seconds: 1800

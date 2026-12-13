@@ -60,6 +60,7 @@ class RuntimeConfig:
     feedback_delay_seconds: float = 240.0
     surf_interval_seconds: float = 2700.0
     surf_feeds: dict[str, str] = field(default_factory=dict)
+    search_strategy: str = "tavily_first"
     persona_name: str = "小呆呆"
     self_aliases: list[str] = field(default_factory=lambda: ["小呆呆", "呆呆"])
     persona_anchors: list[str] = field(default_factory=list)
@@ -145,6 +146,7 @@ class RuntimeConfig:
                     fallback_surf_feeds=_parse_feed_urls(os.getenv("ECHOSEA_SURF_FEEDS", "")),
                 )
             },
+            search_strategy=str(platform_cfg.get("search_strategy", "tavily_first")).strip() or "tavily_first",
             persona_name=persona_name,
             self_aliases=self_aliases,
             persona_anchors=persona_anchors,
