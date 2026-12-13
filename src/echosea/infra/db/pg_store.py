@@ -854,3 +854,62 @@ class PostgresStorage:
                 """,
                 (state.model_dump_json(),),
             )
+
+    # --- Personal Sticker Library ---
+    async def upsert_sticker(self, entry: Any) -> None:
+        async with self._pool.connection() as conn:
+            await conn.execute(
+                """
+                INSERT INTO sticker_library
+                    (sticker_id, sha256, local_path, emotion_tags, vibe_note, vitality, created_at, last_used_at)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (sha256) DO UPDATE SET
+                    local_path = EXCLUDED.local_path,
+                    emotion_tags = EXCLUDED.emotion_tags,
+                    vibe_note = EXCLUDED.vibe_note,
+                    vitality = EXCLUDED.vitality,
+                    last_used_at = EXCLUDED.last_used_at
+                """,
+                (
+                    entry.sticker_id,
+                    entry.sha256,
+                    entry.local_path,
+                    list(entry.emotion_tags),
+                    entry.vibe_note,
+                    float(entry.vitality),
+                    entry.created_at,
+                    entry.last_used_at,
+                ),
+            )
+
+    async def list_stickers_db(self) -> list[dict[str, Any]]:
+        async with self._pool.connection() as conn:
+            cur = await conn.execute(
+                """
+                SELECT sticker_id, sha256, local_path, emotion_tags, vibe_note,
+                       vitality, created_at, last_used_at
+                FROM sticker_library
+                ORDER BY vitality DESC, created_at DESC
+                """
+            )
+            rows = await cur.fetchall()
+        return [
+            {
+                "sticker_id": r[0],
+                "sha256": r[1],
+                "local_path": r[2],
+                "emotion_tags": list(r[3] or []),
+                "vibe_note": r[4] or "",
+                "vitality": float(r[5] if r[5] is not None else 50.0),
+                "created_at": r[6],
+                "last_used_at": r[7],
+            }
+            for r in rows
+        ]
+
+    async def delete_sticker_db(self, sticker_id: str) -> None:
+        async with self._pool.connection() as conn:
+            await conn.execute(
+                "DELETE FROM sticker_library WHERE sticker_id = %s",
+                (sticker_id,),
+            )

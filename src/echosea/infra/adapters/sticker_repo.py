@@ -1,15 +1,20 @@
 """Personal sticker library with 5MB cap, sha256 pre-Vision dedup, pinned protection, and vitality pruning."""
 
+import asyncio
 import hashlib
+import logging
 import uuid
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 from pydantic import BaseModel, Field
 
 from echosea.infra.adapters.qq_guard import QQGuard
 from echosea.ports.clock import Clock
 from echosea.ports.media import VisionPort
+
+logger = logging.getLogger(__name__)
 
 MAX_STICKER_BYTES = 5 * 1024 * 1024  # 5 MB hard limit
 DEFAULT_LIBRARY_CAP = 300
@@ -39,6 +44,7 @@ class StickerRepo:
         clock: Clock,
         max_items: int = DEFAULT_LIBRARY_CAP,
         max_bytes: int = MAX_STICKER_BYTES,
+        storage: Any = None,
     ) -> None:
         self._dir = Path(storage_dir)
         self._dir.mkdir(parents=True, exist_ok=True)
@@ -47,7 +53,56 @@ class StickerRepo:
         self._clock = clock
         self._max_items = max_items
         self._max_bytes = max_bytes
+        self._storage = storage
         self._by_hash: dict[str, StickerEntry] = {}
+
+    async def load_from_storage(self) -> int:
+        if self._storage is None or not hasattr(self._storage, "list_stickers_db"):
+            return 0
+        try:
+            rows = await self._storage.list_stickers_db()
+        except Exception as exc:
+            logger.warning("Failed to load sticker_library from storage: %s", exc)
+            return 0
+        loaded = 0
+        for row in rows:
+            try:
+                entry = StickerEntry(**row)
+                if Path(entry.local_path).is_file():
+                    self._by_hash[entry.sha256] = entry
+                    loaded += 1
+            except Exception:
+                continue
+        return loaded
+
+    async def _sync_upsert(self, entry: StickerEntry) -> None:
+        if self._storage is None or not hasattr(self._storage, "upsert_sticker"):
+            return
+        try:
+            await self._storage.upsert_sticker(entry)
+        except Exception as exc:
+            logger.warning("Failed to persist sticker %s to storage: %s", entry.sticker_id, exc)
+
+    def _schedule_upsert(self, entry: StickerEntry) -> None:
+        if self._storage is None or not hasattr(self._storage, "upsert_sticker"):
+            return
+        try:
+            asyncio.get_running_loop().create_task(self._sync_upsert(entry))
+        except RuntimeError:
+            pass
+
+    def _schedule_delete(self, sticker_id: str) -> None:
+        if self._storage is None or not hasattr(self._storage, "delete_sticker_db"):
+            return
+        async def _del() -> None:
+            try:
+                await self._storage.delete_sticker_db(sticker_id)
+            except Exception as exc:
+                logger.warning("Failed to delete sticker %s from storage: %s", sticker_id, exc)
+        try:
+            asyncio.get_running_loop().create_task(_del())
+        except RuntimeError:
+            pass
 
     @property
     def max_items(self) -> int:
@@ -103,6 +158,7 @@ class StickerRepo:
             entry.emotion_tags = [tag.strip() for tag in emotion_tags if tag.strip()]
         if pinned is not None:
             entry.pinned = bool(pinned)
+        self._schedule_upsert(entry)
         return entry
 
     def delete_sticker(self, sticker_id: str) -> bool:
@@ -137,6 +193,7 @@ class StickerRepo:
         if existing is not None:
             # Duplicate: boost vitality slightly without spending Vision quota!
             existing.vitality = min(100.0, existing.vitality + 3.0)
+            await self._sync_upsert(existing)
             return existing
 
         # Check hourly sticker-steal budget BEFORE calling paid Vision API
@@ -174,10 +231,12 @@ class StickerRepo:
             created_at=self._clock.now(),
         )
         self._by_hash[digest] = entry
+        await self._sync_upsert(entry)
         return entry
 
     def _evict(self, entry: StickerEntry) -> None:
         self._by_hash.pop(entry.sha256, None)
+        self._schedule_delete(entry.sticker_id)
         path = Path(entry.local_path)
         if path.exists():
             try:

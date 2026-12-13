@@ -92,7 +92,7 @@ async def run_daemon(cfg: RuntimeConfig | None = None) -> None:
     router = OpenAICompatRouter(config.models_yaml_path)
     prompts = PromptLoader(config.prompts_dir)
     web = LiveWebSense(feed_urls=config.surf_feeds, search_strategy=config.search_strategy)
-    world_sense = WorldSenseEngine(web=web, router=router, storage=storage, clock=clock, prompts=prompts)
+    world_sense = WorldSenseEngine(web=web, router=router, storage=storage, clock=clock, prompts=prompts, redis_cache=redis_cache)
     buffer = SensoryBuffer()
     subconscious = SubconsciousStream(
         router=router,
@@ -123,7 +123,11 @@ async def run_daemon(cfg: RuntimeConfig | None = None) -> None:
         guard=guard,
         clock=clock,
         max_items=config.sticker_max_items,
+        storage=storage,
     )
+    loaded_stickers = await sticker_repo.load_from_storage()
+    if loaded_stickers:
+        logger.info("Loaded %d sticker(s) from PostgreSQL sticker_library", loaded_stickers)
     tts = DoubaoSeedICLTTS(resource_id=config.tts_resource_id, voice_mode=config.voice_mode)
 
     runtime = EchoSeaRuntime(
