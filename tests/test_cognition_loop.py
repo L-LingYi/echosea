@@ -173,7 +173,9 @@ async def test_identity_binding_silent_curiosity_and_speaker_loop() -> None:
     assert not result.interrupted
     # Teasing question preserved while polite service tail stripped
     assert result.sent_bubbles == ["阿蓝这波功德都快敲穿地板了", "你认真的？"]
-    assert state.get_channel("group-1", clock.now()).is_in_active_thread(clock.now())
+    ch = state.get_channel("group-1", clock.now())
+    assert not ch.is_in_active_thread(clock.now())
+    assert ch.unanswered_chime_in is True
 
 
 async def _noop() -> None:

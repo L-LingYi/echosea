@@ -56,6 +56,7 @@ class ChannelState(BaseModel):
     social_battery: float = Field(default=75.0, ge=0.0, le=100.0)
     urge: float = Field(default=20.0, ge=0.0, le=100.0)
     active_thread_until: datetime | None = None
+    unanswered_chime_in: bool = False
     last_updated_at: datetime
 
     def drift_to(self, now: datetime) -> None:
@@ -79,6 +80,11 @@ class ChannelState(BaseModel):
 
     def mark_active_thread(self, now: datetime, window_seconds: int = 180) -> None:
         self.active_thread_until = now + timedelta(seconds=window_seconds)
+        self.unanswered_chime_in = False
+
+    def mark_unsolicited_chime_in(self) -> None:
+        """Record a proactive group chime-in without lighting up the 3m active thread window."""
+        self.unanswered_chime_in = True
 
     def apply_interaction(
         self,

@@ -383,6 +383,31 @@ class SpeakerEngine:
         )
         return sent, interrupted, dropped_barge, feedback
 
+    def _is_batch_addressed_to_bot(
+        self, batch: SensoryBatch, ch_state: Any, now: datetime
+    ) -> bool:
+        if not batch.events:
+            return False
+        if any(e.is_direct_to_bot() for e in batch.events):
+            return True
+        raw_aliases = [self._bot_snapshot.primary_alias, *(self._bot_snapshot.known_aliases or [])]
+        aliases = [a.strip().lower() for a in raw_aliases if a and a.strip()]
+        for ev in batch.events:
+            if ev.quoted is not None:
+                q_cid = (ev.quoted.sender_canonical_id or "").strip()
+                q_lbl = (ev.quoted.sender_label or "").strip().lower()
+                if q_cid == "bot_self" or (q_lbl and q_lbl in aliases):
+                    return True
+            low_text = (ev.text or "").lower()
+            if any(a in low_text for a in aliases):
+                return True
+        # Continuing an already-active thread only counts if the incoming message isn't @ing someone else
+        if ch_state.is_in_active_thread(now) and not any(
+            bool((e.raw_meta or {}).get("at_others")) for e in batch.events
+        ):
+            return True
+        return False
+
     async def commit_utterance(
         self,
         *,
@@ -410,9 +435,13 @@ class SpeakerEngine:
             )
         now_after = self._clock.now()
         ch_state = state.get_channel(batch.channel_id, now_after)
+        addressed = self._is_batch_addressed_to_bot(batch, ch_state, now_after)
         state.global_state.spend_energy(1.5)
         ch_state.apply_interaction(battery_delta=-2.0, urge_delta=-18.0, now=now_after)
-        ch_state.mark_active_thread(now_after, window_seconds=180)
+        if addressed:
+            ch_state.mark_active_thread(now_after, window_seconds=180)
+        else:
+            ch_state.mark_unsolicited_chime_in()
         feedback = UtteranceFeedback(
             utterance_id=f"utt-{uuid.uuid4().hex[:8]}",
             channel_id=batch.channel_id,

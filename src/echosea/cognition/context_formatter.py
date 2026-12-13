@@ -136,13 +136,24 @@ def format_subconscious_context(
     """Build explicit sectioned prompt input with source-tagged unified memories and self-alias awareness."""
     latest = latest_events[-1]
     in_hot_thread = channel_state.is_in_active_thread(now)
+    direct_at_any = any(e.is_direct_to_bot() for e in latest_events)
+    has_at_other = any(bool((e.raw_meta or {}).get("at_others")) for e in latest_events)
+
+    if in_hot_thread:
+        hot_thread_label = "是"
+    elif getattr(channel_state, "unanswered_chime_in", False) and not direct_at_any:
+        hot_thread_label = "否（上次插嘴暂无人接茬，双人互聊时请保持沉默旁观）"
+    elif has_at_other and not direct_at_any and latest.channel_type == "group":
+        hot_thread_label = "否（本轮消息在 @ 其他群友，非对你说话，双人互聊时请保持沉默旁观）"
+    else:
+        hot_thread_label = "否"
 
     sections: list[str] = [
         "[当前时间与状态]\n"
         f"- 时间：{now.strftime('%Y-%m-%d %H:%M:%S')} | 全局精力：{global_state.energy:.0f}/100\n"
         f"- 频道：{channel_state.channel_id} ({latest.channel_type}) | 情绪：{channel_state.mood:+.2f} | "
         f"社交电量：{channel_state.social_battery:.0f}/100 | 表达欲：{channel_state.urge:.0f}/100\n"
-        f"- 热聊窗口（3分钟内刚互动过）：{'是' if in_hot_thread else '否'}"
+        f"- 热聊窗口（3分钟内刚互动过）：{hot_thread_label}"
     ]
 
     aliases = list(self_aliases or ([persona_name] if persona_name else []))

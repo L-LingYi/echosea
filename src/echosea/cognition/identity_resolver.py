@@ -43,13 +43,36 @@ class IdentityResolver:
         if sender_snapshot is not None:
             seen_ids.add(sender_snapshot.canonical_id)
 
-        if event.text:
-            matched_profiles = await self._storage.find_identities_by_text(event.text)
+        updated_text = event.text
+        at_user_ids = [
+            str(x).strip()
+            for x in (event.raw_meta.get("at_user_ids") or [])
+            if str(x).strip()
+        ]
+        for at_uid in at_user_ids:
+            at_profile = await self._storage.resolve_identity(event.platform, at_uid)
+            if at_profile is not None:
+                if at_profile.canonical_id not in seen_ids:
+                    mentioned.append(_to_snapshot(at_profile))
+                    seen_ids.add(at_profile.canonical_id)
+                replacement = f"[@{at_profile.primary_alias}]"
+            else:
+                short_id = at_uid[-4:] if len(at_uid) > 6 else at_uid
+                replacement = f"[@{short_id}]"
+            updated_text = updated_text.replace(f"[@{at_uid}]", replacement)
+            updated_text = updated_text.replace(f"@{at_uid}", replacement)
+
+        if updated_text:
+            matched_profiles = await self._storage.find_identities_by_text(updated_text)
             for profile in matched_profiles:
                 if profile.canonical_id not in seen_ids:
                     mentioned.append(_to_snapshot(profile))
                     seen_ids.add(profile.canonical_id)
 
         return event.model_copy(
-            update={"sender": sender_snapshot, "mentioned_entities": mentioned}
+            update={
+                "sender": sender_snapshot,
+                "text": updated_text,
+                "mentioned_entities": mentioned,
+            }
         )

@@ -17,6 +17,7 @@ class ParsedMessageBody:
     mentioned_bot: bool = False
     reply_msg_id: str | None = None
     attachments: list[dict[str, Any]] = field(default_factory=list)
+    at_user_ids: list[str] = field(default_factory=list)
 
 
 def _unescape_cq(value: str) -> str:
@@ -46,11 +47,14 @@ def _parse_array_segments(segments: list[dict[str, Any]], *, self_id: str) -> Pa
         if seg_type == "text":
             texts.append(str(data.get("text", "")))
         elif seg_type == "at":
-            qq = str(data.get("qq", ""))
+            qq = str(data.get("qq", "")).strip()
             if qq == self_id or qq == "all":
                 out.mentioned_bot = True
             elif qq:
-                texts.append(f"@{qq}")
+                out.at_user_ids.append(qq)
+                at_name = str(data.get("name") or "").strip().lstrip("@")
+                label = at_name if at_name else qq
+                texts.append(f"[@{label}]")
         elif seg_type == "reply":
             rid = str(data.get("id", "")).strip()
             if rid:
@@ -78,11 +82,14 @@ def _parse_cq_string(raw: str, *, self_id: str) -> ParsedMessageBody:
                 params[k.strip()] = _unescape_cq(v.strip())
 
         if cq_type == "at":
-            qq = params.get("qq", "")
+            qq = params.get("qq", "").strip()
             if qq == self_id or qq == "all":
                 out.mentioned_bot = True
             elif qq:
-                parts.append(f"@{qq}")
+                out.at_user_ids.append(qq)
+                at_name = str(params.get("name") or "").strip().lstrip("@")
+                label = at_name if at_name else qq
+                parts.append(f"[@{label}]")
         elif cq_type == "reply":
             rid = params.get("id", "").strip()
             if rid:
@@ -148,6 +155,8 @@ def parse_onebot_payload(
                 "platform_user_id": user_id,
                 "display_name": display_name,
                 "group_id": str(payload.get("group_id", "")),
+                "at_user_ids": list(parsed.at_user_ids),
+                "at_others": bool(parsed.at_user_ids),
             },
         )
         return event, parsed.reply_msg_id

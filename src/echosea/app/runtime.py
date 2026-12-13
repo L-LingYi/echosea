@@ -630,6 +630,8 @@ class EchoSeaRuntime:
             ch_state.drift_to(now)
 
             latest = batch.events[-1]
+            if hasattr(self._speaker, "_is_batch_addressed_to_bot") and self._speaker._is_batch_addressed_to_bot(batch, ch_state, now):  # noqa: SLF001
+                ch_state.unanswered_chime_in = False
             await self._maybe_enrich_batch_vision(batch, ch_state, now)
             continuity_hint = self._build_sender_continuity_hint(latest, channel_id, now)
             try:
