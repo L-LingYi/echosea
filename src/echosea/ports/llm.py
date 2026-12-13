@@ -27,6 +27,7 @@ class LLMResponse(BaseModel):
     text: str
     parsed_json: dict[str, Any] | None = None
     model_used: str = ""
+    finish_reason: str = ""
     prompt_tokens: int = 0
     completion_tokens: int = 0
     cached_tokens: int = 0

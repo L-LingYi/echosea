@@ -64,7 +64,9 @@ channels:
     fallback_model: "kimi-k3.1-pro"
     timeout_seconds: 90.0
     temperature: 0.5
-    max_tokens: 2048
+    max_tokens: 4096
+    extra_body:
+      reasoning_effort: "low"
 
   vision:
     provider: "openai_compat"

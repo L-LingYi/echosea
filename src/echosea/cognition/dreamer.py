@@ -1,6 +1,7 @@
 """Offline late-night dream consolidator with evidence grounding and meme pruning."""
 
 import json
+import logging
 import uuid
 from dataclasses import dataclass, field
 from datetime import timedelta
@@ -16,6 +17,8 @@ from echosea.ports.clock import Clock
 from echosea.ports.llm import BrainChannel, BrainRouter, LLMRequest
 from echosea.ports.storage import StoragePort
 
+logger = logging.getLogger("echosea.cognition.dreamer")
+
 
 @dataclass
 class DreamReport:
@@ -26,17 +29,24 @@ class DreamReport:
 
 
 def _parse_dream_json(raw: str, parsed: dict | None) -> dict:
+    data, _ = _parse_dream_json_checked(raw, parsed)
+    return data
+
+
+def _parse_dream_json_checked(raw: str, parsed: dict | None) -> tuple[dict, bool]:
     if parsed is not None:
-        return parsed
+        return parsed, True
     text = raw.strip()
     if text.startswith("```"):
         lines = [ln for ln in text.splitlines() if not ln.strip().startswith("```")]
         text = "\n".join(lines).strip()
+    if not text:
+        return {}, False
     try:
         loaded = json.loads(text)
-        return loaded if isinstance(loaded, dict) else {}
+        return (loaded, True) if isinstance(loaded, dict) else ({}, False)
     except json.JSONDecodeError:
-        return {}
+        return {}, False
 
 
 class DreamConsolidator:
@@ -90,12 +100,12 @@ class DreamConsolidator:
                 channel=BrainChannel.DREAM,
                 system_prompt=self._prompts.load("dreamer"),
                 user_prompt=user_prompt,
-                max_tokens=1536,
+                max_tokens=4096,
                 temperature=0.5,
                 expect_json=True,
             )
         )
-        data = _parse_dream_json(resp.text, resp.parsed_json)
+        data, parsed_ok = _parse_dream_json_checked(resp.text, resp.parsed_json)
 
         # 2. Save evidence-grounded episodic memories
         for ep in data.get("episodes", [])[:4]:
@@ -145,5 +155,22 @@ class DreamConsolidator:
             )
             await self._storage.add_core_proposal(proposal)
             report.proposal_added = proposal
+
+        if not parsed_ok or not data or len(report.episodes_added) == 0:
+            raw_text = resp.text or ""
+            tail = raw_text.strip()[-120:].replace("\n", "\\n")
+            logger.warning(
+                "Dream consolidation empty or truncated "
+                "(channel=%s, model=%s, finish_reason=%s, text_len=%d, parsed_ok=%s, "
+                "episodes_added=%d, day_events=%d, tail=%r)",
+                channel_id,
+                resp.model_used or "unknown",
+                resp.finish_reason or "unknown",
+                len(raw_text),
+                parsed_ok,
+                len(report.episodes_added),
+                len(day_events),
+                tail,
+            )
 
         return report

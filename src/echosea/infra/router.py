@@ -182,7 +182,9 @@ class OpenAICompatRouter:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             body = json.loads(resp.read().decode("utf-8"))
 
-        content = body["choices"][0]["message"]["content"] or ""
+        choice0 = body["choices"][0]
+        content = choice0["message"]["content"] or ""
+        finish_reason = str(choice0.get("finish_reason") or "")
         usage = body.get("usage") or {}
         prompt_details = usage.get("prompt_tokens_details") or {}
         opencode_tokens = (usage.get("opencode") or {}).get("tokens") or {}
@@ -196,6 +198,7 @@ class OpenAICompatRouter:
             text=content,
             parsed_json=_extract_json(content) if request.expect_json else None,
             model_used=model,
+            finish_reason=finish_reason,
             prompt_tokens=int(usage.get("prompt_tokens", 0) or 0),
             completion_tokens=int(usage.get("completion_tokens", 0) or 0),
             cached_tokens=cached_tokens,
