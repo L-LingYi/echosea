@@ -244,14 +244,14 @@ async def test_voice_accent_success_sends_only_voice_without_duplicate_text() ->
         event_id="e-1",
         event_type=EventType.MESSAGE,
         platform="snowluma",
-        channel_id="dm:2445955246",
+        channel_id="dm:100000001",
         channel_type="dm",
         timestamp=rt.clock.now(),
         text="呆呆发条语音听听",
         is_at_bot=True,
     )
     rt._buffer.push(ev)  # noqa: SLF001
-    outcome = await rt.process_channel_now("dm:2445955246")  # noqa: SLF001
+    outcome = await rt.process_channel_now("dm:100000001")  # noqa: SLF001
     assert outcome == "speak"
 
     # Speaker received voice-mode awareness prompt & tone hint
@@ -295,14 +295,14 @@ async def test_voice_accent_failure_gracefully_falls_back_to_text_bubble() -> No
         event_id="e-2",
         event_type=EventType.MESSAGE,
         platform="snowluma",
-        channel_id="dm:2445955246",
+        channel_id="dm:100000001",
         channel_type="dm",
         timestamp=rt.clock.now(),
         text="你看我刚干了啥",
         is_at_bot=True,
     )
     rt._buffer.push(ev)  # noqa: SLF001
-    outcome = await rt.process_channel_now("dm:2445955246")  # noqa: SLF001
+    outcome = await rt.process_channel_now("dm:100000001")  # noqa: SLF001
     assert outcome == "speak"
 
     # TTS failed -> smoothly fell back to sending the text bubble
@@ -336,14 +336,14 @@ async def test_voice_mode_off_strictly_blocks_tts() -> None:
         event_id="e-3",
         event_type=EventType.MESSAGE,
         platform="snowluma",
-        channel_id="dm:2445955246",
+        channel_id="dm:100000001",
         channel_type="dm",
         timestamp=rt.clock.now(),
         text="发个语音呗",
         is_at_bot=True,
     )
     rt._buffer.push(ev)  # noqa: SLF001
-    outcome = await rt.process_channel_now("dm:2445955246")  # noqa: SLF001
+    outcome = await rt.process_channel_now("dm:100000001")  # noqa: SLF001
     assert outcome == "speak"
 
     # Strictly blocked when voice_mode == "off"

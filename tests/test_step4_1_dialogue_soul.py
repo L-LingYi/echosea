@@ -139,7 +139,7 @@ async def test_speaker_uses_plain_text_no_json_and_preserves_reply_target() -> N
         IdentityProfile(
             canonical_id="user-01",
             primary_alias="01",
-            platform_bindings={"snowluma:2445955246": "灵丶弈"},
+            platform_bindings={"snowluma:100000001": "灵丶弈"},
             intimacy=0.9,
             updated_at=clock.now(),
         )
@@ -147,16 +147,16 @@ async def test_speaker_uses_plain_text_no_json_and_preserves_reply_target() -> N
     ev = UnifiedEvent(
         event_id="778899",
         platform="snowluma",
-        channel_id="group:486135657",
+        channel_id="group:800000001",
         channel_type="group",
         event_type=EventType.MESSAGE,
         text="呆呆干嘛呢",
         timestamp=clock.now(),
-        raw_meta={"platform_user_id": "2445955246", "display_name": "灵丶弈"},
+        raw_meta={"platform_user_id": "100000001", "display_name": "灵丶弈"},
     )
     enriched = await runtime._identity.enrich(ev, display_name="灵丶弈")  # noqa: SLF001
     runtime._buffer.push(enriched)  # noqa: SLF001
-    outcome = await runtime.process_channel_now("group:486135657")
+    outcome = await runtime.process_channel_now("group:800000001")
     assert outcome == "speak"
 
     main_reqs = [r for r in router.requests if r.channel == BrainChannel.MAIN]
@@ -186,7 +186,7 @@ async def test_cross_channel_anti_repetition_and_continuity_without_dm_leak() ->
         IdentityProfile(
             canonical_id="user-01",
             primary_alias="01",
-            platform_bindings={"snowluma:2445955246": "灵丶弈"},
+            platform_bindings={"snowluma:100000001": "灵丶弈"},
             intimacy=0.9,
             updated_at=clock.now(),
         )
@@ -196,16 +196,16 @@ async def test_cross_channel_anti_repetition_and_continuity_without_dm_leak() ->
     dm_ev = UnifiedEvent(
         event_id="dm-1",
         platform="snowluma",
-        channel_id="dm:2445955246",
+        channel_id="dm:100000001",
         channel_type="dm",
         event_type=EventType.MESSAGE,
         text="我最近失眠有点焦虑",
         timestamp=clock.now(),
-        raw_meta={"platform_user_id": "2445955246", "display_name": "灵丶弈"},
+        raw_meta={"platform_user_id": "100000001", "display_name": "灵丶弈"},
     )
     enriched_dm = await runtime._identity.enrich(dm_ev, display_name="灵丶弈")  # noqa: SLF001
     runtime._buffer.push(enriched_dm)  # noqa: SLF001
-    assert await runtime.process_channel_now("dm:2445955246") == "speak"
+    assert await runtime.process_channel_now("dm:100000001") == "speak"
 
     # Bot's own bubbles are recorded; user's DM message is NOT in anti-repetition buffer
     recent_own = runtime.get_recent_bot_bubbles(clock.now())
@@ -217,16 +217,16 @@ async def test_cross_channel_anti_repetition_and_continuity_without_dm_leak() ->
     grp_ev = UnifiedEvent(
         event_id="grp-1",
         platform="snowluma",
-        channel_id="group:486135657",
+        channel_id="group:800000001",
         channel_type="group",
         event_type=EventType.MESSAGE,
         text="呆呆冒泡",
         timestamp=clock.now(),
-        raw_meta={"platform_user_id": "2445955246", "display_name": "灵丶弈"},
+        raw_meta={"platform_user_id": "100000001", "display_name": "灵丶弈"},
     )
     enriched_grp = await runtime._identity.enrich(grp_ev, display_name="灵丶弈")  # noqa: SLF001
     runtime._buffer.push(enriched_grp)  # noqa: SLF001
-    assert await runtime.process_channel_now("group:486135657") == "speak"
+    assert await runtime.process_channel_now("group:800000001") == "speak"
 
     # Verify cross-channel sanitized hint reached subconscious & speaker WITHOUT DM content
     sub_prompt = [r for r in router.requests if r.channel == BrainChannel.SUBCONSCIOUS][-1].user_prompt
@@ -245,10 +245,10 @@ async def test_cross_channel_anti_repetition_and_continuity_without_dm_leak() ->
     clock.advance(minutes=16)
     assert runtime.get_recent_bot_bubbles(clock.now()) == []
     expired_hint = build_cross_channel_hint(
-        prev_channel_id="dm:2445955246",
+        prev_channel_id="dm:100000001",
         prev_channel_type="dm",
         prev_ts=clock.now() - timedelta(minutes=16),
-        current_channel_id="group:486135657",
+        current_channel_id="group:800000001",
         now=clock.now(),
     )
     assert expired_hint == ""
@@ -267,7 +267,7 @@ async def test_warm_highlights_dynamic_few_shot_recall_and_dm_privacy() -> None:
     await storage.save_feedback(
         UtteranceFeedback(
             utterance_id="utt-dm-secret",
-            channel_id="dm:2445955246",
+            channel_id="dm:100000001",
             bot_bubbles=["私聊悄悄话绝对不能漏到群里"],
             inner_monologue="自然接一句",
             state_snapshot={"energy": 80.0},

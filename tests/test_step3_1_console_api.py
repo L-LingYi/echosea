@@ -627,7 +627,7 @@ async def test_channel_display_names_for_groups_and_dms(tmp_path: Path) -> None:
         IdentityProfile(
             canonical_id="user-lingyi",
             primary_alias="灵弈",
-            platform_bindings={"snowluma:2445955246": "灵丶弈"},
+            platform_bindings={"snowluma:100000001": "灵丶弈"},
             intimacy=0.9,
             updated_at=clock.now(),
         )
@@ -668,7 +668,7 @@ async def test_channel_display_names_for_groups_and_dms(tmp_path: Path) -> None:
 
     await runtime._preload_channel_names()  # noqa: SLF001
     assert runtime.get_channel_name("group:88888") == "City of the sky"
-    assert runtime.get_channel_name("dm:2445955246") == "灵弈"
+    assert runtime.get_channel_name("dm:100000001") == "灵弈"
 
     # Unseen group resolves lazily via get_group_info
     assert await runtime.resolve_channel_name("group:77777") == "测试交流群"
@@ -684,7 +684,7 @@ async def test_channel_display_names_for_groups_and_dms(tmp_path: Path) -> None:
         event_type=EventType.MESSAGE,
         text="呆呆看群名",
         timestamp=clock.now(),
-        raw_meta={"platform_user_id": "2445955246", "display_name": "灵丶弈"},
+        raw_meta={"platform_user_id": "100000001", "display_name": "灵丶弈"},
     )
     await runtime.on_event(ev)
     for _ in range(25):
