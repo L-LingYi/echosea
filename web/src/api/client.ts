@@ -5,7 +5,10 @@ import type {
   EditableConfigPatch,
   EpisodicMemory,
   IdentityProfile,
+  ProviderProbeResponse,
   RuntimeStatus,
+  SearchStrategy,
+  SearchTestResponse,
   StickerEntry,
   StickerListResponse,
   SurfResponse,
@@ -294,5 +297,27 @@ export async function patchConfig(
   return requestJson<EditableConfig>("/api/config", token, {
     method: "PATCH",
     body: JSON.stringify(patch),
+  });
+}
+
+export async function probeProviderModels(
+  token: string,
+  providerId: string
+): Promise<ProviderProbeResponse> {
+  return requestJson<ProviderProbeResponse>(
+    `/api/config/providers/${encodeURIComponent(providerId)}/probe`,
+    token,
+    { method: "POST" }
+  );
+}
+
+export async function testWebSearch(
+  token: string,
+  query: string,
+  strategy?: SearchStrategy
+): Promise<SearchTestResponse> {
+  return requestJson<SearchTestResponse>("/api/config/search/test", token, {
+    method: "POST",
+    body: JSON.stringify({ query, ...(strategy ? { strategy } : {}) }),
   });
 }

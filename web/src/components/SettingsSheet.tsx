@@ -1,53 +1,102 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { createPortal } from "react-dom";
 import {
-  AlertCircle,
   Brain,
   Check,
-  ChevronLeft,
+  Compass,
+  Eye,
   Loader2,
-  Minus,
   Plus,
-  Radio,
+  RefreshCw,
   RotateCcw,
-  Rss,
+  Save,
+  Search,
+  Server,
+  SlidersHorizontal,
   Sparkles,
   Trash2,
-  User,
   Volume2,
   X,
 } from "lucide-react";
-import { ApiError, fetchConfig, patchConfig } from "../api/client";
+import {
+  ApiError,
+  fetchConfig,
+  patchConfig,
+  probeProviderModels,
+  testWebSearch,
+} from "../api/client";
 import type {
+  BrainChannelConfig,
   BrainChannelKey,
   EditableConfig,
+  ProviderConfig,
+  ProviderPreset,
   ReasoningEffort,
+  SearchStrategy,
+  SearchTestResponse,
 } from "../types/console";
 
 interface SettingsSheetProps {
   open: boolean;
   token: string;
   onClose: () => void;
-  onUnauthorized: () => void;
-  onSaved?: () => void;
+  onSaved?: (cfg: EditableConfig) => void;
+  onUnauthorized?: () => void;
 }
 
-const BRAIN_TABS: Array<{ key: BrainChannelKey; label: string; hint: string }> = [
-  { key: "subconscious", label: "潜意识", hint: "快速决策与情绪感知" },
-  { key: "main", label: "主脑", hint: "自然多气泡口语表达" },
-  { key: "dream", label: "夜间做梦", hint: "记忆整理与人格反思" },
+type SettingsTab = "persona" | "models" | "senses" | "behavior";
+
+const SETTINGS_TABS: Array<{ key: SettingsTab; label: string }> = [
+  { key: "persona", label: "人设" },
+  { key: "models", label: "模型" },
+  { key: "senses", label: "感官" },
+  { key: "behavior", label: "行为" },
+];
+
+const BRAIN_META: Array<{
+  key: BrainChannelKey;
+  label: string;
+  desc: string;
+}> = [
+  {
+    key: "subconscious",
+    label: "潜意识",
+    desc: "直觉独白与意图判定，建议低延迟快模型",
+  },
+  {
+    key: "main",
+    label: "主脑",
+    desc: "日常气泡对话与语气表达，追求松弛自然",
+  },
+  {
+    key: "dream",
+    label: "夜间做梦",
+    desc: "每日记忆沉淀、群梗进化与人格微调提案",
+  },
+  {
+    key: "vision",
+    label: "视觉看图",
+    desc: "群聊按需看图与表情包偷图自动打标签",
+  },
 ];
 
 const REASONING_OPTIONS: Array<{ value: ReasoningEffort; label: string }> = [
-  { value: "", label: "模型默认" },
-  { value: "none", label: "关闭 none" },
-  { value: "low", label: "轻思考 low" },
-  { value: "medium", label: "中等 medium" },
+  { value: "", label: "跟随默认" },
+  { value: "none", label: "none" },
+  { value: "low", label: "low" },
+  { value: "medium", label: "medium" },
+  { value: "high", label: "high" },
 ];
 
-const MAX_TOKEN_PRESETS = [512, 1024, 2048, 3072, 4096];
+const SEARCH_STRATEGIES: Array<{ value: SearchStrategy; label: string; hint: string }> = [
+  { value: "tavily_first", label: "Tavily 优先", hint: "Tavily 失败或空结果自动降级 DeepSeek" },
+  { value: "deepseek_first", label: "DeepSeek 优先", hint: "DeepSeek 官方搜索优先，失败降级 Tavily" },
+  { value: "tavily_only", label: "仅 Tavily", hint: "仅使用 Tavily 搜索" },
+  { value: "deepseek_only", label: "仅 DeepSeek", hint: "仅使用 DeepSeek 官方搜索" },
+  { value: "searxng_only", label: "仅 SearXNG", hint: "仅使用自建 SearXNG 实例" },
+];
 
-function cloneConfig(cfg: EditableConfig): EditableConfig {
+function deepCloneConfig(cfg: EditableConfig): EditableConfig {
   return JSON.parse(JSON.stringify(cfg)) as EditableConfig;
 }
 
@@ -55,157 +104,146 @@ export function SettingsSheet({
   open,
   token,
   onClose,
-  onUnauthorized,
   onSaved,
+  onUnauthorized,
 }: SettingsSheetProps) {
-  const [baseline, setBaseline] = useState<EditableConfig | null>(null);
-  const [draft, setDraft] = useState<EditableConfig | null>(null);
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
-  const [loadError, setLoadError] = useState("");
-  const [toast, setToast] = useState<{
-    type: "success" | "error";
-    text: string;
-  } | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [saveToast, setSaveToast] = useState<string | null>(null);
 
-  const [activeBrain, setActiveBrain] = useState<BrainChannelKey>("main");
-  const [presetTarget, setPresetTarget] = useState<"model" | "fallback_model">(
-    "model"
-  );
+  const [initial, setInitial] = useState<EditableConfig | null>(null);
+  const [draft, setDraft] = useState<EditableConfig | null>(null);
+
+  const [activeTab, setActiveTab] = useState<SettingsTab>("persona");
+  const [activeBrain, setActiveBrain] = useState<BrainChannelKey>("subconscious");
+
+  // Persona inputs
   const [aliasInput, setAliasInput] = useState("");
   const [anchorInput, setAnchorInput] = useState("");
+
+  // Provider inputs & probe states
+  const [expandedProviderId, setExpandedProviderId] = useState<string | null>(null);
+  const [customModelInputs, setCustomModelInputs] = useState<Record<string, string>>({});
+  const [probingId, setProbingId] = useState<string | null>(null);
+  const [probeMessages, setProbeMessages] = useState<
+    Record<string, { ok: boolean; text: string; fetchedModels?: string[] }>
+  >({});
+
+  // Search test state
+  const [searchQuery, setSearchQuery] = useState("2026 B站热梗");
+  const [testingSearch, setTestingSearch] = useState(false);
+  const [searchResult, setSearchResult] = useState<SearchTestResponse | null>(null);
+
+  // Feed inputs
   const [feedNameInput, setFeedNameInput] = useState("");
   const [feedUrlInput, setFeedUrlInput] = useState("");
 
-  const showToast = useCallback((type: "success" | "error", text: string) => {
-    setToast({ type, text });
-  }, []);
-
-  useEffect(() => {
-    if (!toast) return;
-    const timer = window.setTimeout(() => setToast(null), 3200);
-    return () => window.clearTimeout(timer);
-  }, [toast]);
-
-  const loadConfig = useCallback(async () => {
-    if (!token) return;
-    setLoading(true);
-    setLoadError("");
-    try {
-      const cfg = await fetchConfig(token);
-      setBaseline(cloneConfig(cfg));
-      setDraft(cloneConfig(cfg));
-    } catch (err) {
-      if (err instanceof ApiError && err.status === 401) {
-        onUnauthorized();
-        return;
-      }
-      setLoadError(
-        err instanceof ApiError ? err.message : "加载配置失败，请稍后重试"
-      );
-    } finally {
-      setLoading(false);
-    }
-  }, [token, onUnauthorized]);
-
-  useEffect(() => {
-    if (open) {
-      void loadConfig();
-    }
-  }, [open, loadConfig]);
-
-  // Close on Escape & lock background scroll
   useEffect(() => {
     if (!open) return;
     const prevOverflow = document.body.style.overflow;
     document.body.style.overflow = "hidden";
-    const onKeyDown = (e: KeyboardEvent) => {
+    const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") onClose();
     };
-    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("keydown", onKey);
     return () => {
       document.body.style.overflow = prevOverflow;
-      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("keydown", onKey);
     };
   }, [open, onClose]);
 
+  useEffect(() => {
+    if (!open || !token) return;
+    let cancelled = false;
+    setLoading(true);
+    setLoadError(null);
+    setSaveError(null);
+    setSaveToast(null);
+    fetchConfig(token)
+      .then((cfg) => {
+        if (cancelled) return;
+        setInitial(deepCloneConfig(cfg));
+        setDraft(deepCloneConfig(cfg));
+      })
+      .catch((err: unknown) => {
+        if (cancelled) return;
+        if (err instanceof ApiError && err.status === 401) {
+          onUnauthorized?.();
+          return;
+        }
+        setLoadError(err instanceof Error ? err.message : "加载配置失败");
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, token, onUnauthorized]);
+
   const isDirty = useMemo(() => {
-    if (!baseline || !draft) return false;
-    return JSON.stringify(baseline) !== JSON.stringify(draft);
-  }, [baseline, draft]);
-
-  if (!open || typeof document === "undefined") return null;
-
-  const handleReset = () => {
-    if (!baseline) return;
-    setDraft(cloneConfig(baseline));
-    setAliasInput("");
-    setAnchorInput("");
-    setFeedNameInput("");
-    setFeedUrlInput("");
-    showToast("success", "已还原未保存的更改");
-  };
-
-  const handleSave = async () => {
-    if (!draft || saving) return;
-    setSaving(true);
-    try {
-      const updated = await patchConfig(token, {
+    if (!initial || !draft) return false;
+    return (
+      JSON.stringify({
+        persona: initial.persona,
+        providers: initial.providers,
+        channels: initial.channels,
+        behavior: initial.behavior,
+      }) !==
+      JSON.stringify({
         persona: draft.persona,
+        providers: draft.providers,
         channels: draft.channels,
         behavior: draft.behavior,
-      });
-      setBaseline(cloneConfig(updated));
-      setDraft(cloneConfig(updated));
-      showToast("success", "配置已落盘并热生效");
-      onSaved?.();
-    } catch (err) {
-      if (err instanceof ApiError && err.status === 401) {
-        onUnauthorized();
-        return;
-      }
-      const msg =
-        err instanceof ApiError
-          ? err.detail || err.message
-          : "保存失败，请检查网络或参数";
-      showToast("error", msg);
-    } finally {
-      setSaving(false);
-    }
-  };
+      })
+    );
+  }, [initial, draft]);
+
+  if (!open) return null;
 
   // --- Persona helpers ---
   const addAlias = () => {
     if (!draft) return;
-    const val = aliasInput.trim();
-    if (!val) return;
-    if (draft.persona.self_aliases.includes(val)) {
+    const v = aliasInput.trim();
+    if (!v || draft.persona.self_aliases.includes(v)) {
       setAliasInput("");
-      return;
-    }
-    if (draft.persona.self_aliases.length >= 12) {
-      showToast("error", "外号最多保留 12 个");
       return;
     }
     setDraft({
       ...draft,
       persona: {
         ...draft.persona,
-        self_aliases: [...draft.persona.self_aliases, val],
+        self_aliases: [...draft.persona.self_aliases, v],
       },
     });
     setAliasInput("");
   };
 
-  const removeAlias = (target: string) => {
+  const removeAlias = (alias: string) => {
     if (!draft) return;
     setDraft({
       ...draft,
       persona: {
         ...draft.persona,
-        self_aliases: draft.persona.self_aliases.filter((a) => a !== target),
+        self_aliases: draft.persona.self_aliases.filter((a) => a !== alias),
       },
     });
+  };
+
+  const addAnchor = () => {
+    if (!draft) return;
+    const v = anchorInput.trim();
+    if (!v || draft.persona.anchors.length >= 6) return;
+    setDraft({
+      ...draft,
+      persona: {
+        ...draft.persona,
+        anchors: [...draft.persona.anchors, v],
+      },
+    });
+    setAnchorInput("");
   };
 
   const updateAnchor = (index: number, value: string) => {
@@ -224,44 +262,169 @@ export function SettingsSheet({
       ...draft,
       persona: {
         ...draft.persona,
-        anchors: draft.persona.anchors.filter((_, i) => i !== index),
+        anchors: draft.persona.anchors.filter((_, idx) => idx !== index),
       },
     });
   };
 
-  const addAnchor = () => {
+  // --- Provider helpers ---
+  const addProviderFromPreset = (preset: ProviderPreset) => {
     if (!draft) return;
-    const val = anchorInput.trim();
-    if (!val) return;
-    if (draft.persona.anchors.length >= 6) {
-      showToast("error", "生活底色锚点最多 6 条");
-      return;
+    let newId = preset.id;
+    let suffix = 2;
+    while (draft.providers.some((p) => p.id === newId)) {
+      newId = `${preset.id}_${suffix}`;
+      suffix += 1;
     }
+    const added: ProviderConfig = {
+      id: newId,
+      label: suffix > 2 ? `${preset.label} ${suffix - 1}` : preset.label,
+      default_base_url: preset.default_base_url,
+      base_url_env: preset.base_url_env,
+      api_key_env: preset.api_key_env,
+      fallback_api_key_env: preset.fallback_api_key_env,
+      key_configured: false,
+      extra_headers: { ...preset.extra_headers },
+      models: [...preset.models],
+    };
     setDraft({
       ...draft,
-      persona: {
-        ...draft.persona,
-        anchors: [...draft.persona.anchors, val],
-      },
+      providers: [...draft.providers, added],
     });
-    setAnchorInput("");
+    setExpandedProviderId(newId);
+  };
+
+  const updateProvider = (id: string, patch: Partial<ProviderConfig>) => {
+    if (!draft) return;
+    setDraft({
+      ...draft,
+      providers: draft.providers.map((p) => (p.id === id ? { ...p, ...patch } : p)),
+    });
+  };
+
+  const removeProvider = (id: string) => {
+    if (!draft || draft.providers.length <= 1) return;
+    const remaining = draft.providers.filter((p) => p.id !== id);
+    const fallbackProvId = remaining[0].id;
+    const nextChannels = { ...draft.channels };
+    (["subconscious", "main", "dream", "vision"] as BrainChannelKey[]).forEach((k) => {
+      if (nextChannels[k].provider === id) {
+        nextChannels[k] = { ...nextChannels[k], provider: fallbackProvId };
+      }
+    });
+    setDraft({
+      ...draft,
+      providers: remaining,
+      channels: nextChannels,
+    });
+  };
+
+  const addModelToProvider = (providerId: string, modelName?: string) => {
+    if (!draft) return;
+    const raw = (modelName ?? customModelInputs[providerId] ?? "").trim();
+    if (!raw) return;
+    const prov = draft.providers.find((p) => p.id === providerId);
+    if (!prov || prov.models.includes(raw)) {
+      setCustomModelInputs((prev) => ({ ...prev, [providerId]: "" }));
+      return;
+    }
+    updateProvider(providerId, { models: [...prov.models, raw] });
+    if (!modelName) {
+      setCustomModelInputs((prev) => ({ ...prev, [providerId]: "" }));
+    }
+  };
+
+  const removeModelFromProvider = (providerId: string, modelName: string) => {
+    if (!draft) return;
+    const prov = draft.providers.find((p) => p.id === providerId);
+    if (!prov) return;
+    updateProvider(providerId, {
+      models: prov.models.filter((m) => m !== modelName),
+    });
+  };
+
+  const handleProbeProvider = async (providerId: string) => {
+    setProbingId(providerId);
+    setProbeMessages((prev) => ({ ...prev, [providerId]: { ok: true, text: "正在探测 /models…" } }));
+    try {
+      const res = await probeProviderModels(token, providerId);
+      setProbeMessages((prev) => ({
+        ...prev,
+        [providerId]: {
+          ok: res.ok,
+          text: res.ok
+            ? `拉取成功：共 ${res.count} 个模型（${res.elapsed_ms}ms），点击下方胶囊加入库`
+            : res.error || "探测失败",
+          fetchedModels: res.models,
+        },
+      }));
+    } catch (err: unknown) {
+      if (err instanceof ApiError && err.status === 401) {
+        onUnauthorized?.();
+        return;
+      }
+      setProbeMessages((prev) => ({
+        ...prev,
+        [providerId]: {
+          ok: false,
+          text:
+            err instanceof Error
+              ? err.message
+              : "拉取失败（如刚新增供应商，请先点下方保存并热生效）",
+        },
+      }));
+    } finally {
+      setProbingId(null);
+    }
   };
 
   // --- Channel helpers ---
-  const patchActiveChannel = (
-    patch: Partial<EditableConfig["channels"][BrainChannelKey]>
+  const updateChannel = (
+    brain: BrainChannelKey,
+    patch: Partial<BrainChannelConfig>
   ) => {
     if (!draft) return;
     setDraft({
       ...draft,
       channels: {
         ...draft.channels,
-        [activeBrain]: {
-          ...draft.channels[activeBrain],
+        [brain]: {
+          ...draft.channels[brain],
           ...patch,
         },
       },
     });
+  };
+
+  // --- Search test ---
+  const handleTestSearch = async () => {
+    if (!draft || !searchQuery.trim()) return;
+    setTestingSearch(true);
+    setSearchResult(null);
+    try {
+      const res = await testWebSearch(
+        token,
+        searchQuery.trim(),
+        draft.behavior.search_strategy
+      );
+      setSearchResult(res);
+    } catch (err: unknown) {
+      if (err instanceof ApiError && err.status === 401) {
+        onUnauthorized?.();
+        return;
+      }
+      setSearchResult({
+        ok: false,
+        query: searchQuery.trim(),
+        strategy: draft.behavior.search_strategy,
+        engine: "none",
+        elapsed_ms: 0,
+        items: [],
+        errors: [err instanceof Error ? err.message : "测试请求失败"],
+      });
+    } finally {
+      setTestingSearch(false);
+    }
   };
 
   // --- Feed helpers ---
@@ -269,14 +432,7 @@ export function SettingsSheet({
     if (!draft) return;
     const name = feedNameInput.trim();
     const url = feedUrlInput.trim();
-    if (!name || !url) {
-      showToast("error", "请填写 RSS 源名称与链接");
-      return;
-    }
-    if (!url.startsWith("http://") && !url.startsWith("https://")) {
-      showToast("error", "RSS 链接必须以 http:// 或 https:// 开头");
-      return;
-    }
+    if (!name || !url) return;
     setDraft({
       ...draft,
       behavior: {
@@ -294,153 +450,167 @@ export function SettingsSheet({
       ...draft,
       behavior: {
         ...draft.behavior,
-        surf_feeds: draft.behavior.surf_feeds.filter((_, i) => i !== index),
+        surf_feeds: draft.behavior.surf_feeds.filter((_, idx) => idx !== index),
       },
     });
   };
 
-  const togglePresetFeed = (preset: { name: string; url: string }) => {
+  const togglePresetFeed = (name: string, url: string) => {
     if (!draft) return;
-    const exists = draft.behavior.surf_feeds.some(
-      (f) => f.url === preset.url || f.name === preset.name
-    );
+    const exists = draft.behavior.surf_feeds.some((f) => f.url === url);
     if (exists) {
       setDraft({
         ...draft,
         behavior: {
           ...draft.behavior,
-          surf_feeds: draft.behavior.surf_feeds.filter(
-            (f) => f.url !== preset.url && f.name !== preset.name
-          ),
+          surf_feeds: draft.behavior.surf_feeds.filter((f) => f.url !== url),
         },
       });
     } else {
-      if (draft.behavior.surf_feeds.length >= 20) {
-        showToast("error", "冲浪订阅源最多配置 20 条");
-        return;
-      }
       setDraft({
         ...draft,
         behavior: {
           ...draft.behavior,
-          surf_feeds: [
-            ...draft.behavior.surf_feeds,
-            { name: preset.name, url: preset.url },
-          ],
+          surf_feeds: [...draft.behavior.surf_feeds, { name, url }],
         },
       });
     }
   };
 
-  const activeCh = draft ? draft.channels[activeBrain] : null;
+  // --- Save & Reset ---
+  const handleReset = () => {
+    if (!initial) return;
+    setDraft(deepCloneConfig(initial));
+    setSaveError(null);
+    setSaveToast(null);
+  };
+
+  const handleSave = async () => {
+    if (!draft) return;
+    setSaving(true);
+    setSaveError(null);
+    setSaveToast(null);
+    try {
+      const updated = await patchConfig(token, {
+        persona: draft.persona,
+        providers: draft.providers.map(({ key_configured: _kc, ...rest }) => rest),
+        channels: draft.channels,
+        behavior: draft.behavior,
+      });
+      setInitial(deepCloneConfig(updated));
+      setDraft(deepCloneConfig(updated));
+      setSaveToast("已写入 models.yaml 并即时热生效");
+      onSaved?.(updated);
+      window.setTimeout(() => setSaveToast(null), 2600);
+    } catch (err: unknown) {
+      if (err instanceof ApiError && err.status === 401) {
+        onUnauthorized?.();
+        return;
+      }
+      setSaveError(err instanceof Error ? err.message : "保存失败，请检查参数");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const currentBrainCfg = draft?.channels[activeBrain];
+  const boundProvider = draft?.providers.find(
+    (p) => p.id === currentBrainCfg?.provider
+  );
+  const modelCandidateList =
+    boundProvider && boundProvider.models.length > 0
+      ? boundProvider.models
+      : draft?.model_presets || [];
 
   return createPortal(
     <div
-      className="fixed inset-0 z-[60] flex flex-col bg-[#F5F5F7]/92 backdrop-blur-2xl transition-opacity dark:bg-[#09090B]/94"
+      className="fixed inset-0 z-[60] flex items-end justify-center sm:items-center sm:p-4"
       role="dialog"
       aria-modal="true"
       aria-label="配置中心"
     >
-      {/* Sticky Top Bar */}
-      <header className="sticky top-0 z-20 border-b border-black/[0.06] bg-white/75 backdrop-blur-xl dark:border-white/[0.08] dark:bg-zinc-950/75">
-        <div className="mx-auto flex w-full max-w-3xl items-center justify-between px-3 pt-[max(10px,env(safe-area-inset-top))] pb-2.5">
+      <div
+        className="fixed inset-0 bg-ink-900/35 backdrop-blur-sm animate-fade-in"
+        onClick={onClose}
+      />
+
+      <div className="relative z-10 flex h-[92dvh] w-full max-w-2xl flex-col overflow-hidden rounded-t-[28px] border border-white/80 bg-[#F6F9FC] shadow-2xl animate-sheet-up sm:h-[88dvh] sm:rounded-[28px]">
+        {/* Header */}
+        <div className="flex items-center justify-between border-b border-ink-900/8 bg-white/85 px-5 py-3.5 backdrop-blur-md">
+          <div className="flex items-center gap-2.5">
+            <div className="flex h-9 w-9 items-center justify-center rounded-2xl bg-gradient-to-br from-sea-500 to-teal-400 text-white shadow-sm">
+              <SlidersHorizontal className="h-4.5 w-4.5" />
+            </div>
+            <div>
+              <h2 className="text-[15px] font-semibold text-ink-900">
+                详细配置中心
+              </h2>
+              <p className="text-[11px] text-ink-500">
+                仅读写 models.yaml · 密钥严格留存环境变量
+              </p>
+            </div>
+          </div>
           <button
             type="button"
             onClick={onClose}
-            className="flex h-11 min-w-[44px] items-center gap-0.5 rounded-full px-2 text-[15px] font-medium text-sky-600 transition active:scale-95 dark:text-sky-400"
+            className="flex h-9 w-9 items-center justify-center rounded-full bg-ink-900/5 text-ink-600 transition hover:bg-ink-900/10 active:scale-95"
+            aria-label="关闭配置中心"
           >
-            <ChevronLeft className="h-5 w-5" />
-            <span>返回</span>
+            <X className="h-4 w-4" />
           </button>
+        </div>
 
-          <div className="text-center">
-            <h2 className="text-[16px] font-semibold tracking-tight text-zinc-900 dark:text-zinc-50">
-              配置中心
-            </h2>
-            <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
-              models.yaml · 改完即刻热生效
-            </p>
-          </div>
-
-          <div className="flex h-11 min-w-[64px] items-center justify-end pr-2">
-            {isDirty ? (
-              <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/15 px-2.5 py-1 text-[11px] font-medium text-amber-700 dark:text-amber-300">
-                未保存
-              </span>
-            ) : (
-              <span className="inline-flex items-center gap-1 text-[11px] text-zinc-400 dark:text-zinc-500">
-                已同步
-              </span>
-            )}
+        {/* Sticky 4-Tab Pill Bar */}
+        <div className="sticky top-0 z-10 border-b border-ink-900/6 bg-white/80 px-4 py-2.5 backdrop-blur-md">
+          <div className="grid grid-cols-4 gap-1.5 rounded-2xl bg-ink-900/5 p-1">
+            {SETTINGS_TABS.map((t) => {
+              const active = activeTab === t.key;
+              return (
+                <button
+                  key={t.key}
+                  type="button"
+                  onClick={() => setActiveTab(t.key)}
+                  className={`rounded-xl py-2 text-[13px] font-semibold transition ${
+                    active
+                      ? "bg-white text-sea-700 shadow-sm"
+                      : "text-ink-500 hover:text-ink-800"
+                  }`}
+                >
+                  {t.label}
+                </button>
+              );
+            })}
           </div>
         </div>
-      </header>
 
-      {/* Toast Notification */}
-      {toast && (
-        <div className="pointer-events-none fixed inset-x-0 top-[calc(max(10px,env(safe-area-inset-top))+58px)] z-50 flex justify-center px-4">
-          <div
-            className={`flex max-w-md items-center gap-2 rounded-full px-4 py-2.5 text-[13px] font-medium shadow-lg backdrop-blur-xl ${
-              toast.type === "success"
-                ? "bg-emerald-600/95 text-white"
-                : "bg-rose-600/95 text-white"
-            }`}
-          >
-            {toast.type === "success" ? (
-              <Check className="h-4 w-4 shrink-0" />
-            ) : (
-              <AlertCircle className="h-4 w-4 shrink-0" />
-            )}
-            <span className="leading-snug">{toast.text}</span>
-          </div>
-        </div>
-      )}
-
-      {/* Scrollable Body */}
-      <div className="flex-1 overflow-y-auto overscroll-contain">
-        <div className="mx-auto w-full max-w-3xl space-y-5 px-4 pt-4 pb-[calc(112px+env(safe-area-inset-bottom))]">
-          {loading && !draft && (
-            <div className="flex flex-col items-center justify-center gap-2.5 py-20 text-[14px] text-zinc-500 dark:text-zinc-400">
-              <Loader2 className="h-5 w-5 animate-spin" />
-              <span>正在读取配置…</span>
+        {/* Scrollable Body */}
+        <div className="flex-1 overflow-y-auto px-4 py-4 pb-8 space-y-4">
+          {loading ? (
+            <div className="flex flex-col items-center justify-center py-20 text-ink-500">
+              <Loader2 className="h-6 w-6 animate-spin text-sea-500" />
+              <p className="mt-2.5 text-xs">正在读取配置…</p>
             </div>
-          )}
-
-          {loadError && !draft && (
-            <div className="glass-card rounded-[24px] p-5 text-center">
-              <p className="text-[14px] text-rose-600 dark:text-rose-400">
-                {loadError}
-              </p>
-              <button
-                type="button"
-                onClick={() => void loadConfig()}
-                className="mt-3 rounded-full bg-zinc-900 px-4 py-2 text-[13px] font-medium text-white dark:bg-zinc-100 dark:text-zinc-900"
-              >
-                重试
-              </button>
+          ) : loadError ? (
+            <div className="rounded-2xl border border-coral-200 bg-coral-50/90 p-4 text-sm text-coral-600">
+              {loadError}
             </div>
-          )}
-
-          {draft && activeCh && (
+          ) : draft ? (
             <>
-              {/* Section 1: 人格与自称 */}
-              <section className="space-y-2">
-                <div className="flex items-center gap-1.5 px-1 text-[12px] font-semibold tracking-wide text-zinc-500 dark:text-zinc-400">
-                  <User className="h-3.5 w-3.5" />
-                  <span>人格与自称</span>
-                </div>
+              {/* TAB 1: 人设 */}
+              {activeTab === "persona" && (
+                <section className="rounded-3xl border border-white/85 bg-white/85 p-4 shadow-soft space-y-4">
+                  <div className="flex items-center gap-2">
+                    <Sparkles className="h-4 w-4 text-sea-600" />
+                    <h3 className="text-[14px] font-semibold text-ink-900">
+                      人格底色与自称
+                    </h3>
+                  </div>
 
-                <div className="glass-card space-y-4 rounded-[24px] border border-black/[0.06] p-4 dark:border-white/[0.08]">
-                  {/* 主名字 */}
-                  <div className="space-y-1.5">
-                    <label
-                      htmlFor="cfg-persona-name"
-                      className="block text-[13px] font-medium text-zinc-700 dark:text-zinc-300"
-                    >
+                  <div>
+                    <label className="mb-1.5 block text-xs font-medium text-ink-600">
                       主名字
                     </label>
                     <input
-                      id="cfg-persona-name"
                       type="text"
                       value={draft.persona.name}
                       onChange={(e) =>
@@ -449,41 +619,34 @@ export function SettingsSheet({
                           persona: { ...draft.persona, name: e.target.value },
                         })
                       }
+                      maxLength={32}
+                      className="w-full rounded-2xl border border-ink-900/10 bg-white px-3.5 py-2.5 text-sm text-ink-900 outline-none focus:border-sea-500"
                       placeholder="例如：小呆呆"
-                      className="w-full rounded-[14px] border border-black/[0.08] bg-white/80 px-3.5 py-2.5 text-[16px] text-zinc-900 outline-none transition focus:border-sky-500 dark:border-white/[0.1] dark:bg-zinc-900/70 dark:text-zinc-50"
                     />
                   </div>
 
-                  {/* 外号胶囊 */}
-                  <div className="space-y-2">
-                    <div className="flex items-center justify-between">
-                      <span className="text-[13px] font-medium text-zinc-700 dark:text-zinc-300">
-                        自称与外号
-                      </span>
-                      <span className="tabular-nums text-[11px] text-zinc-400">
-                        {draft.persona.self_aliases.length} / 12
-                      </span>
-                    </div>
-
-                    <div className="flex flex-wrap gap-2">
+                  <div>
+                    <label className="mb-1.5 block text-xs font-medium text-ink-600">
+                      自称 / 群友常用外号（非 @ 也能自然感知）
+                    </label>
+                    <div className="mb-2 flex flex-wrap gap-1.5">
                       {draft.persona.self_aliases.map((alias) => (
                         <span
                           key={alias}
-                          className="inline-flex items-center gap-1 rounded-full border border-black/[0.06] bg-zinc-900/[0.05] py-1.5 pr-2 pl-3 text-[13px] text-zinc-800 dark:border-white/[0.08] dark:bg-white/[0.08] dark:text-zinc-100"
+                          className="inline-flex items-center gap-1 rounded-full border border-sea-200 bg-sea-50/80 px-2.5 py-1 text-xs font-medium text-sea-700"
                         >
-                          <span>{alias}</span>
+                          {alias}
                           <button
                             type="button"
                             onClick={() => removeAlias(alias)}
-                            aria-label={`删除外号 ${alias}`}
-                            className="flex h-5 w-5 items-center justify-center rounded-full text-zinc-400 transition hover:bg-black/10 hover:text-zinc-700 dark:hover:bg-white/15 dark:hover:text-zinc-100"
+                            className="rounded-full p-0.5 text-sea-500 hover:bg-sea-200/60"
+                            aria-label={`移除外号 ${alias}`}
                           >
-                            <X className="h-3.5 w-3.5" />
+                            <X className="h-3 w-3" />
                           </button>
                         </span>
                       ))}
                     </div>
-
                     <div className="flex gap-2">
                       <input
                         type="text"
@@ -495,359 +658,549 @@ export function SettingsSheet({
                             addAlias();
                           }
                         }}
-                        placeholder="输入新外号，回车或点添加"
-                        className="min-w-0 flex-1 rounded-[14px] border border-black/[0.08] bg-white/80 px-3.5 py-2 text-[16px] text-zinc-900 outline-none transition focus:border-sky-500 dark:border-white/[0.1] dark:bg-zinc-900/70 dark:text-zinc-50"
+                        placeholder="输入新称呼回车添加"
+                        className="flex-1 rounded-2xl border border-ink-900/10 bg-white px-3 py-2 text-xs text-ink-900 outline-none focus:border-sea-500"
                       />
                       <button
                         type="button"
                         onClick={addAlias}
-                        className="flex h-11 shrink-0 items-center gap-1 rounded-[14px] bg-zinc-900 px-4 text-[14px] font-medium text-white transition active:scale-95 dark:bg-zinc-100 dark:text-zinc-900"
+                        className="inline-flex items-center gap-1 rounded-2xl bg-sea-50 px-3 py-2 text-xs font-medium text-sea-700 hover:bg-sea-100"
                       >
-                        <Plus className="h-4 w-4" />
-                        <span>添加</span>
+                        <Plus className="h-3.5 w-3.5" />
+                        添加
                       </button>
                     </div>
                   </div>
 
-                  {/* 生活底色锚点 */}
-                  <div className="space-y-2 border-t border-black/[0.05] pt-3.5 dark:border-white/[0.07]">
-                    <div className="flex items-center justify-between">
-                      <span className="text-[13px] font-medium text-zinc-700 dark:text-zinc-300">
-                        生活底色锚点
-                      </span>
-                      <span className="tabular-nums text-[11px] text-zinc-400">
-                        {draft.persona.anchors.length} / 6
+                  <div>
+                    <div className="mb-1.5 flex items-center justify-between">
+                      <label className="text-xs font-medium text-ink-600">
+                        生活底色锚点（最多 6 条）
+                      </label>
+                      <span className="text-[11px] text-ink-400">
+                        {draft.persona.anchors.length}/6
                       </span>
                     </div>
-
                     <div className="space-y-2">
                       {draft.persona.anchors.map((anchor, idx) => (
-                        <div key={idx} className="flex items-start gap-2">
+                        <div key={idx} className="flex items-center gap-2">
                           <input
                             type="text"
                             value={anchor}
                             onChange={(e) => updateAnchor(idx, e.target.value)}
-                            className="min-w-0 flex-1 rounded-[14px] border border-black/[0.08] bg-white/80 px-3 py-2 text-[16px] text-zinc-900 outline-none transition focus:border-sky-500 dark:border-white/[0.1] dark:bg-zinc-900/70 dark:text-zinc-50"
+                            className="flex-1 rounded-2xl border border-ink-900/10 bg-white px-3 py-2 text-xs text-ink-800 outline-none focus:border-sea-500"
                           />
                           <button
                             type="button"
                             onClick={() => removeAnchor(idx)}
-                            aria-label={`删除锚点 ${idx + 1}`}
-                            className="flex h-11 w-11 shrink-0 items-center justify-center rounded-[14px] border border-black/[0.06] text-zinc-400 transition hover:text-rose-500 active:scale-95 dark:border-white/[0.08]"
+                            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl text-ink-400 hover:bg-coral-50 hover:text-coral-500"
+                            aria-label="删除底色锚点"
                           >
-                            <Trash2 className="h-4 w-4" />
+                            <Trash2 className="h-3.5 w-3.5" />
                           </button>
                         </div>
                       ))}
+                      {draft.persona.anchors.length < 6 && (
+                        <div className="flex gap-2">
+                          <input
+                            type="text"
+                            value={anchorInput}
+                            onChange={(e) => setAnchorInput(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter") {
+                                e.preventDefault();
+                                addAnchor();
+                              }
+                            }}
+                            placeholder="新增一条性格锚点…"
+                            className="flex-1 rounded-2xl border border-dashed border-ink-900/15 bg-ink-900/[0.02] px-3 py-2 text-xs text-ink-800 outline-none focus:border-sea-500 focus:bg-white"
+                          />
+                          <button
+                            type="button"
+                            onClick={addAnchor}
+                            className="inline-flex items-center gap-1 rounded-2xl bg-sea-50 px-3 py-2 text-xs font-medium text-sea-700 hover:bg-sea-100"
+                          >
+                            <Plus className="h-3.5 w-3.5" />
+                            添加
+                          </button>
+                        </div>
+                      )}
                     </div>
+                  </div>
+                </section>
+              )}
 
-                    {draft.persona.anchors.length < 6 ? (
-                      <div className="flex gap-2">
-                        <input
-                          type="text"
-                          value={anchorInput}
-                          onChange={(e) => setAnchorInput(e.target.value)}
-                          onKeyDown={(e) => {
-                            if (e.key === "Enter") {
-                              e.preventDefault();
-                              addAnchor();
-                            }
-                          }}
-                          placeholder="新增一条性格/生活锚点…"
-                          className="min-w-0 flex-1 rounded-[14px] border border-dashed border-black/[0.14] bg-white/60 px-3.5 py-2 text-[16px] text-zinc-900 outline-none transition focus:border-sky-500 dark:border-white/[0.15] dark:bg-zinc-900/50 dark:text-zinc-50"
-                        />
-                        <button
-                          type="button"
-                          onClick={addAnchor}
-                          className="flex h-11 shrink-0 items-center gap-1 rounded-[14px] border border-black/[0.08] bg-white/80 px-3.5 text-[14px] font-medium text-zinc-800 transition active:scale-95 dark:border-white/[0.1] dark:bg-zinc-800/80 dark:text-zinc-100"
-                        >
-                          <Plus className="h-4 w-4" />
-                          <span>新增</span>
-                        </button>
+              {/* TAB 2: 模型（供应商与模型库 + 四脑区路由） */}
+              {activeTab === "models" && (
+                <>
+                  {/* Card A: Providers & Model Library */}
+                  <section className="rounded-3xl border border-white/85 bg-white/85 p-4 shadow-soft space-y-3.5">
+                    <div className="flex items-center justify-between">
+                      <div className="flex items-center gap-2">
+                        <Server className="h-4 w-4 text-sea-600" />
+                        <h3 className="text-[14px] font-semibold text-ink-900">
+                          供应商与模型库
+                        </h3>
                       </div>
-                    ) : (
-                      <p className="text-[12px] text-zinc-400">
-                        已达 6 条锚点上限，可先精简或直接修改现有条目。
-                      </p>
-                    )}
-                  </div>
-                </div>
-              </section>
-
-              {/* Section 2: 脑区模型与手感 */}
-              <section className="space-y-2">
-                <div className="flex items-center gap-1.5 px-1 text-[12px] font-semibold tracking-wide text-zinc-500 dark:text-zinc-400">
-                  <Brain className="h-3.5 w-3.5" />
-                  <span>脑区模型与手感</span>
-                </div>
-
-                <div className="glass-card space-y-4 rounded-[24px] border border-black/[0.06] p-4 dark:border-white/[0.08]">
-                  {/* Brain Segmented Control */}
-                  <div className="grid grid-cols-3 gap-1 rounded-[16px] bg-black/[0.05] p-1 dark:bg-white/[0.07]">
-                    {BRAIN_TABS.map((tab) => {
-                      const active = activeBrain === tab.key;
-                      return (
-                        <button
-                          key={tab.key}
-                          type="button"
-                          onClick={() => setActiveBrain(tab.key)}
-                          className={`flex h-10 flex-col items-center justify-center rounded-[12px] text-[13px] font-medium transition ${
-                            active
-                              ? "bg-white text-zinc-900 shadow-sm dark:bg-zinc-800 dark:text-zinc-50"
-                              : "text-zinc-500 hover:text-zinc-800 dark:text-zinc-400 dark:hover:text-zinc-200"
-                          }`}
-                        >
-                          <span>{tab.label}</span>
-                        </button>
-                      );
-                    })}
-                  </div>
-
-                  <p className="text-[12px] text-zinc-500 dark:text-zinc-400">
-                    {BRAIN_TABS.find((t) => t.key === activeBrain)?.hint}
-                  </p>
-
-                  {/* Model & Fallback Inputs */}
-                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                    <div className="space-y-1.5">
-                      <label className="flex items-center justify-between text-[13px] font-medium text-zinc-700 dark:text-zinc-300">
-                        <span>主模型</span>
-                        {presetTarget === "model" && (
-                          <span className="text-[11px] text-sky-600 dark:text-sky-400">
-                            预设填入目标
-                          </span>
-                        )}
-                      </label>
-                      <input
-                        type="text"
-                        value={activeCh.model}
-                        onFocus={() => setPresetTarget("model")}
-                        onChange={(e) =>
-                          patchActiveChannel({ model: e.target.value })
-                        }
-                        placeholder="如 kimi-k3.1-pro"
-                        className={`w-full rounded-[14px] border bg-white/80 px-3.5 py-2.5 text-[16px] text-zinc-900 outline-none transition dark:bg-zinc-900/70 dark:text-zinc-50 ${
-                          presetTarget === "model"
-                            ? "border-sky-500"
-                            : "border-black/[0.08] dark:border-white/[0.1]"
-                        }`}
-                      />
-                    </div>
-
-                    <div className="space-y-1.5">
-                      <label className="flex items-center justify-between text-[13px] font-medium text-zinc-700 dark:text-zinc-300">
-                        <span>兜底模型</span>
-                        {presetTarget === "fallback_model" && (
-                          <span className="text-[11px] text-sky-600 dark:text-sky-400">
-                            预设填入目标
-                          </span>
-                        )}
-                      </label>
-                      <input
-                        type="text"
-                        value={activeCh.fallback_model}
-                        onFocus={() => setPresetTarget("fallback_model")}
-                        onChange={(e) =>
-                          patchActiveChannel({ fallback_model: e.target.value })
-                        }
-                        placeholder="留空则不设兜底"
-                        className={`w-full rounded-[14px] border bg-white/80 px-3.5 py-2.5 text-[16px] text-zinc-900 outline-none transition dark:bg-zinc-900/70 dark:text-zinc-50 ${
-                          presetTarget === "fallback_model"
-                            ? "border-sky-500"
-                            : "border-black/[0.08] dark:border-white/[0.1]"
-                        }`}
-                      />
-                    </div>
-                  </div>
-
-                  {/* Quick Model Presets */}
-                  <div className="space-y-1.5">
-                    <div className="flex items-center justify-between text-[12px] text-zinc-500 dark:text-zinc-400">
-                      <span className="inline-flex items-center gap-1">
-                        <Sparkles className="h-3.5 w-3.5" />
-                        <span>
-                          快捷预设（点选填入
-                          {presetTarget === "model" ? "主模型" : "兜底模型"}）
-                        </span>
+                      <span className="text-[11px] text-ink-400">
+                        共 {draft.providers.length} 个供应商
                       </span>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setPresetTarget((prev) =>
-                            prev === "model" ? "fallback_model" : "model"
-                          )
-                        }
-                        className="text-sky-600 dark:text-sky-400"
-                      >
-                        切换目标
-                      </button>
                     </div>
-                    <div className="flex flex-wrap gap-1.5">
-                      {draft.model_presets.map((preset) => {
-                        const selected = activeCh[presetTarget] === preset;
+
+                    <div className="space-y-2.5">
+                      {draft.providers.map((prov) => {
+                        const expanded = expandedProviderId === prov.id;
+                        const probeInfo = probeMessages[prov.id];
+                        return (
+                          <div
+                            key={prov.id}
+                            className="rounded-2xl border border-ink-900/10 bg-[#FAFBFD] p-3 space-y-2.5"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setExpandedProviderId(expanded ? null : prov.id)
+                                }
+                                className="flex min-w-0 flex-1 items-center gap-2 text-left"
+                              >
+                                <span
+                                  className={`h-2.5 w-2.5 shrink-0 rounded-full ${
+                                    prov.key_configured
+                                      ? "bg-emerald-500 shadow-[0_0_8px_rgba(16,185,129,0.5)]"
+                                      : "bg-ink-300"
+                                  }`}
+                                  title={
+                                    prov.key_configured
+                                      ? "环境变量 Key 已就绪"
+                                      : "服务器环境变量未配置"
+                                  }
+                                />
+                                <div className="min-w-0">
+                                  <div className="flex items-center gap-1.5">
+                                    <span className="truncate text-[13px] font-semibold text-ink-900">
+                                      {prov.label}
+                                    </span>
+                                    <span className="rounded-md bg-ink-900/5 px-1.5 py-0.5 font-mono text-[10px] text-ink-500">
+                                      {prov.id}
+                                    </span>
+                                  </div>
+                                  <p className="truncate font-mono text-[10px] text-ink-400">
+                                    {prov.default_base_url} · {prov.api_key_env}
+                                  </p>
+                                </div>
+                              </button>
+
+                              <div className="flex shrink-0 items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => handleProbeProvider(prov.id)}
+                                  disabled={probingId === prov.id}
+                                  className="inline-flex items-center gap-1 rounded-xl border border-sea-200 bg-sea-50 px-2.5 py-1.5 text-[11px] font-medium text-sea-700 hover:bg-sea-100 disabled:opacity-50"
+                                >
+                                  {probingId === prov.id ? (
+                                    <Loader2 className="h-3 w-3 animate-spin" />
+                                  ) : (
+                                    <RefreshCw className="h-3 w-3" />
+                                  )}
+                                  拉取模型
+                                </button>
+                                {draft.providers.length > 1 && (
+                                  <button
+                                    type="button"
+                                    onClick={() => removeProvider(prov.id)}
+                                    className="flex h-7 w-7 items-center justify-center rounded-xl text-ink-400 hover:bg-coral-50 hover:text-coral-500"
+                                    aria-label={`删除供应商 ${prov.label}`}
+                                  >
+                                    <Trash2 className="h-3.5 w-3.5" />
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+
+                            {probeInfo && (
+                              <div
+                                className={`rounded-xl px-2.5 py-2 text-[11px] ${
+                                  probeInfo.ok
+                                    ? "bg-emerald-50 text-emerald-700"
+                                    : "bg-coral-50 text-coral-600"
+                                }`}
+                              >
+                                <p>{probeInfo.text}</p>
+                                {probeInfo.fetchedModels &&
+                                  probeInfo.fetchedModels.length > 0 && (
+                                    <div className="mt-1.5 flex max-h-28 flex-wrap gap-1 overflow-y-auto">
+                                      {probeInfo.fetchedModels.map((mid) => {
+                                        const inLib = prov.models.includes(mid);
+                                        return (
+                                          <button
+                                            key={mid}
+                                            type="button"
+                                            onClick={() =>
+                                              inLib
+                                                ? removeModelFromProvider(prov.id, mid)
+                                                : addModelToProvider(prov.id, mid)
+                                            }
+                                            className={`rounded-full px-2 py-0.5 font-mono text-[10px] transition ${
+                                              inLib
+                                                ? "bg-emerald-600 text-white"
+                                                : "bg-white text-ink-700 hover:bg-emerald-100"
+                                            }`}
+                                          >
+                                            {inLib ? "✓ " : "+ "}
+                                            {mid}
+                                          </button>
+                                        );
+                                      })}
+                                    </div>
+                                  )}
+                              </div>
+                            )}
+
+                            {/* Saved models capsules */}
+                            <div className="flex flex-wrap gap-1.5">
+                              {prov.models.map((m) => (
+                                <span
+                                  key={m}
+                                  className="inline-flex items-center gap-1 rounded-full border border-ink-900/10 bg-white px-2.5 py-0.5 font-mono text-[11px] text-ink-700"
+                                >
+                                  {m}
+                                  <button
+                                    type="button"
+                                    onClick={() => removeModelFromProvider(prov.id, m)}
+                                    className="text-ink-400 hover:text-coral-500"
+                                    aria-label={`移除模型 ${m}`}
+                                  >
+                                    <X className="h-3 w-3" />
+                                  </button>
+                                </span>
+                              ))}
+                            </div>
+
+                            {/* Expanded provider fields */}
+                            {expanded && (
+                              <div className="space-y-2.5 border-t border-ink-900/8 pt-2.5">
+                                <div className="grid grid-cols-2 gap-2">
+                                  <div>
+                                    <label className="mb-1 block text-[11px] text-ink-500">
+                                      显示名称
+                                    </label>
+                                    <input
+                                      type="text"
+                                      value={prov.label}
+                                      onChange={(e) =>
+                                        updateProvider(prov.id, { label: e.target.value })
+                                      }
+                                      className="w-full rounded-xl border border-ink-900/10 bg-white px-2.5 py-1.5 text-xs outline-none focus:border-sea-500"
+                                    />
+                                  </div>
+                                  <div>
+                                    <label className="mb-1 block text-[11px] text-ink-500">
+                                      Key 环境变量名（非明文 Key）
+                                    </label>
+                                    <input
+                                      type="text"
+                                      value={prov.api_key_env}
+                                      onChange={(e) =>
+                                        updateProvider(prov.id, {
+                                          api_key_env: e.target.value.toUpperCase(),
+                                        })
+                                      }
+                                      className="w-full rounded-xl border border-ink-900/10 bg-white px-2.5 py-1.5 font-mono text-xs outline-none focus:border-sea-500"
+                                    />
+                                  </div>
+                                </div>
+                                <div>
+                                  <label className="mb-1 block text-[11px] text-ink-500">
+                                    OpenAI 兼容 Base URL
+                                  </label>
+                                  <input
+                                    type="url"
+                                    value={prov.default_base_url}
+                                    onChange={(e) =>
+                                      updateProvider(prov.id, {
+                                        default_base_url: e.target.value,
+                                      })
+                                    }
+                                    className="w-full rounded-xl border border-ink-900/10 bg-white px-2.5 py-1.5 font-mono text-xs outline-none focus:border-sea-500"
+                                  />
+                                </div>
+                                <div className="flex gap-2">
+                                  <input
+                                    type="text"
+                                    value={customModelInputs[prov.id] || ""}
+                                    onChange={(e) =>
+                                      setCustomModelInputs((prev) => ({
+                                        ...prev,
+                                        [prov.id]: e.target.value,
+                                      }))
+                                    }
+                                    onKeyDown={(e) => {
+                                      if (e.key === "Enter") {
+                                        e.preventDefault();
+                                        addModelToProvider(prov.id);
+                                      }
+                                    }}
+                                    placeholder="手动添加模型 ID（如 deepseek-chat）"
+                                    className="flex-1 rounded-xl border border-ink-900/10 bg-white px-2.5 py-1.5 font-mono text-xs outline-none focus:border-sea-500"
+                                  />
+                                  <button
+                                    type="button"
+                                    onClick={() => addModelToProvider(prov.id)}
+                                    className="rounded-xl bg-sea-50 px-3 py-1.5 text-xs font-medium text-sea-700 hover:bg-sea-100"
+                                  >
+                                    加入库
+                                  </button>
+                                </div>
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+
+                    {/* Add from presets */}
+                    {draft.provider_presets && draft.provider_presets.length > 0 && (
+                      <div>
+                        <p className="mb-1.5 text-[11px] font-medium text-ink-500">
+                          从内置预设添加供应商
+                        </p>
+                        <div className="flex flex-wrap gap-1.5">
+                          {draft.provider_presets.map((preset) => (
+                            <button
+                              key={preset.preset_id}
+                              type="button"
+                              onClick={() => addProviderFromPreset(preset)}
+                              className="inline-flex items-center gap-1 rounded-full border border-dashed border-ink-900/15 bg-white px-2.5 py-1 text-[11px] font-medium text-ink-700 transition hover:border-sea-400 hover:bg-sea-50 hover:text-sea-700"
+                            >
+                              <Plus className="h-3 w-3" />
+                              {preset.label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </section>
+
+                  {/* Card B: 4-Brain Channel Routing */}
+                  <section className="rounded-3xl border border-white/85 bg-white/85 p-4 shadow-soft space-y-4">
+                    <div className="flex items-center gap-2">
+                      <Brain className="h-4 w-4 text-sea-600" />
+                      <h3 className="text-[14px] font-semibold text-ink-900">
+                        四脑区模型路由
+                      </h3>
+                    </div>
+
+                    <div className="grid grid-cols-4 gap-1.5 rounded-2xl bg-ink-900/5 p-1">
+                      {BRAIN_META.map((b) => {
+                        const active = activeBrain === b.key;
                         return (
                           <button
-                            key={preset}
+                            key={b.key}
                             type="button"
-                            onClick={() =>
-                              patchActiveChannel({ [presetTarget]: preset })
-                            }
-                            className={`rounded-full px-3 py-1.5 text-[12px] font-medium transition active:scale-95 ${
-                              selected
-                                ? "bg-sky-600 text-white shadow-sm"
-                                : "border border-black/[0.07] bg-white/75 text-zinc-700 hover:bg-zinc-100 dark:border-white/[0.09] dark:bg-zinc-900/60 dark:text-zinc-300"
+                            onClick={() => setActiveBrain(b.key)}
+                            className={`rounded-xl py-2 text-xs font-semibold transition ${
+                              active
+                                ? "bg-white text-sea-700 shadow-sm"
+                                : "text-ink-500 hover:text-ink-800"
                             }`}
                           >
-                            {preset}
+                            {b.label}
                           </button>
                         );
                       })}
                     </div>
-                  </div>
 
-                  {/* Temperature Slider */}
-                  <div className="space-y-2 border-t border-black/[0.05] pt-3.5 dark:border-white/[0.07]">
-                    <div className="flex items-center justify-between">
-                      <span className="text-[13px] font-medium text-zinc-700 dark:text-zinc-300">
-                        温度（Temperature）
-                      </span>
-                      <span className="tabular-nums rounded-full bg-zinc-900/[0.06] px-2.5 py-0.5 text-[13px] font-semibold text-zinc-900 dark:bg-white/[0.1] dark:text-zinc-100">
-                        {activeCh.temperature.toFixed(2)}
-                      </span>
-                    </div>
-                    <input
-                      type="range"
-                      min={0}
-                      max={1.5}
-                      step={0.05}
-                      value={activeCh.temperature}
-                      onChange={(e) =>
-                        patchActiveChannel({
-                          temperature: Number(
-                            parseFloat(e.target.value).toFixed(2)
-                          ),
-                        })
-                      }
-                      className="h-2 w-full cursor-pointer appearance-none rounded-full bg-zinc-200 accent-sky-600 dark:bg-zinc-800"
-                    />
-                    <div className="flex justify-between tabular-nums text-[11px] text-zinc-400">
-                      <span>0.00 冷静稳定</span>
-                      <span>0.75 自然均衡</span>
-                      <span>1.50 放飞发散</span>
-                    </div>
-                  </div>
+                    {currentBrainCfg && (
+                      <div className="space-y-3.5">
+                        <p className="text-xs text-ink-500">
+                          {BRAIN_META.find((b) => b.key === activeBrain)?.desc}
+                        </p>
 
-                  {/* max_tokens Stepper + Quick Chips */}
-                  <div className="space-y-2 border-t border-black/[0.05] pt-3.5 dark:border-white/[0.07]">
-                    <div className="flex items-center justify-between">
-                      <span className="text-[13px] font-medium text-zinc-700 dark:text-zinc-300">
-                        输出上限（max_tokens）
-                      </span>
-                      <div className="flex items-center gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() =>
-                            patchActiveChannel({
-                              max_tokens: Math.max(256, activeCh.max_tokens - 256),
-                            })
-                          }
-                          aria-label="减少 max_tokens"
-                          className="flex h-9 w-9 items-center justify-center rounded-full border border-black/[0.08] bg-white/80 text-zinc-700 active:scale-95 dark:border-white/[0.1] dark:bg-zinc-900/70 dark:text-zinc-200"
-                        >
-                          <Minus className="h-4 w-4" />
-                        </button>
-                        <span className="w-16 text-center tabular-nums text-[15px] font-semibold text-zinc-900 dark:text-zinc-50">
-                          {activeCh.max_tokens}
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            patchActiveChannel({
-                              max_tokens: Math.min(4096, activeCh.max_tokens + 256),
-                            })
-                          }
-                          aria-label="增加 max_tokens"
-                          className="flex h-9 w-9 items-center justify-center rounded-full border border-black/[0.08] bg-white/80 text-zinc-700 active:scale-95 dark:border-white/[0.1] dark:bg-zinc-900/70 dark:text-zinc-200"
-                        >
-                          <Plus className="h-4 w-4" />
-                        </button>
-                      </div>
-                    </div>
-                    <div className="flex flex-wrap gap-1.5">
-                      {MAX_TOKEN_PRESETS.map((val) => (
-                        <button
-                          key={val}
-                          type="button"
-                          onClick={() => patchActiveChannel({ max_tokens: val })}
-                          className={`tabular-nums rounded-full px-3 py-1 text-[12px] font-medium transition ${
-                            activeCh.max_tokens === val
-                              ? "bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900"
-                              : "border border-black/[0.07] bg-white/70 text-zinc-600 dark:border-white/[0.08] dark:bg-zinc-900/50 dark:text-zinc-400"
-                          }`}
-                        >
-                          {val}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-
-                  {/* reasoning_effort Segmented Control */}
-                  <div className="space-y-2 border-t border-black/[0.05] pt-3.5 dark:border-white/[0.07]">
-                    <span className="block text-[13px] font-medium text-zinc-700 dark:text-zinc-300">
-                      思考深度（reasoning_effort）
-                    </span>
-                    <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-4">
-                      {REASONING_OPTIONS.map((opt) => {
-                        const selected = activeCh.reasoning_effort === opt.value;
-                        return (
-                          <button
-                            key={opt.value || "default"}
-                            type="button"
-                            onClick={() =>
-                              patchActiveChannel({ reasoning_effort: opt.value })
+                        {/* Provider selector */}
+                        <div>
+                          <label className="mb-1.5 block text-xs font-medium text-ink-600">
+                            绑定供应商
+                          </label>
+                          <select
+                            value={currentBrainCfg.provider}
+                            onChange={(e) =>
+                              updateChannel(activeBrain, { provider: e.target.value })
                             }
-                            className={`h-10 rounded-[12px] px-2 text-[12px] font-medium transition active:scale-95 ${
-                              selected
-                                ? "bg-sky-600 text-white shadow-sm"
-                                : "border border-black/[0.07] bg-white/75 text-zinc-700 dark:border-white/[0.09] dark:bg-zinc-900/60 dark:text-zinc-300"
-                            }`}
+                            className="w-full rounded-2xl border border-ink-900/10 bg-white px-3.5 py-2.5 text-xs font-medium text-ink-900 outline-none focus:border-sea-500"
                           >
-                            {opt.label}
-                          </button>
-                        );
-                      })}
-                    </div>
-                    {activeBrain === "main" && (
-                      <p className="text-[12px] leading-relaxed text-amber-700/90 dark:text-amber-300/90">
-                        建议保持“默认”或“轻思考”，完全关闭可能降低吐槽灵气
-                      </p>
+                            {draft.providers.map((p) => (
+                              <option key={p.id} value={p.id}>
+                                {p.label} ({p.id}){p.key_configured ? " · Key就绪" : " · 未配Key"}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+
+                        {/* Primary model */}
+                        <div>
+                          <label className="mb-1.5 block text-xs font-medium text-ink-600">
+                            主模型 (model)
+                          </label>
+                          <input
+                            type="text"
+                            value={currentBrainCfg.model}
+                            onChange={(e) =>
+                              updateChannel(activeBrain, { model: e.target.value })
+                            }
+                            className="w-full rounded-2xl border border-ink-900/10 bg-white px-3.5 py-2.5 font-mono text-xs text-ink-900 outline-none focus:border-sea-500"
+                          />
+                          <div className="mt-2 flex flex-wrap gap-1.5">
+                            {modelCandidateList.map((preset) => {
+                              const selected = currentBrainCfg.model === preset;
+                              return (
+                                <button
+                                  key={preset}
+                                  type="button"
+                                  onClick={() =>
+                                    updateChannel(activeBrain, { model: preset })
+                                  }
+                                  className={`rounded-full px-2.5 py-1 font-mono text-[11px] transition ${
+                                    selected
+                                      ? "bg-sea-600 text-white shadow-sm"
+                                      : "bg-ink-900/5 text-ink-600 hover:bg-sea-50 hover:text-sea-700"
+                                  }`}
+                                >
+                                  {preset}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+
+                        {/* Fallback model */}
+                        <div>
+                          <label className="mb-1.5 block text-xs font-medium text-ink-600">
+                            兜底模型 (fallback_model，留空则不回退)
+                          </label>
+                          <input
+                            type="text"
+                            value={currentBrainCfg.fallback_model}
+                            onChange={(e) =>
+                              updateChannel(activeBrain, {
+                                fallback_model: e.target.value,
+                              })
+                            }
+                            placeholder="例如：glm-5.3-flash"
+                            className="w-full rounded-2xl border border-ink-900/10 bg-white px-3.5 py-2.5 font-mono text-xs text-ink-900 outline-none focus:border-sea-500"
+                          />
+                        </div>
+
+                        {/* Temperature + max_tokens */}
+                        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                          <div className="rounded-2xl border border-ink-900/8 bg-ink-900/[0.02] p-3">
+                            <div className="mb-1.5 flex items-center justify-between text-xs">
+                              <span className="font-medium text-ink-600">
+                                温度 (temperature)
+                              </span>
+                              <span className="font-mono font-semibold text-sea-700">
+                                {currentBrainCfg.temperature.toFixed(2)}
+                              </span>
+                            </div>
+                            <input
+                              type="range"
+                              min={0}
+                              max={1.5}
+                              step={0.05}
+                              value={currentBrainCfg.temperature}
+                              onChange={(e) =>
+                                updateChannel(activeBrain, {
+                                  temperature: Number(e.target.value),
+                                })
+                              }
+                              className="w-full accent-sea-600"
+                            />
+                          </div>
+
+                          <div className="rounded-2xl border border-ink-900/8 bg-ink-900/[0.02] p-3">
+                            <label className="mb-1.5 block text-xs font-medium text-ink-600">
+                              最大输出 Token (256 ~ 4096)
+                            </label>
+                            <input
+                              type="number"
+                              min={256}
+                              max={4096}
+                              step={64}
+                              value={currentBrainCfg.max_tokens}
+                              onChange={(e) =>
+                                updateChannel(activeBrain, {
+                                  max_tokens: Number(e.target.value) || 256,
+                                })
+                              }
+                              className="w-full rounded-xl border border-ink-900/10 bg-white px-3 py-1.5 font-mono text-xs text-ink-900 outline-none focus:border-sea-500"
+                            />
+                          </div>
+                        </div>
+
+                        {/* reasoning_effort */}
+                        <div>
+                          <label className="mb-1.5 block text-xs font-medium text-ink-600">
+                            思考深度 (reasoning_effort)
+                          </label>
+                          <div className="flex flex-wrap gap-1.5">
+                            {REASONING_OPTIONS.map((opt) => {
+                              const selected =
+                                currentBrainCfg.reasoning_effort === opt.value;
+                              return (
+                                <button
+                                  key={opt.value || "default"}
+                                  type="button"
+                                  onClick={() =>
+                                    updateChannel(activeBrain, {
+                                      reasoning_effort: opt.value,
+                                    })
+                                  }
+                                  className={`rounded-full px-3 py-1.5 text-xs font-medium transition ${
+                                    selected
+                                      ? "bg-sea-600 text-white shadow-sm"
+                                      : "bg-ink-900/5 text-ink-600 hover:bg-sea-50 hover:text-sea-700"
+                                  }`}
+                                >
+                                  {opt.label}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      </div>
                     )}
-                  </div>
-                </div>
-              </section>
+                  </section>
+                </>
+              )}
 
-              {/* Section 3: 行为与感官 */}
-              <section className="space-y-2">
-                <div className="flex items-center gap-1.5 px-1 text-[12px] font-semibold tracking-wide text-zinc-500 dark:text-zinc-400">
-                  <Radio className="h-3.5 w-3.5" />
-                  <span>行为与感官</span>
-                </div>
-
-                <div className="glass-card space-y-4 rounded-[24px] border border-black/[0.06] p-4 dark:border-white/[0.08]">
-                  {/* Voice Mode */}
-                  <div className="space-y-2">
-                    <div className="flex items-center gap-1.5 text-[13px] font-medium text-zinc-700 dark:text-zinc-300">
-                      <Volume2 className="h-4 w-4 text-zinc-500" />
-                      <span>语音点缀模式</span>
+              {/* TAB 3: 感官（语音、看图与联网查梗） */}
+              {activeTab === "senses" && (
+                <>
+                  {/* Voice Card */}
+                  <section className="rounded-3xl border border-white/85 bg-white/85 p-4 shadow-soft space-y-3">
+                    <div className="flex items-center gap-2">
+                      <Volume2 className="h-4 w-4 text-sea-600" />
+                      <h3 className="text-[14px] font-semibold text-ink-900">
+                        语音点缀与克隆音色
+                      </h3>
                     </div>
-                    <div className="grid grid-cols-2 gap-1.5 rounded-[16px] bg-black/[0.05] p-1 dark:bg-white/[0.07]">
+
+                    <div className="grid grid-cols-2 gap-2">
                       {(
                         [
-                          { value: "accent_only", label: "情绪点缀 accent_only" },
-                          { value: "off", label: "关闭 off" },
+                          {
+                            value: "accent_only",
+                            label: "仅情绪点缀",
+                            hint: "被要求或情绪上头时发语音（不重复发字）",
+                          },
+                          {
+                            value: "off",
+                            label: "彻底关闭",
+                            hint: "只发文字与表情包，不触发 TTS",
+                          },
                         ] as const
                       ).map((opt) => {
-                        const active = draft.behavior.voice_mode === opt.value;
+                        const selected = draft.behavior.voice_mode === opt.value;
                         return (
                           <button
                             key={opt.value}
@@ -861,28 +1214,253 @@ export function SettingsSheet({
                                 },
                               })
                             }
-                            className={`h-10 rounded-[12px] text-[13px] font-medium transition ${
-                              active
-                                ? "bg-white text-zinc-900 shadow-sm dark:bg-zinc-800 dark:text-zinc-50"
-                                : "text-zinc-500 dark:text-zinc-400"
+                            className={`rounded-2xl border p-3 text-left transition ${
+                              selected
+                                ? "border-sea-500 bg-sea-50/80"
+                                : "border-ink-900/10 bg-white hover:border-ink-900/20"
                             }`}
                           >
-                            {opt.label}
+                            <p
+                              className={`text-xs font-semibold ${
+                                selected ? "text-sea-700" : "text-ink-800"
+                              }`}
+                            >
+                              {opt.label}
+                            </p>
+                            <p className="mt-0.5 text-[11px] text-ink-500">
+                              {opt.hint}
+                            </p>
                           </button>
                         );
                       })}
                     </div>
+
+                    <div className="rounded-2xl bg-ink-900/[0.03] px-3 py-2.5 text-[11px] text-ink-600">
+                      引擎：<span className="font-mono font-medium">Doubao seed-icl-2.0</span> ·
+                      支持自然语言情感指令（context_texts）与语速微调，合成失败自动无缝回退文字。
+                    </div>
+                  </section>
+
+                  {/* Vision Policy Card */}
+                  <section className="rounded-3xl border border-white/85 bg-white/85 p-4 shadow-soft space-y-2.5">
+                    <div className="flex items-center justify-between">
+                      <div className="flex items-center gap-2">
+                        <Eye className="h-4 w-4 text-sea-600" />
+                        <h3 className="text-[14px] font-semibold text-ink-900">
+                          多模态视觉看图策略
+                        </h3>
+                      </div>
+                      <span className="rounded-full bg-sea-50 px-2.5 py-0.5 font-mono text-[11px] text-sea-700">
+                        {draft.channels.vision.model}
+                      </span>
+                    </div>
+                    <p className="text-xs leading-relaxed text-ink-600">
+                      按需触发控成本：私聊发图、群聊 3 分钟热聊窗口内、直接 @ 小呆呆或高亲密度熟人（≥0.6）发图时自动调用视觉脑区看图；QQ 商城表情包优先零成本读取官方标签，普通冷场群图不浪费视觉额度。
+                    </p>
+                  </section>
+
+                  {/* Web Search Dual Engine Card */}
+                  <section className="rounded-3xl border border-white/85 bg-white/85 p-4 shadow-soft space-y-3.5">
+                    <div className="flex items-center justify-between">
+                      <div className="flex items-center gap-2">
+                        <Search className="h-4 w-4 text-sea-600" />
+                        <h3 className="text-[14px] font-semibold text-ink-900">
+                          联网查梗双引擎
+                        </h3>
+                      </div>
+                    </div>
+
+                    {/* Readiness badges */}
+                    <div className="flex flex-wrap gap-2">
+                      {[
+                        {
+                          label: "Tavily",
+                          ready: draft.search_status?.tavily_configured,
+                        },
+                        {
+                          label: "DeepSeek 搜索",
+                          ready: draft.search_status?.deepseek_configured,
+                        },
+                        {
+                          label: "SearXNG",
+                          ready: draft.search_status?.searxng_configured,
+                        },
+                      ].map((eng) => (
+                        <span
+                          key={eng.label}
+                          className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-medium ${
+                            eng.ready
+                              ? "border-emerald-200 bg-emerald-50 text-emerald-700"
+                              : "border-ink-900/10 bg-ink-900/[0.03] text-ink-400"
+                          }`}
+                        >
+                          <span
+                            className={`h-2 w-2 rounded-full ${
+                              eng.ready ? "bg-emerald-500" : "bg-ink-300"
+                            }`}
+                          />
+                          {eng.label}
+                          {eng.ready ? " 就绪" : " 未配"}
+                        </span>
+                      ))}
+                    </div>
+
+                    {/* Strategy selector */}
+                    <div>
+                      <label className="mb-1.5 block text-xs font-medium text-ink-600">
+                        搜索路由策略
+                      </label>
+                      <div className="flex flex-wrap gap-1.5">
+                        {SEARCH_STRATEGIES.map((st) => {
+                          const selected =
+                            draft.behavior.search_strategy === st.value;
+                          return (
+                            <button
+                              key={st.value}
+                              type="button"
+                              onClick={() =>
+                                setDraft({
+                                  ...draft,
+                                  behavior: {
+                                    ...draft.behavior,
+                                    search_strategy: st.value,
+                                  },
+                                })
+                              }
+                              className={`rounded-full px-3 py-1.5 text-xs font-medium transition ${
+                                selected
+                                  ? "bg-sea-600 text-white shadow-sm"
+                                  : "bg-ink-900/5 text-ink-600 hover:bg-sea-50 hover:text-sea-700"
+                              }`}
+                            >
+                              {st.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                      <p className="mt-1.5 text-[11px] text-ink-400">
+                        {
+                          SEARCH_STRATEGIES.find(
+                            (s) => s.value === draft.behavior.search_strategy
+                          )?.hint
+                        }
+                      </p>
+                    </div>
+
+                    {/* Live Search Test */}
+                    <div className="space-y-2 border-t border-ink-900/8 pt-3">
+                      <label className="block text-xs font-medium text-ink-600">
+                        实盘测试查梗
+                      </label>
+                      <div className="flex gap-2">
+                        <input
+                          type="text"
+                          value={searchQuery}
+                          onChange={(e) => setSearchQuery(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter") {
+                              e.preventDefault();
+                              handleTestSearch();
+                            }
+                          }}
+                          placeholder="输入任意热梗或关键词测试"
+                          className="flex-1 rounded-2xl border border-ink-900/10 bg-white px-3 py-2 text-xs text-ink-900 outline-none focus:border-sea-500"
+                        />
+                        <button
+                          type="button"
+                          onClick={handleTestSearch}
+                          disabled={testingSearch || !searchQuery.trim()}
+                          className="inline-flex items-center gap-1.5 rounded-2xl bg-sea-600 px-3.5 py-2 text-xs font-semibold text-white transition hover:bg-sea-700 disabled:opacity-50"
+                        >
+                          {testingSearch ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <Search className="h-3.5 w-3.5" />
+                          )}
+                          测试查梗
+                        </button>
+                      </div>
+
+                      {searchResult && (
+                        <div
+                          className={`rounded-2xl border p-3 text-xs space-y-2 ${
+                            searchResult.ok
+                              ? "border-emerald-200 bg-emerald-50/70"
+                              : "border-coral-200 bg-coral-50/70"
+                          }`}
+                        >
+                          <div className="flex items-center justify-between text-[11px]">
+                            <span
+                              className={`font-semibold ${
+                                searchResult.ok
+                                  ? "text-emerald-700"
+                                  : "text-coral-600"
+                              }`}
+                            >
+                              {searchResult.ok
+                                ? `命中引擎：${searchResult.engine} · ${searchResult.elapsed_ms}ms`
+                                : `未命中结果（${searchResult.elapsed_ms}ms）`}
+                            </span>
+                            <span className="font-mono text-ink-400">
+                              {searchResult.strategy}
+                            </span>
+                          </div>
+                          {searchResult.items.length > 0 ? (
+                            <ul className="space-y-1.5">
+                              {searchResult.items.map((item, idx) => (
+                                <li
+                                  key={idx}
+                                  className="rounded-xl bg-white/90 px-2.5 py-1.5"
+                                >
+                                  <a
+                                    href={item.url}
+                                    target="_blank"
+                                    rel="noreferrer"
+                                    className="line-clamp-1 font-medium text-sea-700 hover:underline"
+                                  >
+                                    {item.title || item.url}
+                                  </a>
+                                  {item.snippet && (
+                                    <p className="mt-0.5 line-clamp-2 text-[11px] text-ink-500">
+                                      {item.snippet}
+                                    </p>
+                                  )}
+                                </li>
+                              ))}
+                            </ul>
+                          ) : (
+                            searchResult.errors.length > 0 && (
+                              <p className="text-[11px] text-coral-600">
+                                {searchResult.errors.join("；")}
+                              </p>
+                            )
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  </section>
+                </>
+              )}
+
+              {/* TAB 4: 行为（主动冒泡与看世界源） */}
+              {activeTab === "behavior" && (
+                <section className="rounded-3xl border border-white/85 bg-white/85 p-4 shadow-soft space-y-4">
+                  <div className="flex items-center gap-2">
+                    <Compass className="h-4 w-4 text-sea-600" />
+                    <h3 className="text-[14px] font-semibold text-ink-900">
+                      主动冒泡与看世界源
+                    </h3>
                   </div>
 
-                  {/* Proactive Bubble Switch + 4 Thresholds */}
-                  <div className="space-y-3 border-t border-black/[0.05] pt-3.5 dark:border-white/[0.07]">
+                  {/* Proactive bubble toggle + 4 thresholds */}
+                  <div className="rounded-2xl border border-ink-900/8 bg-ink-900/[0.02] p-3.5 space-y-3">
                     <div className="flex items-center justify-between">
                       <div>
-                        <p className="text-[14px] font-medium text-zinc-900 dark:text-zinc-100">
-                          主动冒泡
+                        <p className="text-xs font-semibold text-ink-900">
+                          克制主动冒泡
                         </p>
-                        <p className="text-[12px] text-zinc-500 dark:text-zinc-400">
-                          清醒高精力且满足静默条件时，克制地主动搭话
+                        <p className="text-[11px] text-ink-500">
+                          精力与电量达标时偶尔找熟人或群里搭话，冷场自动退潮
                         </p>
                       </div>
                       <button
@@ -899,32 +1477,32 @@ export function SettingsSheet({
                             },
                           })
                         }
-                        className={`relative inline-flex h-8 w-14 shrink-0 items-center rounded-full transition-colors ${
+                        className={`relative h-7 w-12 shrink-0 rounded-full transition-colors ${
                           draft.behavior.proactive_bubble_enabled
-                            ? "bg-emerald-500"
-                            : "bg-zinc-300 dark:bg-zinc-700"
+                            ? "bg-sea-500"
+                            : "bg-ink-900/15"
                         }`}
                       >
                         <span
-                          className={`inline-block h-6 w-6 transform rounded-full bg-white shadow transition-transform ${
+                          className={`absolute top-1 left-1 h-5 w-5 rounded-full bg-white shadow transition-transform ${
                             draft.behavior.proactive_bubble_enabled
-                              ? "translate-x-7"
-                              : "translate-x-1"
+                              ? "translate-x-5"
+                              : "translate-x-0"
                           }`}
                         />
                       </button>
                     </div>
 
-                    <div className="grid grid-cols-2 gap-3">
-                      <label className="space-y-1">
-                        <span className="block text-[12px] text-zinc-500 dark:text-zinc-400">
+                    <div className="grid grid-cols-2 gap-2.5">
+                      <div>
+                        <label className="mb-1 block text-[11px] text-ink-500">
                           最低精力 (0~100)
-                        </span>
+                        </label>
                         <input
                           type="number"
                           min={0}
                           max={100}
-                          step={5}
+                          step={1}
                           value={draft.behavior.proactive_min_energy}
                           onChange={(e) =>
                             setDraft({
@@ -935,19 +1513,18 @@ export function SettingsSheet({
                               },
                             })
                           }
-                          className="w-full tabular-nums rounded-[12px] border border-black/[0.08] bg-white/80 px-3 py-2 text-[16px] text-zinc-900 outline-none focus:border-sky-500 dark:border-white/[0.1] dark:bg-zinc-900/70 dark:text-zinc-50"
+                          className="w-full rounded-xl border border-ink-900/10 bg-white px-3 py-1.5 font-mono text-xs outline-none focus:border-sea-500"
                         />
-                      </label>
-
-                      <label className="space-y-1">
-                        <span className="block text-[12px] text-zinc-500 dark:text-zinc-400">
+                      </div>
+                      <div>
+                        <label className="mb-1 block text-[11px] text-ink-500">
                           最低社交电量 (0~100)
-                        </span>
+                        </label>
                         <input
                           type="number"
                           min={0}
                           max={100}
-                          step={5}
+                          step={1}
                           value={draft.behavior.proactive_min_battery}
                           onChange={(e) =>
                             setDraft({
@@ -958,14 +1535,13 @@ export function SettingsSheet({
                               },
                             })
                           }
-                          className="w-full tabular-nums rounded-[12px] border border-black/[0.08] bg-white/80 px-3 py-2 text-[16px] text-zinc-900 outline-none focus:border-sky-500 dark:border-white/[0.1] dark:bg-zinc-900/70 dark:text-zinc-50"
+                          className="w-full rounded-xl border border-ink-900/10 bg-white px-3 py-1.5 font-mono text-xs outline-none focus:border-sea-500"
                         />
-                      </label>
-
-                      <label className="space-y-1">
-                        <span className="block text-[12px] text-zinc-500 dark:text-zinc-400">
-                          频道静默分钟 (1~1440)
-                        </span>
+                      </div>
+                      <div>
+                        <label className="mb-1 block text-[11px] text-ink-500">
+                          静默分钟 (1~1440)
+                        </label>
                         <input
                           type="number"
                           min={1}
@@ -977,20 +1553,17 @@ export function SettingsSheet({
                               ...draft,
                               behavior: {
                                 ...draft.behavior,
-                                proactive_min_idle_minutes: Math.round(
-                                  Number(e.target.value)
-                                ),
+                                proactive_min_idle_minutes: Number(e.target.value),
                               },
                             })
                           }
-                          className="w-full tabular-nums rounded-[12px] border border-black/[0.08] bg-white/80 px-3 py-2 text-[16px] text-zinc-900 outline-none focus:border-sky-500 dark:border-white/[0.1] dark:bg-zinc-900/70 dark:text-zinc-50"
+                          className="w-full rounded-xl border border-ink-900/10 bg-white px-3 py-1.5 font-mono text-xs outline-none focus:border-sea-500"
                         />
-                      </label>
-
-                      <label className="space-y-1">
-                        <span className="block text-[12px] text-zinc-500 dark:text-zinc-400">
+                      </div>
+                      <div>
+                        <label className="mb-1 block text-[11px] text-ink-500">
                           冷场退潮小时 (0.5~168)
-                        </span>
+                        </label>
                         <input
                           type="number"
                           min={0.5}
@@ -1002,170 +1575,166 @@ export function SettingsSheet({
                               ...draft,
                               behavior: {
                                 ...draft.behavior,
-                                proactive_cold_cooldown_hours: Number(
-                                  e.target.value
-                                ),
+                                proactive_cold_cooldown_hours: Number(e.target.value),
                               },
                             })
                           }
-                          className="w-full tabular-nums rounded-[12px] border border-black/[0.08] bg-white/80 px-3 py-2 text-[16px] text-zinc-900 outline-none focus:border-sky-500 dark:border-white/[0.1] dark:bg-zinc-900/70 dark:text-zinc-50"
+                          className="w-full rounded-xl border border-ink-900/10 bg-white px-3 py-1.5 font-mono text-xs outline-none focus:border-sea-500"
                         />
-                      </label>
+                      </div>
                     </div>
                   </div>
 
-                  {/* Surf RSS Feeds */}
-                  <div className="space-y-2.5 border-t border-black/[0.05] pt-3.5 dark:border-white/[0.07]">
+                  {/* Surf feeds */}
+                  <div className="space-y-3">
                     <div className="flex items-center justify-between">
-                      <span className="inline-flex items-center gap-1.5 text-[13px] font-medium text-zinc-700 dark:text-zinc-300">
-                        <Rss className="h-4 w-4 text-zinc-500" />
-                        <span>冲浪 RSS 源</span>
-                      </span>
-                      <span className="tabular-nums text-[11px] text-zinc-400">
-                        {draft.behavior.surf_feeds.length} 条
+                      <label className="text-xs font-medium text-ink-600">
+                        看世界冲浪源（建议保持 3~5 个）
+                      </label>
+                      <span className="text-[11px] text-ink-400">
+                        已启用 {draft.behavior.surf_feeds.length} 个
                       </span>
                     </div>
 
                     {draft.surf_feed_presets && draft.surf_feed_presets.length > 0 && (
-                      <div className="space-y-1.5">
-                        <div className="flex items-center justify-between gap-2">
-                          <p className="text-[12px] text-zinc-500 dark:text-zinc-400">
-                            精选预设（建议保持 3~5 个，别把摘要冲淡）
-                          </p>
-                          {draft.behavior.surf_feeds.length > 5 && (
-                            <span className="shrink-0 text-[11px] font-medium text-amber-600 dark:text-amber-400">
-                              已超 5 个
+                      <div className="rounded-2xl border border-ink-900/8 bg-ink-900/[0.02] p-3 space-y-2.5">
+                        <p className="text-[11px] font-medium text-ink-500">
+                          精选预设库（点选启用 / 取消）
+                        </p>
+                        {Array.from(
+                          new Set(draft.surf_feed_presets.map((p) => p.category))
+                        ).map((cat) => (
+                          <div key={cat} className="space-y-1.5">
+                            <span className="text-[10px] font-semibold uppercase tracking-wider text-ink-400">
+                              {cat}
                             </span>
-                          )}
-                        </div>
-                        <div className="flex flex-wrap gap-1.5">
-                          {draft.surf_feed_presets.map((preset) => {
-                            const active = draft.behavior.surf_feeds.some(
-                              (f) => f.url === preset.url || f.name === preset.name
-                            );
-                            return (
-                              <button
-                                key={preset.name}
-                                type="button"
-                                onClick={() => togglePresetFeed(preset)}
-                                className={`inline-flex items-center gap-1 rounded-full px-3 py-1.5 text-[12px] font-medium transition active:scale-95 ${
-                                  active
-                                    ? "bg-sky-600 text-white shadow-sm"
-                                    : "border border-black/[0.07] bg-white/75 text-zinc-700 hover:bg-zinc-100 dark:border-white/[0.09] dark:bg-zinc-900/60 dark:text-zinc-300"
-                                }`}
-                              >
-                                {active ? (
-                                  <Check className="h-3 w-3" />
-                                ) : (
-                                  <Plus className="h-3 w-3 opacity-70" />
-                                )}
-                                <span>{preset.name}</span>
-                              </button>
-                            );
-                          })}
-                        </div>
-                      </div>
-                    )}
-
-                    {draft.behavior.surf_feeds.length === 0 ? (
-                      <p className="rounded-[14px] border border-dashed border-black/[0.1] px-3 py-2.5 text-[12px] text-zinc-400 dark:border-white/[0.1]">
-                        暂未配置冲浪 RSS 源，可在下方添加。
-                      </p>
-                    ) : (
-                      <div className="space-y-2">
-                        {draft.behavior.surf_feeds.map((feed, idx) => (
-                          <div
-                            key={`${feed.name}-${idx}`}
-                            className="flex items-center justify-between gap-2 rounded-[14px] border border-black/[0.06] bg-white/75 px-3 py-2 dark:border-white/[0.08] dark:bg-zinc-900/60"
-                          >
-                            <div className="min-w-0 flex-1">
-                              <p className="truncate text-[13px] font-medium text-zinc-900 dark:text-zinc-100">
-                                {feed.name}
-                              </p>
-                              <p className="truncate text-[11px] text-zinc-500 dark:text-zinc-400">
-                                {feed.url}
-                              </p>
+                            <div className="flex flex-wrap gap-1.5">
+                              {draft.surf_feed_presets
+                                ?.filter((p) => p.category === cat)
+                                .map((preset) => {
+                                  const active = draft.behavior.surf_feeds.some(
+                                    (f) => f.url === preset.url
+                                  );
+                                  return (
+                                    <button
+                                      key={preset.url}
+                                      type="button"
+                                      onClick={() =>
+                                        togglePresetFeed(preset.name, preset.url)
+                                      }
+                                      className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-medium transition ${
+                                        active
+                                          ? "bg-sea-600 text-white shadow-sm"
+                                          : "border border-ink-900/10 bg-white text-ink-700 hover:border-sea-400 hover:text-sea-700"
+                                      }`}
+                                    >
+                                      {active && <Check className="h-3 w-3" />}
+                                      {preset.name}
+                                    </button>
+                                  );
+                                })}
                             </div>
-                            <button
-                              type="button"
-                              onClick={() => removeFeed(idx)}
-                              aria-label={`删除 RSS 源 ${feed.name}`}
-                              className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full text-zinc-400 transition hover:text-rose-500 active:scale-95"
-                            >
-                              <Trash2 className="h-4 w-4" />
-                            </button>
                           </div>
                         ))}
                       </div>
                     )}
 
-                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-[120px_1fr_auto]">
-                      <input
-                        type="text"
-                        value={feedNameInput}
-                        onChange={(e) => setFeedNameInput(e.target.value)}
-                        placeholder="源名称"
-                        className="rounded-[14px] border border-black/[0.08] bg-white/80 px-3 py-2 text-[16px] text-zinc-900 outline-none focus:border-sky-500 dark:border-white/[0.1] dark:bg-zinc-900/70 dark:text-zinc-50"
-                      />
-                      <input
-                        type="url"
-                        value={feedUrlInput}
-                        onChange={(e) => setFeedUrlInput(e.target.value)}
-                        onKeyDown={(e) => {
-                          if (e.key === "Enter") {
-                            e.preventDefault();
-                            addFeed();
-                          }
-                        }}
-                        placeholder="https://example.com/rss.xml"
-                        className="min-w-0 rounded-[14px] border border-black/[0.08] bg-white/80 px-3 py-2 text-[16px] text-zinc-900 outline-none focus:border-sky-500 dark:border-white/[0.1] dark:bg-zinc-900/70 dark:text-zinc-50"
-                      />
-                      <button
-                        type="button"
-                        onClick={addFeed}
-                        className="flex h-11 items-center justify-center gap-1 rounded-[14px] bg-zinc-900 px-4 text-[14px] font-medium text-white transition active:scale-95 dark:bg-zinc-100 dark:text-zinc-900"
-                      >
-                        <Plus className="h-4 w-4" />
-                        <span>添加</span>
-                      </button>
+                    <div className="space-y-2">
+                      {draft.behavior.surf_feeds.map((feed, idx) => (
+                        <div
+                          key={`${feed.name}-${idx}`}
+                          className="flex items-center gap-2 rounded-2xl border border-ink-900/10 bg-white px-3 py-2"
+                        >
+                          <div className="min-w-0 flex-1">
+                            <p className="truncate text-xs font-medium text-ink-900">
+                              {feed.name}
+                            </p>
+                            <p className="truncate font-mono text-[10px] text-ink-400">
+                              {feed.url}
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => removeFeed(idx)}
+                            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-xl text-ink-400 hover:bg-coral-50 hover:text-coral-500"
+                            aria-label={`移除订阅源 ${feed.name}`}
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      ))}
+
+                      <div className="grid grid-cols-1 gap-2 sm:grid-cols-[120px_1fr_auto]">
+                        <input
+                          type="text"
+                          value={feedNameInput}
+                          onChange={(e) => setFeedNameInput(e.target.value)}
+                          placeholder="源名称"
+                          className="rounded-2xl border border-ink-900/10 bg-white px-3 py-2 text-xs outline-none focus:border-sea-500"
+                        />
+                        <input
+                          type="url"
+                          value={feedUrlInput}
+                          onChange={(e) => setFeedUrlInput(e.target.value)}
+                          placeholder="https://... RSS / Atom / JSON 链接"
+                          className="rounded-2xl border border-ink-900/10 bg-white px-3 py-2 font-mono text-xs outline-none focus:border-sea-500"
+                        />
+                        <button
+                          type="button"
+                          onClick={addFeed}
+                          className="inline-flex items-center justify-center gap-1 rounded-2xl bg-sea-50 px-3 py-2 text-xs font-medium text-sea-700 hover:bg-sea-100"
+                        >
+                          <Plus className="h-3.5 w-3.5" />
+                          添加
+                        </button>
+                      </div>
                     </div>
                   </div>
+                </section>
+              )}
+
+              {saveError && (
+                <div className="rounded-2xl border border-coral-200 bg-coral-50 px-3.5 py-2.5 text-xs text-coral-600">
+                  {saveError}
                 </div>
-              </section>
+              )}
+
+              {saveToast && (
+                <div className="flex items-center gap-1.5 rounded-2xl border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-xs font-medium text-emerald-700">
+                  <Check className="h-4 w-4" />
+                  {saveToast}
+                </div>
+              )}
             </>
-          )}
+          ) : null}
+        </div>
+
+        {/* Sticky Bottom Action Bar */}
+        <div className="flex items-center gap-2.5 border-t border-ink-900/8 bg-white/95 px-4 pt-3 pb-[max(20px,env(safe-area-inset-bottom))] backdrop-blur-md">
+          <button
+            type="button"
+            onClick={handleReset}
+            disabled={!isDirty || saving}
+            className="inline-flex items-center justify-center gap-1.5 rounded-2xl border border-ink-900/10 bg-white px-4 py-2.5 text-xs font-semibold text-ink-600 transition hover:bg-ink-900/5 disabled:opacity-40"
+          >
+            <RotateCcw className="h-3.5 w-3.5" />
+            还原
+          </button>
+          <button
+            type="button"
+            onClick={handleSave}
+            disabled={!isDirty || saving || loading}
+            className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-2xl bg-gradient-to-r from-sea-600 to-teal-500 px-4 py-2.5 text-xs font-semibold text-white shadow-sm transition hover:brightness-105 active:scale-[0.99] disabled:opacity-45"
+          >
+            {saving ? (
+              <Loader2 className="h-4 w-4 animate-spin" />
+            ) : (
+              <Save className="h-4 w-4" />
+            )}
+            {saving ? "保存并热重载中…" : "保存并热生效"}
+          </button>
         </div>
       </div>
-
-      {/* Floating Dirty-State Action Pill */}
-      {isDirty && (
-        <div className="pointer-events-none fixed inset-x-0 bottom-[max(16px,env(safe-area-inset-bottom))] z-40 flex justify-center px-4">
-          <div className="pointer-events-auto flex items-center gap-2 rounded-full border border-black/[0.08] bg-white/88 p-1.5 shadow-2xl backdrop-blur-2xl dark:border-white/[0.12] dark:bg-zinc-900/90">
-            <button
-              type="button"
-              onClick={handleReset}
-              disabled={saving}
-              className="flex h-11 items-center gap-1.5 rounded-full px-4 text-[14px] font-medium text-zinc-600 transition hover:bg-black/[0.05] active:scale-95 disabled:opacity-50 dark:text-zinc-300 dark:hover:bg-white/[0.08]"
-            >
-              <RotateCcw className="h-4 w-4" />
-              <span>还原</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => void handleSave()}
-              disabled={saving}
-              className="flex h-11 items-center gap-2 rounded-full bg-sky-600 px-5 text-[14px] font-semibold text-white shadow-md transition hover:bg-sky-500 active:scale-95 disabled:opacity-60"
-            >
-              {saving ? (
-                <Loader2 className="h-4 w-4 animate-spin" />
-              ) : (
-                <Check className="h-4 w-4" />
-              )}
-              <span>{saving ? "保存中…" : "保存并热生效"}</span>
-            </button>
-          </div>
-        </div>
-      )}
     </div>,
     document.body
   );

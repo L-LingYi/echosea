@@ -241,9 +241,16 @@ export interface WorldSnapshotResponse {
   lingering_thoughts: LingeringThought[];
 }
 
-export type BrainChannelKey = "subconscious" | "main" | "dream";
+export type BrainChannelKey = "subconscious" | "main" | "dream" | "vision";
 
 export type ReasoningEffort = "" | "none" | "low" | "medium" | "high";
+
+export type SearchStrategy =
+  | "tavily_first"
+  | "deepseek_first"
+  | "tavily_only"
+  | "deepseek_only"
+  | "searxng_only";
 
 export interface PersonaConfig {
   name: string;
@@ -251,7 +258,32 @@ export interface PersonaConfig {
   anchors: string[];
 }
 
+export interface ProviderConfig {
+  id: string;
+  label: string;
+  default_base_url: string;
+  base_url_env: string;
+  api_key_env: string;
+  fallback_api_key_env: string;
+  key_configured: boolean;
+  extra_headers: Record<string, string>;
+  models: string[];
+}
+
+export interface ProviderPreset {
+  preset_id: string;
+  id: string;
+  label: string;
+  default_base_url: string;
+  base_url_env: string;
+  api_key_env: string;
+  fallback_api_key_env: string;
+  extra_headers: Record<string, string>;
+  models: string[];
+}
+
 export interface BrainChannelConfig {
+  provider: string;
   model: string;
   fallback_model: string;
   temperature: number;
@@ -270,8 +302,15 @@ export interface SurfFeedPreset {
   category: string;
 }
 
+export interface SearchEngineStatus {
+  tavily_configured: boolean;
+  deepseek_configured: boolean;
+  searxng_configured: boolean;
+}
+
 export interface BehaviorConfig {
   voice_mode: "accent_only" | "off";
+  search_strategy: SearchStrategy;
   proactive_bubble_enabled: boolean;
   proactive_min_energy: number;
   proactive_min_battery: number;
@@ -282,14 +321,44 @@ export interface BehaviorConfig {
 
 export interface EditableConfig {
   persona: PersonaConfig;
+  providers: ProviderConfig[];
   channels: Record<BrainChannelKey, BrainChannelConfig>;
   behavior: BehaviorConfig;
+  search_status: SearchEngineStatus;
   model_presets: string[];
+  provider_presets: ProviderPreset[];
   surf_feed_presets?: SurfFeedPreset[];
 }
 
 export interface EditableConfigPatch {
   persona?: PersonaConfig;
+  providers?: Array<Omit<ProviderConfig, "key_configured">>;
   channels?: Partial<Record<BrainChannelKey, BrainChannelConfig>>;
   behavior?: BehaviorConfig;
+}
+
+export interface ProviderProbeResponse {
+  ok: boolean;
+  provider_id: string;
+  models: string[];
+  count: number;
+  elapsed_ms: number;
+  error?: string;
+}
+
+export interface SearchTestItem {
+  title: string;
+  url: string;
+  snippet: string;
+  source: string;
+}
+
+export interface SearchTestResponse {
+  ok: boolean;
+  query: string;
+  strategy: SearchStrategy;
+  engine: string;
+  elapsed_ms: number;
+  items: SearchTestItem[];
+  errors: string[];
 }
