@@ -6,6 +6,7 @@ import re
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+from datetime import datetime
 
 from echosea.cognition.prompt_loader import PromptLoader
 from echosea.cognition.sensory_buffer import SensoryBatch, SensoryBuffer
@@ -14,7 +15,7 @@ from echosea.domain.constraints import HardConstraints, compile_constraints
 from echosea.domain.events import EventType, IdentitySnapshot, UnifiedEvent
 from echosea.domain.memory import FeedbackOutcome, UtteranceFeedback
 from echosea.domain.post_filter import FilterReport, enforce_bubble_constraints
-from echosea.domain.state import AgentState
+from echosea.domain.state import AgentState, ChannelState
 from echosea.ports.clock import Clock
 from echosea.ports.gateway import GatewayPort, OutgoingBubble
 from echosea.ports.llm import BrainChannel, BrainRouter, LLMRequest
@@ -384,7 +385,7 @@ class SpeakerEngine:
         return sent, interrupted, dropped_barge, feedback
 
     def _is_batch_addressed_to_bot(
-        self, batch: SensoryBatch, ch_state: Any, now: datetime
+        self, batch: SensoryBatch, ch_state: ChannelState, now: datetime
     ) -> bool:
         if not batch.events:
             return False
