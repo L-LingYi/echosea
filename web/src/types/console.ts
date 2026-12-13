@@ -264,6 +264,12 @@ export interface SurfFeedConfig {
   url: string;
 }
 
+export interface SurfFeedPreset {
+  name: string;
+  url: string;
+  category: string;
+}
+
 export interface BehaviorConfig {
   voice_mode: "accent_only" | "off";
   proactive_bubble_enabled: boolean;
@@ -279,6 +285,7 @@ export interface EditableConfig {
   channels: Record<BrainChannelKey, BrainChannelConfig>;
   behavior: BehaviorConfig;
   model_presets: string[];
+  surf_feed_presets?: SurfFeedPreset[];
 }
 
 export interface EditableConfigPatch {

@@ -25,6 +25,24 @@ MODEL_PRESETS: list[str] = [
     "qwen3.7-plus",
 ]
 
+SURF_FEED_PRESETS: list[dict[str, str]] = [
+    {"name": "微博热搜", "url": "https://weibo.com/ajax/side/hotSearch", "category": "热搜日常"},
+    {"name": "B站综合热门", "url": "https://api.bilibili.com/x/web-interface/popular?ps=15&pn=1", "category": "热搜日常"},
+    {"name": "B站热搜", "url": "https://app.bilibili.com/x/v2/search/trending/ranking?limit=15", "category": "热搜日常"},
+    {"name": "抖音热搜", "url": "https://www.iesdouyin.com/web/api/v2/hotsearch/billboard/word/", "category": "热搜日常"},
+    {"name": "游研社", "url": "https://www.yystv.cn/rss/feed", "category": "游戏二次元"},
+    {"name": "机核GCORES", "url": "https://www.gcores.com/rss", "category": "游戏二次元"},
+    {"name": "量子位", "url": "https://www.qbitai.com/feed", "category": "AI与极客"},
+    {"name": "V2EX最热", "url": "https://www.v2ex.com/index.xml", "category": "AI与极客"},
+    {"name": "Solidot", "url": "https://www.solidot.org/index.rss", "category": "AI与极客"},
+    {"name": "阮一峰周刊", "url": "https://www.ruanyifeng.com/blog/atom.xml", "category": "AI与极客"},
+    {"name": "HackerNews", "url": "https://hnrss.org/frontpage", "category": "AI与极客"},
+    {"name": "IT之家", "url": "https://www.ithome.com/rss/", "category": "数码生活"},
+    {"name": "少数派", "url": "https://sspai.com/feed", "category": "数码生活"},
+    {"name": "爱范儿", "url": "https://www.ifanr.com/feed", "category": "数码生活"},
+    {"name": "小众软件", "url": "https://www.appinn.com/feed/", "category": "数码生活"},
+]
+
 ALLOWED_REASONING_EFFORTS = {"", "none", "low", "medium", "high"}
 ALLOWED_VOICE_MODES = {"accent_only", "off"}
 BRAIN_CHANNELS = ("subconscious", "main", "dream")
@@ -354,6 +372,7 @@ def read_editable_config(
         "channels": channels_out,
         "behavior": behavior_out,
         "model_presets": list(MODEL_PRESETS),
+        "surf_feed_presets": [dict(p) for p in SURF_FEED_PRESETS],
     }
 
 

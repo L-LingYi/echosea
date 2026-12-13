@@ -91,6 +91,20 @@ platform_defaults:
   proactive_min_battery: 60.0
   proactive_min_idle_minutes: 45
   proactive_cold_cooldown_hours: 12.0
+  # 看世界默认订阅源（香港机直连实测可用，可在手机端配置中心一键增删）
+  surf_feeds:
+    - name: "微博热搜"
+      url: "https://weibo.com/ajax/side/hotSearch"
+    - name: "B站综合热门"
+      url: "https://api.bilibili.com/x/web-interface/popular?ps=15&pn=1"
+    - name: "B站热搜"
+      url: "https://app.bilibili.com/x/v2/search/trending/ranking?limit=15"
+    - name: "抖音热搜"
+      url: "https://www.iesdouyin.com/web/api/v2/hotsearch/billboard/word/"
+    - name: "游研社"
+      url: "https://www.yystv.cn/rss/feed"
+    - name: "量子位"
+      url: "https://www.qbitai.com/feed"
 
 # 宽松防死循环保险丝（不做刚性宵禁与长冷却，作息交由生物钟自然控制；支持一键关闭）
 qq_guard:

@@ -299,6 +299,39 @@ export function SettingsSheet({
     });
   };
 
+  const togglePresetFeed = (preset: { name: string; url: string }) => {
+    if (!draft) return;
+    const exists = draft.behavior.surf_feeds.some(
+      (f) => f.url === preset.url || f.name === preset.name
+    );
+    if (exists) {
+      setDraft({
+        ...draft,
+        behavior: {
+          ...draft.behavior,
+          surf_feeds: draft.behavior.surf_feeds.filter(
+            (f) => f.url !== preset.url && f.name !== preset.name
+          ),
+        },
+      });
+    } else {
+      if (draft.behavior.surf_feeds.length >= 20) {
+        showToast("error", "冲浪订阅源最多配置 20 条");
+        return;
+      }
+      setDraft({
+        ...draft,
+        behavior: {
+          ...draft.behavior,
+          surf_feeds: [
+            ...draft.behavior.surf_feeds,
+            { name: preset.name, url: preset.url },
+          ],
+        },
+      });
+    }
+  };
+
   const activeCh = draft ? draft.channels[activeBrain] : null;
 
   return createPortal(
@@ -992,6 +1025,40 @@ export function SettingsSheet({
                         {draft.behavior.surf_feeds.length} 条
                       </span>
                     </div>
+
+                    {draft.surf_feed_presets && draft.surf_feed_presets.length > 0 && (
+                      <div className="space-y-1.5">
+                        <p className="text-[12px] text-zinc-500 dark:text-zinc-400">
+                          快捷预设（点按一键开启 / 关闭）
+                        </p>
+                        <div className="flex flex-wrap gap-1.5">
+                          {draft.surf_feed_presets.map((preset) => {
+                            const active = draft.behavior.surf_feeds.some(
+                              (f) => f.url === preset.url || f.name === preset.name
+                            );
+                            return (
+                              <button
+                                key={preset.name}
+                                type="button"
+                                onClick={() => togglePresetFeed(preset)}
+                                className={`inline-flex items-center gap-1 rounded-full px-3 py-1.5 text-[12px] font-medium transition active:scale-95 ${
+                                  active
+                                    ? "bg-sky-600 text-white shadow-sm"
+                                    : "border border-black/[0.07] bg-white/75 text-zinc-700 hover:bg-zinc-100 dark:border-white/[0.09] dark:bg-zinc-900/60 dark:text-zinc-300"
+                                }`}
+                              >
+                                {active ? (
+                                  <Check className="h-3 w-3" />
+                                ) : (
+                                  <Plus className="h-3 w-3 opacity-70" />
+                                )}
+                                <span>{preset.name}</span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
 
                     {draft.behavior.surf_feeds.length === 0 ? (
                       <p className="rounded-[14px] border border-dashed border-black/[0.1] px-3 py-2.5 text-[12px] text-zinc-400 dark:border-white/[0.1]">

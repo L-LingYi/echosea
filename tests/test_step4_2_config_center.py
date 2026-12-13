@@ -165,15 +165,20 @@ async def test_config_endpoints_require_auth_and_never_leak_secrets(
         data = r_ok.json()
 
         # Structure checks
-        assert set(data.keys()) == {"persona", "channels", "behavior", "model_presets"}
+        assert set(data.keys()) == {
+            "persona",
+            "channels",
+            "behavior",
+            "model_presets",
+            "surf_feed_presets",
+        }
         assert data["persona"]["name"] == "小呆呆"
         assert data["channels"]["subconscious"]["reasoning_effort"] == "none"
         assert data["channels"]["main"]["reasoning_effort"] == ""
         assert "kimi-k3.1-pro" in data["model_presets"]
-        # Fallback to env surf_feeds when models.yaml has none
-        assert data["behavior"]["surf_feeds"] == [
-            {"name": "env_feed", "url": "https://example.com/env.xml"}
-        ]
+        assert len(data["surf_feed_presets"]) >= 10
+        assert any(f["name"] == "微博热搜" for f in data["behavior"]["surf_feeds"])
+        assert any(f["name"] == "B站综合热门" for f in data["behavior"]["surf_feeds"])
 
         # Strict secret isolation
         assert "oc_sk_SUPER_SECRET_KEY_12345" not in raw_text

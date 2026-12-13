@@ -15,6 +15,10 @@ _UA = (
     "Mozilla/5.0 (compatible; Google-Agent; "
     "+https://developers.google.com/crawling/docs/crawlers-fetchers/google-agent)"
 )
+_BROWSER_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+)
 _SCRIPT_STYLE_RE = re.compile(r"<(script|style)[^>]*>.*?</\1>", re.IGNORECASE | re.DOTALL)
 _TAG_RE = re.compile(r"<[^>]+>")
 _SPACE_RE = re.compile(r"\s+")
@@ -65,6 +69,112 @@ def _strip_html(raw: str) -> str:
     no_scripts = _SCRIPT_STYLE_RE.sub(" ", raw)
     no_tags = _TAG_RE.sub(" ", no_scripts)
     return _SPACE_RE.sub(" ", html.unescape(no_tags)).strip()
+
+
+def parse_json_feed(raw_text: str, *, source: str = "", limit: int = 5) -> list[FeedItem]:
+    """Parse first-party JSON hot lists (Weibo, Bilibili, Douyin) and JSON Feed 1.1."""
+    items: list[FeedItem] = []
+    try:
+        data = json.loads(raw_text)
+    except json.JSONDecodeError:
+        return items
+    if not isinstance(data, dict):
+        return items
+
+    # 1. Weibo Hot Search: {"data": {"realtime": [{"word": ..., "note": ..., "is_ad": ...}]}}
+    inner = data.get("data")
+    if isinstance(inner, dict) and isinstance(inner.get("realtime"), list):
+        for entry in inner["realtime"]:
+            if not isinstance(entry, dict) or entry.get("is_ad"):
+                continue
+            word = str(entry.get("word") or entry.get("note") or "").strip()
+            if not word:
+                continue
+            cat = str(entry.get("category") or entry.get("label_name") or "").strip()
+            num = entry.get("num")
+            summary = f"微博热搜{f' · {cat}' if cat else ''}{f' · 热度 {num}' if num else ''}"
+            url = f"https://s.weibo.com/weibo?q={urllib.parse.quote(word)}"
+            items.append(FeedItem(title=word, summary=summary[:280], url=url, source=source))
+            if len(items) >= limit:
+                return items
+        return items
+
+    # 2. Bilibili Popular / Trending: {"data": {"list": [...]}} or {"data": {"trending": {"list": [...]}}}
+    bili_list = None
+    if isinstance(inner, dict):
+        if isinstance(inner.get("list"), list):
+            bili_list = inner["list"]
+        elif isinstance(inner.get("trending"), dict) and isinstance(inner["trending"].get("list"), list):
+            bili_list = inner["trending"]["list"]
+    if bili_list is not None:
+        for entry in bili_list:
+            if not isinstance(entry, dict):
+                continue
+            title = str(
+                entry.get("title")
+                or entry.get("show_name")
+                or entry.get("keyword")
+                or ""
+            ).strip()
+            if not title:
+                continue
+            owner = entry.get("owner") if isinstance(entry.get("owner"), dict) else {}
+            author = str(owner.get("name") or "").strip()
+            rcmd = entry.get("rcmd_reason") if isinstance(entry.get("rcmd_reason"), dict) else {}
+            reason = str(rcmd.get("content") or entry.get("desc") or "").strip()
+            summary_parts = [p for p in (f"UP主: {author}" if author else "", reason) if p]
+            summary = " | ".join(summary_parts) or "B站热门"
+            bvid = str(entry.get("bvid") or "").strip()
+            url = str(entry.get("short_link_v2") or "").strip() or (
+                f"https://www.bilibili.com/video/{bvid}"
+                if bvid
+                else f"https://search.bilibili.com/all?keyword={urllib.parse.quote(title)}"
+            )
+            items.append(FeedItem(title=title, summary=_strip_html(summary)[:280], url=url, source=source))
+            if len(items) >= limit:
+                return items
+        return items
+
+    # 3. Douyin Hot Search: {"word_list": [{"word": ..., "hot_value": ...}]}
+    if isinstance(data.get("word_list"), list):
+        for entry in data["word_list"]:
+            if not isinstance(entry, dict):
+                continue
+            word = str(entry.get("word") or "").strip()
+            if not word:
+                continue
+            hot = entry.get("hot_value")
+            summary = f"抖音热搜{f' · 热度 {hot}' if hot else ''}"
+            url = f"https://www.douyin.com/search/{urllib.parse.quote(word)}"
+            items.append(FeedItem(title=word, summary=summary[:280], url=url, source=source))
+            if len(items) >= limit:
+                return items
+        return items
+
+    # 4. Generic JSON Feed 1.1: {"items": [{"title": ..., "summary": ..., "url": ...}]}
+    if isinstance(data.get("items"), list):
+        for entry in data["items"]:
+            if not isinstance(entry, dict):
+                continue
+            title = str(entry.get("title") or "").strip()
+            if not title:
+                continue
+            summary = _strip_html(
+                str(entry.get("summary") or entry.get("content_text") or entry.get("content_html") or "")
+            )
+            url = str(entry.get("url") or entry.get("external_url") or "").strip()
+            items.append(FeedItem(title=title, summary=summary[:280], url=url, source=source))
+            if len(items) >= limit:
+                return items
+    return items
+
+
+def parse_feed_payload(raw_text: str, *, source: str = "", limit: int = 5) -> list[FeedItem]:
+    """Auto-detect JSON hot-list/feed vs RSS 2.0/Atom XML and parse into FeedItems."""
+    stripped = (raw_text or "").lstrip()
+    if stripped.startswith(("{", "[")):
+        return parse_json_feed(stripped, source=source, limit=limit)
+    return parse_rss_or_atom(stripped, source=source, limit=limit)
 
 
 class LiveWebSense:
@@ -142,17 +252,36 @@ class LiveWebSense:
         ]
 
     async def fetch_feeds(self, sources: list[str], *, limit: int = 5) -> list[FeedItem]:
-        results: list[FeedItem] = []
         target_urls = [
             (src, self._feed_urls[src]) for src in sources if src in self._feed_urls
         ]
+        if not target_urls:
+            return []
+        per_source = max(2, (limit + len(target_urls) - 1) // len(target_urls))
+        buckets: list[list[FeedItem]] = []
         for src, url in target_urls:
             try:
-                xml_text = await asyncio.to_thread(self._get_text, url, 6.0)
-                results.extend(parse_rss_or_atom(xml_text, source=src, limit=limit))
+                raw_text = await asyncio.to_thread(self._get_text, url, 6.0)
+                parsed = parse_feed_payload(raw_text, source=src, limit=per_source)
+                if parsed:
+                    buckets.append(parsed)
             except Exception:
                 continue
-        return results[:limit]
+        # Round-robin interleave so every active feed gets represented fairly
+        results: list[FeedItem] = []
+        idx = 0
+        while len(results) < limit:
+            added = False
+            for bucket in buckets:
+                if idx < len(bucket):
+                    results.append(bucket[idx])
+                    added = True
+                    if len(results) >= limit:
+                        break
+            if not added:
+                break
+            idx += 1
+        return results
 
     async def fetch_summary(self, url: str) -> WebSummary | None:
         if not url.startswith(("http://", "https://")):
@@ -168,6 +297,14 @@ class LiveWebSense:
 
     @staticmethod
     def _get_text(url: str, timeout: float) -> str:
-        req = urllib.request.Request(url, headers={"User-Agent": _UA})
+        headers = {"User-Agent": _UA}
+        low = url.lower()
+        if "weibo.com" in low:
+            headers = {"User-Agent": _BROWSER_UA, "Referer": "https://weibo.com/"}
+        elif "bilibili.com" in low:
+            headers = {"User-Agent": _BROWSER_UA, "Referer": "https://www.bilibili.com/"}
+        elif "iesdouyin.com" in low or "douyin.com" in low:
+            headers = {"User-Agent": _BROWSER_UA, "Referer": "https://www.douyin.com/"}
+        req = urllib.request.Request(url, headers=headers)
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return resp.read().decode("utf-8", errors="replace")
