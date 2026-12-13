@@ -148,39 +148,41 @@ def format_subconscious_context(
     else:
         hot_thread_label = "否"
 
-    sections: list[str] = [
-        "[当前时间与状态]\n"
-        f"- 时间：{now.strftime('%Y-%m-%d %H:%M:%S')} | 全局精力：{global_state.energy:.0f}/100\n"
-        f"- 频道：{channel_state.channel_id} ({latest.channel_type}) | 情绪：{channel_state.mood:+.2f} | "
-        f"社交电量：{channel_state.social_battery:.0f}/100 | 表达欲：{channel_state.urge:.0f}/100\n"
-        f"- 热聊窗口（3分钟内刚互动过）：{hot_thread_label}"
-    ]
+    # Prefix-cache-friendly ordering: static persona first, slow-changing background next,
+    # volatile timestamp/state/dialogue last so LLM KV prefix cache hits stay high.
+    sections: list[str] = []
 
     aliases = list(self_aliases or ([persona_name] if persona_name else []))
+    alias_hits = detect_self_alias_hits(latest_events, aliases) if aliases else []
     if persona_name or aliases or persona_anchors:
-        alias_hits = detect_self_alias_hits(latest_events, aliases)
-        direct_at = any(e.is_direct_to_bot() for e in latest_events)
         p_lines: list[str] = []
         if persona_name or aliases:
             p_lines.append(
                 f"- 名字：{persona_name or aliases[0]} | 常见称呼：{', '.join(aliases)}"
             )
-        p_lines.append(
-            "- 本轮是否被直接@：是（明确在叫你）"
-            if direct_at
-            else "- 本轮是否被直接@：否"
-        )
-        if alias_hits and not direct_at:
-            p_lines.append(
-                f"- 本轮非@自称感知：是（有人提到了「{'、'.join(alias_hits)}」，请自然提高关注度并自主决定是否回应）"
-            )
-        elif alias_hits:
-            p_lines.append(f"- 本轮点名感知：是（直接呼唤「{'、'.join(alias_hits)}」）")
-        else:
-            p_lines.append("- 本轮非@自称感知：否")
         for anchor in (persona_anchors or [])[:5]:
             p_lines.append(f"- 底色：{anchor}")
         sections.append("[自我称呼与底色]\n" + "\n".join(p_lines))
+
+    bg_lines: list[str] = []
+    for m in memes[:5]:
+        bg_lines.append(f"- 群梗[{m.meme_id}]「{m.phrase}」：{m.meaning_and_vibe} (活力:{m.vitality:.0f})")
+    for w in world_items[:4]:
+        bg_lines.append(f"- 见闻「{w.topic}」：{w.subjective_take}")
+    if bg_lines:
+        sections.append("[近期世界见闻与活跃群梗]\n" + "\n".join(bg_lines))
+
+    if episodes:
+        ep_lines = [
+            f"- [来源：{_episode_source_tag(ep, channel_state.channel_id)}] {ep.summary}"
+            for ep in episodes[:5]
+        ]
+        sections.append("[跨频道记忆与印象]\n" + "\n".join(ep_lines))
+
+    if lessons:
+        lines = [f"- ({f.outcome.value}) {f.lesson_note}" for f in lessons if f.lesson_note]
+        if lines:
+            sections.append("[短期避坑反思]\n" + "\n".join(lines))
 
     if latest.sender is not None:
         sections.append(f"[当前发言人档案]\n- {_format_identity(latest.sender)}")
@@ -210,28 +212,30 @@ def format_subconscious_context(
         lines = [f"- {_format_identity(ent)}" for ent in mentioned.values()]
         sections.append("[文中提及的已知人物]\n" + "\n".join(lines))
 
-    if episodes:
-        ep_lines = [
-            f"- [来源：{_episode_source_tag(ep, channel_state.channel_id)}] {ep.summary}"
-            for ep in episodes[:5]
-        ]
-        sections.append("[跨频道记忆与印象]\n" + "\n".join(ep_lines))
-
-    if lessons:
-        lines = [f"- ({f.outcome.value}) {f.lesson_note}" for f in lessons if f.lesson_note]
-        if lines:
-            sections.append("[短期避坑反思]\n" + "\n".join(lines))
-
-    bg_lines: list[str] = []
-    for m in memes[:5]:
-        bg_lines.append(f"- 群梗[{m.meme_id}]「{m.phrase}」：{m.meaning_and_vibe} (活力:{m.vitality:.0f})")
-    for w in world_items[:4]:
-        bg_lines.append(f"- 见闻「{w.topic}」：{w.subjective_take}")
-    if bg_lines:
-        sections.append("[近期世界见闻与活跃群梗]\n" + "\n".join(bg_lines))
-
     if curiosity_notes:
         sections.append(f"[静默查梗补充]\n{curiosity_notes}")
+
+    state_lines = [
+        f"- 时间：{now.strftime('%Y-%m-%d %H:%M:%S')} | 全局精力：{global_state.energy:.0f}/100",
+        f"- 频道：{channel_state.channel_id} ({latest.channel_type}) | 情绪：{channel_state.mood:+.2f} | "
+        f"社交电量：{channel_state.social_battery:.0f}/100 | 表达欲：{channel_state.urge:.0f}/100",
+        f"- 热聊窗口（3分钟内刚互动过）：{hot_thread_label}",
+    ]
+    if persona_name or aliases or persona_anchors:
+        state_lines.append(
+            "- 本轮是否被直接@：是（明确在叫你）"
+            if direct_at_any
+            else "- 本轮是否被直接@：否"
+        )
+        if alias_hits and not direct_at_any:
+            state_lines.append(
+                f"- 本轮非@自称感知：是（有人提到了「{'、'.join(alias_hits)}」，请自然提高关注度并自主决定是否回应）"
+            )
+        elif alias_hits:
+            state_lines.append(f"- 本轮点名感知：是（直接呼唤「{'、'.join(alias_hits)}」）")
+        else:
+            state_lines.append("- 本轮非@自称感知：否")
+    sections.append("[当前时间与状态]\n" + "\n".join(state_lines))
 
     hist_lines: list[str] = []
     for ev in recent_history[-12:]:

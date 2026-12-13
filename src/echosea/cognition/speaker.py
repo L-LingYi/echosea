@@ -247,9 +247,7 @@ class SpeakerEngine:
             state.global_state, ch_state, is_direct_to_bot=is_direct, now=now
         )
 
-        system_prompt = self._prompts.load(
-            "speaker", vibe_guidance=constraints.vibe_guidance()
-        )
+        system_prompt = self._prompts.load("speaker")
 
         # Dynamic warm-highlight few-shot tone cues (privacy-safe across channels)
         highlights = await self._storage.list_warm_highlights(batch.channel_id, limit=3)
@@ -287,13 +285,15 @@ class SpeakerEngine:
                 f"{tone_hint}"
             )
 
+        vibe_block = f"\n\n[当前体感]\n{constraints.vibe_guidance()}"
         user_prompt = (
-            f"[此刻内心独白（仅作潜台词，严禁照抄句式或原词复述）]\n"
-            f"{thought.monologue}"
-            f"{voice_block}"
-            f"{anti_repeat_block}"
-            f"{hl_block}\n\n"
             f"{formatted_context}"
+            f"{hl_block}"
+            f"{anti_repeat_block}"
+            f"{vibe_block}"
+            f"{voice_block}\n\n"
+            f"[此刻内心独白（顺着这股口语劲儿直接脱口而出，别润色成书面语，也别逐字照抄）]\n"
+            f"{thought.monologue}"
         )
 
         resp = await self._router.complete(
