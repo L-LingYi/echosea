@@ -228,7 +228,7 @@ def test_openai_compat_vision_loads_models_yaml_and_reloads(
     base_url, api_key, headers, models, timeout, temp, max_tok, _ = vision._resolve_channel()  # noqa: SLF001
     assert "opencode.ai" in base_url
     assert api_key == "test-key"
-    assert headers.get("User-Agent") == "AstrBot/4.29.4"
+    assert isinstance(headers, dict)
     assert models == ["glm-5.3-flash", "qwen3.7-plus"]
     assert max_tok == 256
 
@@ -236,9 +236,11 @@ def test_openai_compat_vision_loads_models_yaml_and_reloads(
     raw = yaml.safe_load(models_copy.read_text(encoding="utf-8"))
     raw["channels"]["vision"]["model"] = "qwen3.7-plus"
     raw["channels"]["vision"]["fallback_model"] = ""
+    raw["providers"]["openai_compat"]["extra_headers"] = {"X-Custom-Header": "test-val"}
     models_copy.write_text(yaml.safe_dump(raw, allow_unicode=True), encoding="utf-8")
     vision.reload()
-    _, _, _, models2, _, _, _, _ = vision._resolve_channel()  # noqa: SLF001
+    _, _, headers2, models2, _, _, _, _ = vision._resolve_channel()  # noqa: SLF001
+    assert headers2.get("X-Custom-Header") == "test-val"
     assert models2 == ["qwen3.7-plus"]
 
 

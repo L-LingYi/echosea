@@ -19,9 +19,8 @@ providers:
     default_base_url: "https://opencode.ai/inference/go/openai/v1"
     api_key_env: "ECHOSEA_OPENAI_API_KEY"
     fallback_api_key_env: "DEEPSEEK_API_KEY"
-    extra_headers:
-      User-Agent: "AstrBot/4.29.4"
-      x-opencode-session: "astrbot-background-2164459727"
+    # 如网关需要自定义请求头，可在此按需填写
+    extra_headers: {}
     models:
       - "deepseek-v4.1-flash"
       - "glm-5.3-flash"

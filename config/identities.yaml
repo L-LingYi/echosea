@@ -1,41 +1,26 @@
-# 熟人开局预导入（启动时幂等写入 identities / identity_bindings，不迁移旧版记忆）
+# 熟人开局预导入模板（启动时幂等写入 identities / identity_bindings）
+# 请按实际情况替换以下示例 QQ 号、称呼与相处基调后再部署
 identities:
-  - canonical_id: "u-01"
-    primary_alias: "01"
-    nicknames: ["灵丶弈", "灵弈"]
+  - canonical_id: "u-owner"
+    primary_alias: "示例熟人"
+    nicknames: ["熟人昵称"]
     platform: "snowluma"
-    platform_user_id: "2445955246"
+    platform_user_id: "REPLACE_WITH_QQ_1"
     intimacy: 0.95
     interaction_style: "最熟的人，可以自然互怼、偶尔撒娇，说话不用客套"
 
-  - canonical_id: "u-sakura"
-    primary_alias: "樱花色的开始"
-    nicknames: ["樱花"]
+  - canonical_id: "u-friend-a"
+    primary_alias: "示例群友A"
+    nicknames: ["群友A"]
     platform: "snowluma"
-    platform_user_id: "1283439139"
-    intimacy: 0.85
-    interaction_style: "熟人，相处轻松自然"
+    platform_user_id: "REPLACE_WITH_QQ_2"
+    intimacy: 0.75
+    interaction_style: "熟人，群里常聊，爱玩梗"
 
-  - canonical_id: "u-landou"
-    primary_alias: "蓝豆"
-    nicknames: ["『  』", "如果情绪有天气  那我困在阴天里"]
+  - canonical_id: "u-friend-b"
+    primary_alias: "示例群友B"
+    nicknames: ["群友B"]
     platform: "snowluma"
-    platform_user_id: "1983133592"
-    intimacy: 0.82
-    interaction_style: "熟人，群里常聊"
-
-  - canonical_id: "u-laoliu"
-    primary_alias: "无情老六忙"
-    nicknames: ["老六"]
-    platform: "snowluma"
-    platform_user_id: "1474828772"
-    intimacy: 0.65
-    interaction_style: "熟脸群友，爱玩梗"
-
-  - canonical_id: "u-jimen"
-    primary_alias: "姬门"
-    nicknames: ["姬门🙏🏻"]
-    platform: "snowluma"
-    platform_user_id: "2023808670"
+    platform_user_id: "REPLACE_WITH_QQ_3"
     intimacy: 0.60
-    interaction_style: "熟脸群友"
+    interaction_style: "熟脸群友，相处轻松自然"
