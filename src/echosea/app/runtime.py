@@ -12,7 +12,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from echosea.app.config_store import read_editable_config, write_editable_config
+from echosea.app.config_store import probe_provider_models, read_editable_config, write_editable_config
 from echosea.app.event_bus import EventBus
 from echosea.cognition.context_formatter import build_cross_channel_hint
 from echosea.cognition.dreamer import DreamConsolidator
@@ -1423,9 +1423,11 @@ class EchoSeaRuntime:
             fallback_surf_feeds=self._surf_feeds,
         )
 
-        # 1. Reload LLM router config (models, fallback, temperature, max_tokens, extra_body)
+        # 1. Reload LLM router & Vision config (providers, models, fallback, temperature, max_tokens, extra_body)
         if self._router is not None and hasattr(self._router, "reload"):
             self._router.reload()
+        if self._vision is not None and hasattr(self._vision, "reload"):
+            self._vision.reload()
 
         # 2. Refresh persona across subconscious & speaker
         persona = updated["persona"]
@@ -1458,6 +1460,8 @@ class EchoSeaRuntime:
             web_client = getattr(self._world_sense, "_web", None)
             if web_client is not None and hasattr(web_client, "update_feeds"):
                 web_client.update_feeds(new_feeds)
+            if web_client is not None and hasattr(web_client, "update_search_strategy"):
+                web_client.update_search_strategy(str(behavior.get("search_strategy", "tavily_first")))
 
         # 4. Notify connected console clients via SSE state event
         snapshot = self.runtime_status()
@@ -1472,3 +1476,19 @@ class EchoSeaRuntime:
             timestamp=self._clock.now(),
         )
         return updated
+
+    async def probe_provider_models(self, provider_id: str) -> dict[str, Any]:
+        """Probe available model IDs from a configured provider via server-side GET /models."""
+        return await asyncio.to_thread(probe_provider_models, self._models_yaml_path, provider_id)
+
+    async def test_web_search(
+        self, query: str, *, strategy: str | None = None
+    ) -> dict[str, Any]:
+        """Run a live web search test using the active or overridden search strategy."""
+        web_client = getattr(self._world_sense, "_web", None) if self._world_sense is not None else None
+        if web_client is not None and hasattr(web_client, "test_search"):
+            return await web_client.test_search(query, limit=3, strategy_override=strategy)
+        from echosea.infra.web_client import LiveWebSense
+
+        fallback_client = LiveWebSense(search_strategy=strategy or "tavily_first")
+        return await fallback_client.test_search(query, limit=3, strategy_override=strategy)

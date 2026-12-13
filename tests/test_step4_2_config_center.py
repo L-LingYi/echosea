@@ -167,9 +167,12 @@ async def test_config_endpoints_require_auth_and_never_leak_secrets(
         # Structure checks
         assert set(data.keys()) == {
             "persona",
+            "providers",
             "channels",
             "behavior",
+            "search_status",
             "model_presets",
+            "provider_presets",
             "surf_feed_presets",
         }
         assert data["persona"]["name"] == "小呆呆"
@@ -184,7 +187,9 @@ async def test_config_endpoints_require_auth_and_never_leak_secrets(
         assert "oc_sk_SUPER_SECRET_KEY_12345" not in raw_text
         assert "super_secret_pw" not in raw_text
         assert "ui_secret_token_999" not in raw_text
-        assert "providers" not in data
+        assert isinstance(data["providers"], list) and len(data["providers"]) >= 1
+        assert data["providers"][0]["api_key_env"] == "ECHOSEA_OPENAI_API_KEY"
+        assert data["providers"][0]["key_configured"] is True
         assert "storage" not in data
 
 
@@ -269,7 +274,7 @@ async def test_patch_config_validation_rejects_bad_values_with_chinese_detail(
             },
             "http://",
         ),
-        ({"providers": {"openai_compat": {"api_key_env": "HACK"}}}, "不允许修改"),
+        ({"storage": {"pg_database": "hack"}}, "不允许修改"),
         (
             {"persona": {"name": "呆呆", "self_aliases": [], "anchors": [f"a{i}" for i in range(7)]}},
             "最多 6 条",

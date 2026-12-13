@@ -14,6 +14,7 @@ persona:
 
 providers:
   openai_compat:
+    label: "OpenCode Go"
     base_url_env: "ECHOSEA_OPENAI_BASE_URL"
     default_base_url: "https://opencode.ai/inference/go/openai/v1"
     api_key_env: "ECHOSEA_OPENAI_API_KEY"
@@ -21,6 +22,14 @@ providers:
     extra_headers:
       User-Agent: "AstrBot/4.29.4"
       x-opencode-session: "astrbot-background-2164459727"
+    models:
+      - "deepseek-v4.1-flash"
+      - "glm-5.3-flash"
+      - "kimi-k3.1-pro"
+      - "minimax-m3"
+      - "glm-5.3"
+      - "deepseek-v4-pro"
+      - "qwen3.7-plus"
   embedding_compat:
     base_url_env: "ECHOSEA_EMBED_BASE_URL"
     api_key_env: "ECHOSEA_EMBED_API_KEY"

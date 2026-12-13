@@ -156,6 +156,28 @@ def create_console_app(
             )
         return JSONResponse(updated)
 
+    async def probe_provider(request: Request) -> JSONResponse:
+        if (err := _guard(request)) is not None:
+            return err
+        provider_id = str(request.path_params.get("provider_id", "")).strip()
+        result = await runtime.probe_provider_models(provider_id)
+        status_code = 200 if result.get("ok") else 400
+        return JSONResponse(result, status_code=status_code)
+
+    async def test_search(request: Request) -> JSONResponse:
+        if (err := _guard(request)) is not None:
+            return err
+        body = await _read_json(request)
+        query = str(body.get("query", "")).strip()
+        strategy = str(body.get("strategy", "")).strip() or None
+        if not query:
+            return JSONResponse(
+                {"ok": False, "error": "empty_query", "detail": "请输入要测试的关键词"},
+                status_code=400,
+            )
+        result = await runtime.test_web_search(query, strategy=strategy)
+        return JSONResponse(result, status_code=200)
+
     async def trigger_surf(request: Request) -> JSONResponse:
         if (err := _guard(request)) is not None:
             return err
@@ -368,6 +390,8 @@ def create_console_app(
         Route("/api/runtime", patch_runtime, methods=["PATCH"]),
         Route("/api/config", get_config, methods=["GET"]),
         Route("/api/config", patch_config, methods=["PATCH"]),
+        Route("/api/config/providers/{provider_id}/probe", probe_provider, methods=["POST"]),
+        Route("/api/config/search/test", test_search, methods=["POST"]),
         Route("/api/runtime/surf", trigger_surf, methods=["POST"]),
         Route("/api/identities", list_identities, methods=["GET"]),
         Route("/api/identities/{canonical_id}", patch_identity, methods=["PATCH"]),
