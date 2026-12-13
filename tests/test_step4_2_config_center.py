@@ -354,7 +354,7 @@ async def test_patch_config_atomic_write_backup_and_hot_reload(
     assert "providers" in raw_disk and "openai_compat" in raw_disk["providers"]
     assert "storage" in raw_disk and raw_disk["storage"]["pg_database"] == "echosea_v3"
     assert "qq_guard" in raw_disk
-    assert raw_disk["channels"]["embedding"]["model"] == "BAAI/bge-m3"
+    assert raw_disk["channels"]["embedding"]["model"] == "qwen3-embedding-8b"
 
     # 2. reasoning_effort="" cleanly removed from YAML & router
     sub_disk = raw_disk["channels"]["subconscious"]

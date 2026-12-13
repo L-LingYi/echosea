@@ -75,8 +75,8 @@ channels:
     max_tokens: 256
 
   embedding:
-    provider: "embedding_compat"
-    model: "BAAI/bge-m3"
+    provider: "openai_compat"
+    model: "qwen3-embedding-8b"
     dimensions: 1024
     timeout_seconds: 15.0
 
