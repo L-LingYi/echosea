@@ -5,6 +5,7 @@ speaking style and length tendencies are guided elastically by state and self-ev
 """
 
 from dataclasses import dataclass
+from datetime import datetime
 from enum import StrEnum
 
 from echosea.domain.state import ChannelState, GlobalState
@@ -27,9 +28,12 @@ class HardConstraints:
     safety_max_bubbles: int       # Anti-spam bubble cap only
     allow_tool_call: bool         # Avoid slow external searches when exhausted
     friction_bias: float          # 0~1 baseline bluntness/teasing tendency
+    vibe_override: str = ""       # Optional circadian transition feeling override
 
     def vibe_guidance(self) -> str:
         """Elastic state feeling injected into prompts (breakable by strong triggers)."""
+        if self.vibe_override:
+            return self.vibe_override
         if self.vibe == StateVibe.TIRED:
             return "困倦低精力（默认懒得打长字或只想潜水，但熟人直球或突发吐槽欲可以自然打破）"
         if self.vibe == StateVibe.LOW_BATTERY:
@@ -39,17 +43,39 @@ class HardConstraints:
         return "兴致不错（精神在线，可以顺着玩梗或拆成 2~3 条碎气泡聊）"
 
 
+def _circadian_vibe_override(
+    global_state: GlobalState, ref_now: datetime
+) -> str:
+    """Return physiological transition vibe for late-night, early-morning, or post-late-night."""
+    minute_of_day = ref_now.hour * 60 + ref_now.minute
+    energy = global_state.energy
+    if 60 <= minute_of_day < 300:
+        return "凌晨熬夜犯困，脑子发飘懒得打长字，熟人叫到才随口搭两句"
+    if 300 <= minute_of_day <= 570 and energy < 55.0:
+        return (
+            "大清早刚被吵醒，脑子还没开机，带着点起床气和慢半拍"
+            "（心里犯嘀咕这人怎么起这么早，嘴上直接糊弄、轻怼或甩一两个字，"
+            "绝不要自己解释“我有起床气”）"
+        )
+    if 570 < minute_of_day <= 690 and global_state.had_late_night_today(ref_now) and energy < 70.0:
+        return "昨晚睡太晚还没完全缓过来，说话懒洋洋的"
+    return ""
+
+
 def compile_constraints(
     global_state: GlobalState,
     channel_state: ChannelState,
     *,
     is_direct_to_bot: bool,
     base_friction: float = 0.45,
+    now: datetime | None = None,
 ) -> HardConstraints:
     """Compile current internal state into elastic vibe + protocol safety caps."""
     energy = global_state.energy
     battery = channel_state.social_battery
     mood = channel_state.mood
+    ref_now = now or global_state.last_updated_at
+    vibe_override = _circadian_vibe_override(global_state, ref_now)
 
     if energy < 25.0:
         return HardConstraints(
@@ -59,6 +85,7 @@ def compile_constraints(
             safety_max_bubbles=4,
             allow_tool_call=is_direct_to_bot,
             friction_bias=min(1.0, base_friction + 0.30),
+            vibe_override=vibe_override,
         )
 
     if battery < 30.0:
@@ -69,6 +96,7 @@ def compile_constraints(
             safety_max_bubbles=4,
             allow_tool_call=is_direct_to_bot,
             friction_bias=min(1.0, base_friction + 0.25),
+            vibe_override=vibe_override,
         )
 
     if energy < 65.0 or battery < 65.0:
@@ -79,6 +107,7 @@ def compile_constraints(
             safety_max_bubbles=4,
             allow_tool_call=True,
             friction_bias=min(1.0, base_friction + (0.15 if mood < 0 else 0.0)),
+            vibe_override=vibe_override,
         )
 
     return HardConstraints(
@@ -88,4 +117,5 @@ def compile_constraints(
         safety_max_bubbles=4,
         allow_tool_call=True,
         friction_bias=max(0.2, base_friction - 0.10),
+        vibe_override=vibe_override,
     )

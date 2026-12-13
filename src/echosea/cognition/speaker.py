@@ -240,7 +240,7 @@ class SpeakerEngine:
         ch_state = state.get_channel(batch.channel_id, now)
         is_direct = any(e.is_direct_to_bot() for e in batch.events)
         constraints = compile_constraints(
-            state.global_state, ch_state, is_direct_to_bot=is_direct
+            state.global_state, ch_state, is_direct_to_bot=is_direct, now=now
         )
 
         system_prompt = self._prompts.load(
@@ -437,6 +437,7 @@ class SpeakerEngine:
         ch_state = state.get_channel(batch.channel_id, now_after)
         addressed = self._is_batch_addressed_to_bot(batch, ch_state, now_after)
         state.global_state.spend_energy(1.5)
+        state.global_state.mark_late_night_activity(now_after)
         ch_state.apply_interaction(battery_delta=-2.0, urge_delta=-18.0, now=now_after)
         if addressed:
             ch_state.mark_active_thread(now_after, window_seconds=180)

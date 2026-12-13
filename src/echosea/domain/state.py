@@ -32,15 +32,33 @@ class GlobalState(BaseModel):
     """Agent-wide circadian energy shared across all channels."""
 
     energy: float = Field(default=75.0, ge=0.0, le=100.0)
+    last_late_night_wakeup_date: str | None = None
     last_updated_at: datetime
+
+    def mark_late_night_activity(self, now: datetime) -> None:
+        """Record that the bot stayed up / interacted during local 01:00~04:59."""
+        if 1 <= now.hour < 5:
+            self.last_late_night_wakeup_date = now.date().isoformat()
+
+    def had_late_night_today(self, now: datetime) -> bool:
+        return self.last_late_night_wakeup_date == now.date().isoformat()
 
     def drift_to(self, now: datetime, circadian: CircadianConfig) -> None:
         elapsed_hours = max(0.0, (now - self.last_updated_at).total_seconds() / 3600.0)
         if elapsed_hours <= 0.0:
             return
         target = circadian.target_energy(now.hour)
-        # Smooth exponential pull toward circadian baseline (~35% per hour)
-        factor = min(1.0, elapsed_hours * 0.35)
+        # Smooth exponential pull toward circadian baseline (~35% per hour),
+        # slightly slower morning recovery (09:30~11:30) after a late-night wakeup.
+        minute_of_day = now.hour * 60 + now.minute
+        rate = 0.35
+        if (
+            target > self.energy
+            and self.had_late_night_today(now)
+            and 570 <= minute_of_day <= 690
+        ):
+            rate = 0.20
+        factor = min(1.0, elapsed_hours * rate)
         self.energy = _clamp(self.energy + (target - self.energy) * factor, 0.0, 100.0)
         self.last_updated_at = now
 
