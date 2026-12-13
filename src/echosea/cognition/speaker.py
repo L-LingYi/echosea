@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 import re
 import uuid
 from collections.abc import Awaitable, Callable
@@ -20,6 +21,8 @@ from echosea.ports.clock import Clock
 from echosea.ports.gateway import GatewayPort, OutgoingBubble
 from echosea.ports.llm import BrainChannel, BrainRouter, LLMRequest
 from echosea.ports.storage import StoragePort
+
+logger = logging.getLogger(__name__)
 
 BOT_SNAPSHOT = IdentitySnapshot(
     canonical_id="bot-daidai",
@@ -357,7 +360,13 @@ class SpeakerEngine:
         sent: list[str] = []
         dropped_barge: list[str] = []
         interrupted = False
-        reply_id = thought.reply_target_id or None
+        valid_reply_ids = {
+            e.event_id
+            for e in (*batch.recent_history, *batch.events)
+            if e.event_id and not e.event_id.startswith("bot-")
+        }
+        raw_reply = (thought.reply_target_id or "").strip()
+        reply_id = raw_reply if raw_reply in valid_reply_ids else None
 
         for idx, text in enumerate(bubbles):
             if idx > 0:
@@ -366,13 +375,17 @@ class SpeakerEngine:
                 interrupted = True
                 dropped_barge = bubbles[idx:]
                 break
-            await self._gateway.send_bubble(
-                OutgoingBubble(
-                    channel_id=batch.channel_id,
-                    text=text,
-                    reply_to_event_id=reply_id if idx == 0 else None,
+            try:
+                await self._gateway.send_bubble(
+                    OutgoingBubble(
+                        channel_id=batch.channel_id,
+                        text=text,
+                        reply_to_event_id=reply_id if idx == 0 else None,
+                    )
                 )
-            )
+            except Exception as exc:
+                logger.warning("send_bubble failed on %s (idx=%d): %s", batch.channel_id, idx, exc)
+                break
             sent.append(text)
 
         feedback = await self.commit_utterance(

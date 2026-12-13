@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+import re
 import urllib.request
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable
@@ -205,8 +206,9 @@ class OneBotV11Adapter:
 
         kind, target = self._parse_channel(bubble.channel_id)
         segments: list[dict[str, Any]] = []
-        if bubble.reply_to_event_id and self._capabilities.can_quote:
-            segments.append({"type": "reply", "data": {"id": bubble.reply_to_event_id}})
+        reply_id = str(bubble.reply_to_event_id or "").strip()
+        if reply_id and self._capabilities.can_quote and re.fullmatch(r"-?[1-9]\d*", reply_id):
+            segments.append({"type": "reply", "data": {"id": reply_id}})
         segments.append({"type": "text", "data": {"text": bubble.text}})
 
         action = "send_private_msg" if kind == "dm" else "send_group_msg"
