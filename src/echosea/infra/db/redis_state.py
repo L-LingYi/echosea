@@ -115,6 +115,55 @@ class RedisSensoryCache:
         except json.JSONDecodeError:
             return None
 
+    # --- Idle Surf Persistent Dedup (TTL >= 24h) ---
+    async def is_surf_item_seen(self, key_hash: str) -> bool:
+        return bool(await self._redis.exists(self.key("surf", "seen", key_hash)))
+
+    async def mark_surf_item_seen(self, key_hash: str, *, ttl_seconds: int = 86400) -> None:
+        await self._redis.set(
+            self.key("surf", "seen", key_hash),
+            "1",
+            ex=max(86400, int(ttl_seconds)),
+        )
+
+    # --- Dreamer Day Events Persistence (survives container restarts) ---
+    async def append_day_event(
+        self,
+        channel_id: str,
+        event: UnifiedEvent,
+        *,
+        max_items: int = 200,
+        ttl_seconds: int = 172800,
+    ) -> None:
+        ev_key = self.key("day_events", channel_id)
+        ch_set = self.key("day_events", "channels")
+        await self._redis.rpush(ev_key, event.model_dump_json())
+        await self._redis.ltrim(ev_key, -max_items, -1)
+        await self._redis.expire(ev_key, ttl_seconds)
+        await self._redis.sadd(ch_set, channel_id)
+        await self._redis.expire(ch_set, ttl_seconds)
+
+    async def load_all_day_events(self) -> dict[str, list[UnifiedEvent]]:
+        ch_set = self.key("day_events", "channels")
+        channels = await self._redis.smembers(ch_set)
+        result: dict[str, list[UnifiedEvent]] = {}
+        for cid in channels or []:
+            ev_key = self.key("day_events", str(cid))
+            raw_items = await self._redis.lrange(ev_key, 0, -1)
+            events: list[UnifiedEvent] = []
+            for raw in raw_items or []:
+                try:
+                    events.append(UnifiedEvent.model_validate_json(raw))
+                except Exception:
+                    continue
+            if events:
+                result[str(cid)] = events
+        return result
+
+    async def clear_day_events(self, channel_id: str) -> None:
+        await self._redis.delete(self.key("day_events", channel_id))
+        await self._redis.srem(self.key("day_events", "channels"), channel_id)
+
     async def close(self) -> None:
         close_fn = getattr(self._redis, "aclose", None) or getattr(self._redis, "close", None)
         if close_fn is not None:

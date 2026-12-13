@@ -191,6 +191,15 @@ def create_console_app(
             }
         )
 
+    async def trigger_dream(request: Request) -> JSONResponse:
+        if (err := _guard(request)) is not None:
+            return err
+        body = await _read_json(request)
+        channel_id = str(body.get("channel_id") or "").strip() or None
+        result = await runtime.trigger_dream_now(channel_id=channel_id)
+        status_code = 503 if result.get("error") == "dreamer_unavailable" else 200
+        return JSONResponse(result, status_code=status_code)
+
     # --- Identities & Cross-Channel Memories ---
     async def list_identities(request: Request) -> JSONResponse:
         if (err := _guard(request)) is not None:
@@ -393,6 +402,7 @@ def create_console_app(
         Route("/api/config/providers/{provider_id}/probe", probe_provider, methods=["POST"]),
         Route("/api/config/search/test", test_search, methods=["POST"]),
         Route("/api/runtime/surf", trigger_surf, methods=["POST"]),
+        Route("/api/runtime/dream", trigger_dream, methods=["POST"]),
         Route("/api/identities", list_identities, methods=["GET"]),
         Route("/api/identities/{canonical_id}", patch_identity, methods=["PATCH"]),
         Route("/api/identities/{canonical_id}/memories", list_identity_memories, methods=["GET"]),

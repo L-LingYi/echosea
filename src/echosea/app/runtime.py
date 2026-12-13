@@ -3,6 +3,7 @@
 import asyncio
 import inspect
 import logging
+import time
 import re
 import urllib.request
 import uuid
@@ -233,6 +234,7 @@ class EchoSeaRuntime:
         if loaded is not None:
             self.state = loaded
         await self._load_daily_tokens()
+        await self._load_day_events()
         self._started_at = self._clock.now()
         self._stop_event.clear()
         self._spawn(self._circadian_loop())
@@ -276,6 +278,7 @@ class EchoSeaRuntime:
         self._last_channel_activity[enriched.channel_id] = now
         await self.resolve_channel_name(enriched.channel_id, event=enriched)
         self._day_events.setdefault(enriched.channel_id, deque(maxlen=200)).append(enriched)
+        self._spawn(self._persist_day_event(enriched.channel_id, enriched))
 
         if enriched.event_type == EventType.FRIEND_REQUEST:
             await self._handle_friend_request(enriched)
@@ -1170,6 +1173,118 @@ class EchoSeaRuntime:
             self._publish_runtime_error(stage="surf", exc=exc, channel_id=target_ch)
             return []
 
+    async def _load_day_events(self) -> None:
+        if self._redis_cache is None or not hasattr(self._redis_cache, "load_all_day_events"):
+            return
+        try:
+            saved = await self._redis_cache.load_all_day_events()
+            for cid, evs in saved.items():
+                if evs:
+                    dq = self._day_events.setdefault(cid, deque(maxlen=200))
+                    dq.extend(evs[-200:])
+            if saved:
+                logger.info(
+                    "Restored %d channel(s) of day_events from Redis (%d total events)",
+                    len(saved),
+                    sum(len(v) for v in saved.values()),
+                )
+        except Exception as exc:
+            logger.debug("Failed to load day_events from Redis: %s", exc)
+
+    async def _persist_day_event(self, channel_id: str, event: UnifiedEvent) -> None:
+        if self._redis_cache is None or not hasattr(self._redis_cache, "append_day_event"):
+            return
+        try:
+            await self._redis_cache.append_day_event(channel_id, event)
+        except Exception as exc:
+            logger.debug("Failed to persist day_event to Redis: %s", exc)
+
+    async def _clear_persisted_day_events(self, channel_id: str) -> None:
+        if self._redis_cache is None or not hasattr(self._redis_cache, "clear_day_events"):
+            return
+        try:
+            await self._redis_cache.clear_day_events(channel_id)
+        except Exception as exc:
+            logger.debug("Failed to clear day_events in Redis: %s", exc)
+
+    async def trigger_dream_now(self, channel_id: str | None = None) -> dict[str, Any]:
+        """Run a full Dreamer consolidation pass on demand and return metrics."""
+        t0 = time.perf_counter()
+        if self._dreamer is None:
+            return {
+                "channels_processed": [],
+                "episodes_added": 0,
+                "memes_added": 0,
+                "thoughts_added": 0,
+                "pruned_memes": 0,
+                "duration_ms": 0,
+                "details": [],
+                "error": "dreamer_unavailable",
+            }
+
+        targets: list[tuple[str, list[UnifiedEvent]]] = []
+        if channel_id:
+            evs = list(self._day_events.get(channel_id, ()))
+            if evs:
+                targets.append((channel_id, evs))
+        else:
+            for cid, evs in list(self._day_events.items()):
+                if evs:
+                    targets.append((cid, list(evs)))
+
+        total_ep = 0
+        total_th = 0
+        total_pruned = 0
+        details: list[dict[str, Any]] = []
+        processed: list[str] = []
+
+        for cid, evs in targets:
+            try:
+                report = await self._dreamer.consolidate(channel_id=cid, day_events=evs)
+                ep_cnt = len(report.episodes_added)
+                th_cnt = len(report.thoughts_added)
+                total_ep += ep_cnt
+                total_th += th_cnt
+                total_pruned += report.pruned_memes
+                processed.append(cid)
+                details.append(
+                    {
+                        "channel_id": cid,
+                        "events_count": len(evs),
+                        "episodes_added": ep_cnt,
+                        "memes_added": 0,
+                        "thoughts_added": th_cnt,
+                        "pruned_memes": report.pruned_memes,
+                        "episode_summaries": [ep.summary for ep in report.episodes_added],
+                        "thought_texts": [th.thought_text for th in report.thoughts_added],
+                    }
+                )
+                logger.info(
+                    "[深夜做梦] 频道=%s | 沉淀记忆=%d | 余韵念头=%d | 淘汰死梗=%d",
+                    cid,
+                    ep_cnt,
+                    th_cnt,
+                    report.pruned_memes,
+                )
+                if cid in self._day_events:
+                    self._day_events[cid].clear()
+                await self._clear_persisted_day_events(cid)
+            except Exception as exc:
+                logger.warning("Dream consolidation failed for %s: %s", cid, exc)
+                self._publish_runtime_error(stage="dream", exc=exc, channel_id=cid)
+                details.append({"channel_id": cid, "events_count": len(evs), "error": str(exc)})
+
+        duration_ms = int((time.perf_counter() - t0) * 1000.0)
+        return {
+            "channels_processed": processed,
+            "episodes_added": total_ep,
+            "memes_added": 0,
+            "thoughts_added": total_th,
+            "pruned_memes": total_pruned,
+            "duration_ms": duration_ms,
+            "details": details,
+        }
+
     async def _dream_loop(self) -> None:
         while not self._stop_event.is_set():
             try:
@@ -1183,22 +1298,7 @@ class EchoSeaRuntime:
                 if not (3 <= now.hour < 5) or self._last_dream_date == today:
                     continue
                 self._last_dream_date = today
-                for cid, evs in list(self._day_events.items()):
-                    if not evs:
-                        continue
-                    try:
-                        report = await self._dreamer.consolidate(channel_id=cid, day_events=list(evs))
-                        logger.info(
-                            "[深夜做梦] 频道=%s | 沉淀记忆=%d | 余韵念头=%d | 淘汰死梗=%d",
-                            cid,
-                            len(report.episodes_added),
-                            len(report.thoughts_added),
-                            report.pruned_memes,
-                        )
-                        evs.clear()
-                    except Exception as exc:
-                        logger.warning("Dream consolidation failed for %s: %s", cid, exc)
-                        self._publish_runtime_error(stage="dream", exc=exc, channel_id=cid)
+                await self.trigger_dream_now()
 
     @staticmethod
     def _empty_token_buckets() -> dict[str, dict[str, int]]:
