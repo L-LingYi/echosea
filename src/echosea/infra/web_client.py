@@ -151,7 +151,43 @@ def parse_json_feed(raw_text: str, *, source: str = "", limit: int = 5) -> list[
                 return items
         return items
 
-    # 4. Generic JSON Feed 1.1: {"items": [{"title": ..., "summary": ..., "url": ...}]}
+    # 4. Baidu Tieba Hot Topics: {"data": {"bang_topic": {"topic_list": [...]}}}
+    if isinstance(inner, dict) and isinstance(inner.get("bang_topic"), dict):
+        tlist = inner["bang_topic"].get("topic_list")
+        if isinstance(tlist, list):
+            for entry in tlist:
+                if not isinstance(entry, dict):
+                    continue
+                title = str(entry.get("topic_name") or "").strip()
+                if not title:
+                    continue
+                desc = _strip_html(str(entry.get("topic_desc") or ""))
+                discuss = entry.get("discuss_num")
+                summary = desc or (f"贴吧热议 · {discuss} 讨论" if discuss else "贴吧热议")
+                url = str(entry.get("topic_url") or "").strip() or (
+                    f"https://tieba.baidu.com/hottopic/browse/hottopic?topic_name={urllib.parse.quote(title)}"
+                )
+                items.append(FeedItem(title=title, summary=summary[:280], url=url, source=source))
+                if len(items) >= limit:
+                    return items
+            return items
+
+    # 5. Zhihu Daily: {"stories": [{"title": ..., "hint": ..., "url": ...}]}
+    if isinstance(data.get("stories"), list):
+        for entry in data["stories"]:
+            if not isinstance(entry, dict):
+                continue
+            title = str(entry.get("title") or "").strip()
+            if not title:
+                continue
+            hint = str(entry.get("hint") or "").strip()
+            url = str(entry.get("url") or "").strip()
+            items.append(FeedItem(title=title, summary=(hint or "知乎日报")[:280], url=url, source=source))
+            if len(items) >= limit:
+                return items
+        return items
+
+    # 6. Generic JSON Feed 1.1: {"items": [{"title": ..., "summary": ..., "url": ...}]}
     if isinstance(data.get("items"), list):
         for entry in data["items"]:
             if not isinstance(entry, dict):

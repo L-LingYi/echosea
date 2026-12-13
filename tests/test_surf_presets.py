@@ -88,10 +88,51 @@ def test_parse_douyin_hot_search() -> None:
     assert items[0].url.startswith("https://www.douyin.com/search/")
 
 
+def test_parse_tieba_and_zhihu_daily() -> None:
+    tieba_payload = json.dumps(
+        {
+            "data": {
+                "bang_topic": {
+                    "topic_list": [
+                        {
+                            "topic_name": "网友吐槽奶茶越来越贵",
+                            "topic_desc": "一杯快赶上一顿饭了",
+                            "discuss_num": 12345,
+                            "topic_url": "https://tieba.baidu.com/hottopic/1",
+                        }
+                    ]
+                }
+            }
+        },
+        ensure_ascii=False,
+    )
+    tb_items = parse_feed_payload(tieba_payload, source="贴吧热议", limit=3)
+    assert len(tb_items) == 1
+    assert tb_items[0].title == "网友吐槽奶茶越来越贵"
+    assert "一杯快赶上一顿饭了" in tb_items[0].summary
+
+    zhihu_payload = json.dumps(
+        {
+            "stories": [
+                {
+                    "title": "为什么熬夜后第二天反而很精神？",
+                    "hint": "知乎日报 · 3 分钟阅读",
+                    "url": "https://daily.zhihu.com/story/999",
+                }
+            ]
+        },
+        ensure_ascii=False,
+    )
+    zh_items = parse_feed_payload(zhihu_payload, source="知乎日报", limit=3)
+    assert len(zh_items) == 1
+    assert zh_items[0].title == "为什么熬夜后第二天反而很精神？"
+    assert zh_items[0].url == "https://daily.zhihu.com/story/999"
+
+
 def test_surf_feed_presets_catalog_valid() -> None:
-    assert len(SURF_FEED_PRESETS) >= 12
+    assert 8 <= len(SURF_FEED_PRESETS) <= 12
     names = {p["name"] for p in SURF_FEED_PRESETS}
-    assert {"微博热搜", "B站综合热门", "B站热搜", "抖音热搜", "游研社", "量子位"}.issubset(names)
+    assert {"微博热搜", "B站综合热门", "贴吧热议", "游研社", "V2EX热门生活", "知乎日报"}.issubset(names)
     for preset in SURF_FEED_PRESETS:
         assert preset["name"].strip()
         assert preset["url"].startswith(("http://", "https://"))

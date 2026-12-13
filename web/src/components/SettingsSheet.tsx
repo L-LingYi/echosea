@@ -1028,9 +1028,16 @@ export function SettingsSheet({
 
                     {draft.surf_feed_presets && draft.surf_feed_presets.length > 0 && (
                       <div className="space-y-1.5">
-                        <p className="text-[12px] text-zinc-500 dark:text-zinc-400">
-                          快捷预设（点按一键开启 / 关闭）
-                        </p>
+                        <div className="flex items-center justify-between gap-2">
+                          <p className="text-[12px] text-zinc-500 dark:text-zinc-400">
+                            精选预设（建议保持 3~5 个，别把摘要冲淡）
+                          </p>
+                          {draft.behavior.surf_feeds.length > 5 && (
+                            <span className="shrink-0 text-[11px] font-medium text-amber-600 dark:text-amber-400">
+                              已超 5 个
+                            </span>
+                          )}
+                        </div>
                         <div className="flex flex-wrap gap-1.5">
                           {draft.surf_feed_presets.map((preset) => {
                             const active = draft.behavior.surf_feeds.some(
