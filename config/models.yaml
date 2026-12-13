@@ -57,6 +57,14 @@ channels:
     temperature: 0.5
     max_tokens: 2048
 
+  vision:
+    provider: "openai_compat"
+    model: "glm-5.3-flash"
+    fallback_model: "qwen3.7-plus"
+    timeout_seconds: 12.0
+    temperature: 0.3
+    max_tokens: 256
+
   embedding:
     provider: "embedding_compat"
     model: "BAAI/bge-m3"

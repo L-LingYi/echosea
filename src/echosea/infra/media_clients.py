@@ -3,13 +3,19 @@
 import asyncio
 import base64
 import json
+import logging
 import os
 import re
 import urllib.request
 import uuid
+from pathlib import Path
 from typing import Any
 
+import yaml
+
 from echosea.ports.media import STTResult, TTSResult, VisionResult
+
+logger = logging.getLogger("echosea.media")
 
 _UA = (
     "Mozilla/5.0 (compatible; Google-Agent; "
@@ -32,6 +38,39 @@ _KAOMOJI_INLINE_RE = re.compile(
 _KAOMOJI_SYMBOLS_RE = re.compile(r"[\u2500-\u257F\u25A0-\u25FF°▽ωдД∀◡﹏ಥ╯︵┻━]+")
 _REPEAT_PUNCT_RE = re.compile(r"([~～!！?？。.,，…·\-])\1{1,}")
 _HAS_SPEAKABLE_RE = re.compile(r"[\u4e00-\u9fffA-Za-z0-9]")
+
+
+def _detect_image_mime(image_bytes: bytes) -> str:
+    if image_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if image_bytes.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if len(image_bytes) >= 12 and image_bytes[:4] == b"RIFF" and image_bytes[8:12] == b"WEBP":
+        return "image/webp"
+    return "image/jpeg"
+
+
+def _extract_json_object(text: str) -> dict[str, Any] | None:
+    cleaned = text.strip()
+    if cleaned.startswith("```"):
+        lines = [ln for ln in cleaned.splitlines() if not ln.strip().startswith("```")]
+        cleaned = "\n".join(lines).strip()
+    try:
+        parsed = json.loads(cleaned)
+        if isinstance(parsed, dict):
+            return parsed
+    except Exception:
+        pass
+    start = cleaned.find("{")
+    end = cleaned.rfind("}")
+    if start != -1 and end > start:
+        try:
+            parsed = json.loads(cleaned[start : end + 1])
+            if isinstance(parsed, dict):
+                return parsed
+        except Exception:
+            pass
+    return None
 
 
 def sanitize_for_tts(text: str) -> str:
@@ -252,71 +291,184 @@ class DoubaoSeedICLTTS:
 
 
 class OpenAICompatVision:
-    """Multimodal vision adapter for group image reading and sticker emotion tagging."""
+    """Multimodal vision adapter reading channels.vision from models.yaml with hot-reload & fallback."""
 
-    def __init__(self, *, model: str = "gpt-4o-mini", timeout: float = 15.0) -> None:
-        self._model = model
-        self._timeout = timeout
+    def __init__(
+        self,
+        config_path: Path | str | None = None,
+        *,
+        model: str = "",
+        fallback_model: str = "",
+        timeout: float | None = None,
+    ) -> None:
+        if config_path is None:
+            config_path = Path(__file__).resolve().parents[3] / "config" / "models.yaml"
+        self._config_path = Path(config_path)
+        self._override_model = model.strip()
+        self._override_fallback = fallback_model.strip()
+        self._override_timeout = timeout
+        self._cfg: dict[str, Any] = {}
+        self.reload()
+
+    def reload(self) -> None:
+        """Hot-reload vision channel & provider config from models.yaml."""
+        try:
+            if self._config_path.exists():
+                loaded = yaml.safe_load(self._config_path.read_text(encoding="utf-8"))
+                self._cfg = loaded if isinstance(loaded, dict) else {}
+        except Exception as exc:
+            logger.warning("Failed to reload vision config from %s: %s", self._config_path, exc)
+
+    def _resolve_channel(
+        self,
+    ) -> tuple[str, str, dict[str, str], list[str], float, float, int, dict[str, Any]]:
+        channels = self._cfg.get("channels") or {}
+        ch_cfg = channels.get("vision") if isinstance(channels.get("vision"), dict) else {}
+        provider_name = str(ch_cfg.get("provider") or "openai_compat").strip()
+        providers = self._cfg.get("providers") or {}
+        provider = providers.get(provider_name) if isinstance(providers.get(provider_name), dict) else {}
+
+        base_env = str(provider.get("base_url_env") or "ECHOSEA_OPENAI_BASE_URL").strip()
+        key_env = str(provider.get("api_key_env") or "ECHOSEA_OPENAI_API_KEY").strip()
+        fallback_key_env = str(provider.get("fallback_api_key_env") or "").strip()
+
+        base_url = (
+            os.getenv("ECHOSEA_VISION_BASE_URL", "").strip()
+            or os.getenv(base_env, "").strip()
+            or str(provider.get("default_base_url") or "").strip()
+        ).rstrip("/")
+        api_key = (
+            os.getenv("ECHOSEA_VISION_API_KEY", "").strip()
+            or os.getenv(key_env, "").strip()
+            or (os.getenv(fallback_key_env, "").strip() if fallback_key_env else "")
+        )
+
+        extra_headers: dict[str, str] = {}
+        for src in (provider.get("extra_headers"), ch_cfg.get("extra_headers")):
+            if isinstance(src, dict):
+                for k, v in src.items():
+                    extra_headers[str(k)] = str(v)
+
+        primary = self._override_model or str(ch_cfg.get("model") or "glm-5.3-flash").strip()
+        fallback = self._override_fallback or str(ch_cfg.get("fallback_model") or "").strip()
+        models = [primary] if primary else ["glm-5.3-flash"]
+        if fallback and fallback != models[0]:
+            models.append(fallback)
+
+        timeout = (
+            float(self._override_timeout)
+            if self._override_timeout is not None
+            else float(ch_cfg.get("timeout_seconds", 12.0))
+        )
+        temperature = float(ch_cfg.get("temperature", 0.3))
+        max_tokens = int(ch_cfg.get("max_tokens", 256))
+        extra_body = ch_cfg.get("extra_body") if isinstance(ch_cfg.get("extra_body"), dict) else {}
+        return base_url, api_key, extra_headers, models, timeout, temperature, max_tokens, extra_body
 
     async def analyze_image(
         self, image_bytes: bytes, *, prompt: str = "", for_sticker: bool = False
     ) -> VisionResult:
-        base_url = (os.getenv("ECHOSEA_VISION_BASE_URL") or os.getenv("ECHOSEA_OPENAI_BASE_URL", "")).rstrip("/")
-        api_key = os.getenv("ECHOSEA_VISION_API_KEY") or os.getenv("ECHOSEA_OPENAI_API_KEY", "")
-        if not base_url or not api_key:
+        if not image_bytes:
             return VisionResult(description="", is_sticker=False)
-        return await asyncio.to_thread(
-            self._call_vision, base_url, api_key, image_bytes, prompt, for_sticker
+        base_url, api_key, extra_headers, models, timeout, temperature, max_tokens, extra_body = (
+            self._resolve_channel()
         )
+        if not base_url or not api_key:
+            logger.warning("[看图] 未配置 Vision 上游地址或 API Key，跳过看图")
+            return VisionResult(description="", is_sticker=False)
+
+        last_err: Exception | None = None
+        for model_name in models:
+            try:
+                result = await asyncio.to_thread(
+                    self._call_vision,
+                    base_url=base_url,
+                    api_key=api_key,
+                    extra_headers=extra_headers,
+                    model=model_name,
+                    timeout=timeout,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                    extra_body=extra_body,
+                    image_bytes=image_bytes,
+                    prompt=prompt,
+                    for_sticker=for_sticker,
+                )
+                if result.description.strip() or (for_sticker and result.is_sticker):
+                    return result
+                logger.warning("[看图] 模型 %s 返回空描述，尝试回退", model_name)
+            except Exception as exc:
+                last_err = exc
+                logger.warning("[看图] 模型 %s 调用失败：%s", model_name, exc)
+        if last_err is not None:
+            logger.warning("[看图] 全部视觉模型失败，放弃本张图片：%s", last_err)
+        return VisionResult(description="", is_sticker=False)
 
     def _call_vision(
-        self, base_url: str, api_key: str, image_bytes: bytes, prompt: str, for_sticker: bool
+        self,
+        *,
+        base_url: str,
+        api_key: str,
+        extra_headers: dict[str, str],
+        model: str,
+        timeout: float,
+        temperature: float,
+        max_tokens: int,
+        extra_body: dict[str, Any],
+        image_bytes: bytes,
+        prompt: str,
+        for_sticker: bool,
     ) -> VisionResult:
         b64 = base64.b64encode(image_bytes).decode("ascii")
+        mime = _detect_image_mime(image_bytes)
         instruction = (
             "判断这是不是适合收藏的聊天表情包，返回严格 JSON: "
             '{"description":"画面简述","is_sticker":true/false,"emotion_tags":["标签"],"vibe_note":"使用语境"}'
             if for_sticker
-            else (prompt or "用一句话描述图片里的核心内容。")
+            else (prompt or "用一句简洁自然的中文描述图片里的核心内容和情绪/笑点。")
         )
-        payload = {
-            "model": self._model,
+        payload: dict[str, Any] = {
+            "model": model,
             "messages": [
                 {
                     "role": "user",
                     "content": [
                         {"type": "text", "text": instruction},
-                        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
+                        {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}},
                     ],
                 }
             ],
-            "max_tokens": 180,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
         }
+        for k, v in extra_body.items():
+            payload[k] = v
+
+        headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {api_key}",
+            "User-Agent": _UA,
+        }
+        headers.update(extra_headers)
         req = urllib.request.Request(
             f"{base_url}/chat/completions",
             data=json.dumps(payload).encode("utf-8"),
-            headers={
-                "Content-Type": "application/json",
-                "Authorization": f"Bearer {api_key}",
-                "User-Agent": _UA,
-            },
+            headers=headers,
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=self._timeout) as resp:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
             body = json.loads(resp.read().decode("utf-8"))
-        text = body["choices"][0]["message"]["content"] or ""
+        text = str(body["choices"][0]["message"].get("content") or "").strip()
         if for_sticker:
-            try:
-                data = json.loads(text.strip().strip("`").removeprefix("json").strip())
+            data = _extract_json_object(text)
+            if data is not None:
                 return VisionResult(
-                    description=str(data.get("description", "")),
-                    emotion_tags=list(data.get("emotion_tags", [])),
-                    vibe_note=str(data.get("vibe_note", "")),
+                    description=str(data.get("description", "")).strip(),
+                    emotion_tags=[str(t).strip() for t in (data.get("emotion_tags") or []) if str(t).strip()],
+                    vibe_note=str(data.get("vibe_note", "")).strip(),
                     is_sticker=bool(data.get("is_sticker", False)),
                 )
-            except Exception:
-                pass
-        return VisionResult(description=text.strip(), is_sticker=False)
+        return VisionResult(description=text, is_sticker=False)
 
 
 class OpenAICompatSTT:

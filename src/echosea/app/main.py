@@ -116,9 +116,10 @@ async def run_daemon(cfg: RuntimeConfig | None = None) -> None:
     )
     feedback = FeedbackObserver(router=router, storage=storage, clock=clock, prompts=prompts)
     dreamer = DreamConsolidator(router=router, storage=storage, clock=clock, prompts=prompts)
+    vision = OpenAICompatVision(config.models_yaml_path)
     sticker_repo = StickerRepo(
         storage_dir=config.sticker_dir,
-        vision=OpenAICompatVision(),
+        vision=vision,
         guard=guard,
         clock=clock,
         max_items=config.sticker_max_items,
@@ -137,6 +138,7 @@ async def run_daemon(cfg: RuntimeConfig | None = None) -> None:
         world_sense=world_sense,
         dreamer=dreamer,
         sticker_repo=sticker_repo,
+        vision=vision,
         tts=tts,
         guard=guard,
         redis_cache=redis_cache,

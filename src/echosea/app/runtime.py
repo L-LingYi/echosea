@@ -86,10 +86,17 @@ def _semantic_emoji_for_sticker(tag: str, monologue: str) -> str:
 
 
 def _download_image_sync(url: str, max_bytes: int = MAX_STICKER_BYTES) -> bytes:
-    req = urllib.request.Request(url, headers={"User-Agent": _UA})
-    with urllib.request.urlopen(req, timeout=8.0) as resp:
-        data = resp.read(max_bytes + 1)
-    return data if len(data) <= max_bytes else b""
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": _UA})
+        with urllib.request.urlopen(req, timeout=8.0) as resp:
+            data = resp.read(max_bytes + 1)
+        if len(data) > max_bytes:
+            logger.warning("[看图/下载] 图片超过大小上限(%dB)，跳过 | url=%s", max_bytes, url[:120])
+            return b""
+        return data
+    except Exception as exc:
+        logger.warning("[看图/下载] 下载图片失败 | url=%s | err=%s", url[:120], exc)
+        return b""
 
 
 async def _default_fetch_image(url: str) -> bytes:
@@ -115,6 +122,7 @@ class EchoSeaRuntime:
         world_sense: WorldSenseEngine | None = None,
         dreamer: DreamConsolidator | None = None,
         sticker_repo: StickerRepo | None = None,
+        vision: Any | None = None,
         tts: TTSPort | None = None,
         guard: QQGuard | None = None,
         redis_cache: Any | None = None,
@@ -146,6 +154,11 @@ class EchoSeaRuntime:
         self._world_sense = world_sense
         self._dreamer = dreamer
         self._sticker_repo = sticker_repo
+        self._vision = (
+            vision
+            if vision is not None
+            else (getattr(sticker_repo, "_vision", None) if sticker_repo is not None else None)
+        )
         self._tts = tts
         self._guard = guard or getattr(gateway, "_guard", None)
         self._redis_cache = redis_cache
@@ -275,9 +288,9 @@ class EchoSeaRuntime:
             and enriched.attachments
         ):
             for att in enriched.attachments:
-                att_type = str(att.get("type", ""))
-                att_url = str(att.get("url") or att.get("file") or "")
-                if att_type == "image" and att_url.startswith(("http://", "https://")):
+                att_type = str(att.get("type", "")).strip().lower()
+                att_url = str(att.get("url") or att.get("file") or "").strip()
+                if att_type in ("image", "mface") and att_url.startswith(("http://", "https://")):
                     self._spawn(self._ingest_sticker_async(att_url))
                     break  # At most 1 image per message to keep Vision cost light
 
@@ -315,6 +328,7 @@ class EchoSeaRuntime:
         try:
             data = await self._fetch_image(url)
             if not data:
+                logger.warning("[表情包库] 图片下载为空，跳过收录 | url=%s", url[:120])
                 return
             entry = await self._sticker_repo.ingest_sticker(data)
             if entry is not None:
@@ -335,7 +349,7 @@ class EchoSeaRuntime:
                     timestamp=self._clock.now(),
                 )
         except Exception as exc:
-            logger.debug("Sticker async ingest skipped: %s", exc)
+            logger.warning("[表情包库] 异步收录失败 | url=%s | err=%s", url[:120], exc)
 
     def _schedule_debounce(self, channel_id: str) -> None:
         existing = self._debounce_tasks.get(channel_id)
@@ -531,6 +545,76 @@ class EchoSeaRuntime:
                 now,
             )
 
+    def _should_run_dialogue_vision(
+        self, batch: SensoryBatch, ch_state: Any, now: datetime
+    ) -> bool:
+        if not batch.events:
+            return False
+        latest = batch.events[-1]
+        if latest.channel_type == "dm":
+            return True
+        if ch_state.is_in_active_thread(now):
+            return True
+        if any(e.is_direct_to_bot() for e in batch.events):
+            return True
+        if any(e.sender is not None and e.sender.intimacy >= 0.6 for e in batch.events):
+            return True
+        return False
+
+    async def _maybe_enrich_batch_vision(
+        self, batch: SensoryBatch, ch_state: Any, now: datetime
+    ) -> None:
+        if self._vision is None or not self._should_run_dialogue_vision(batch, ch_state, now):
+            return
+        target_ev: UnifiedEvent | None = None
+        target_url = ""
+        for ev in reversed(batch.events):
+            if str((ev.raw_meta or {}).get("vision_desc") or "").strip():
+                continue
+            for att in ev.attachments or []:
+                att_type = str(att.get("type") or "").strip().lower()
+                att_url = str(att.get("url") or att.get("file") or "").strip()
+                if not att_url.startswith(("http://", "https://")):
+                    continue
+                if att_type == "image":
+                    target_ev = ev
+                    target_url = att_url
+                    break
+                if att_type == "mface" and not str(att.get("summary") or "").strip():
+                    target_ev = ev
+                    target_url = att_url
+                    break
+            if target_ev is not None:
+                break
+        if target_ev is None or not target_url:
+            return
+        try:
+            img_bytes = await asyncio.wait_for(self._fetch_image(target_url), timeout=6.0)
+            if not img_bytes:
+                return
+            res = await asyncio.wait_for(
+                self._vision.analyze_image(
+                    img_bytes,
+                    prompt="用一句简洁自然的中文描述这张图的核心画面和情绪/笑点（不超过60字）。",
+                    for_sticker=False,
+                ),
+                timeout=6.0,
+            )
+            desc = str(getattr(res, "description", "") or "").strip()
+            if desc:
+                target_ev.raw_meta["vision_desc"] = desc
+                logger.info(
+                    "[看图] 频道=%s | 描述=%r",
+                    target_ev.channel_id,
+                    desc[:80],
+                )
+        except Exception as exc:
+            logger.warning(
+                "[看图] 对话按需看图跳过/超时 | 频道=%s | err=%s",
+                target_ev.channel_id,
+                exc,
+            )
+
     # --- Core Cognitive Turn ---
     async def process_channel_now(self, channel_id: str) -> str:
         """Drain pending batch for channel_id and execute full subconscious -> action cycle."""
@@ -546,6 +630,7 @@ class EchoSeaRuntime:
             ch_state.drift_to(now)
 
             latest = batch.events[-1]
+            await self._maybe_enrich_batch_vision(batch, ch_state, now)
             continuity_hint = self._build_sender_continuity_hint(latest, channel_id, now)
             try:
                 thought, ctx = await self._subconscious.process(
