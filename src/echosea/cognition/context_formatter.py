@@ -18,6 +18,57 @@ def _format_identity(snap: IdentitySnapshot) -> str:
     return f"{snap.primary_alias}[{snap.display_name}]{aliases} | 亲密度:{snap.intimacy:.2f}{style}"
 
 
+def _resolve_unprofiled_name(ev: UnifiedEvent) -> str:
+    meta = ev.raw_meta or {}
+    display_name = str(meta.get("display_name") or "").strip()
+    if display_name:
+        return display_name
+    uid = str(meta.get("platform_user_id") or "").strip()
+    return uid
+
+
+def _render_sender_label(ev: UnifiedEvent) -> str:
+    if ev.sender is not None:
+        return ev.sender.primary_alias
+    unprofiled = _resolve_unprofiled_name(ev)
+    return unprofiled if unprofiled else "系统"
+
+
+def _render_event_content(ev: UnifiedEvent) -> str:
+    body = ev.text.strip()
+    vision_desc = str((ev.raw_meta or {}).get("vision_desc") or "").strip()
+    att_parts: list[str] = []
+    vision_added = False
+    image_placeholder_added = False
+
+    for att in ev.attachments or []:
+        att_type = str(att.get("type") or "").strip().lower()
+        if att_type == "mface":
+            summary = str(att.get("summary") or "").strip().strip("[]【】")
+            if summary:
+                att_parts.append(f"[表情包：{summary}]")
+            elif vision_desc and not vision_added:
+                att_parts.append(f"[图片画面：{vision_desc}]")
+                vision_added = True
+            else:
+                att_parts.append("[发了一张图片/表情包]")
+        elif att_type == "image":
+            if vision_desc and not vision_added:
+                att_parts.append(f"[图片画面：{vision_desc}]")
+                vision_added = True
+            elif not vision_desc and not image_placeholder_added:
+                att_parts.append("[发了一张图片/表情包]")
+                image_placeholder_added = True
+
+    if vision_desc and not vision_added:
+        att_parts.append(f"[图片画面：{vision_desc}]")
+
+    combined = " ".join(p for p in [body, *att_parts] if p).strip()
+    if ev.event_type == EventType.MENTION:
+        return f"[@了你] {combined}" if combined else "[@了你] (仅@了一下，没说话)"
+    return combined if combined else ev.text
+
+
 def _episode_source_tag(ep: EpisodicMemory, current_channel_id: str) -> str:
     if ep.source_label:
         return ep.source_label
@@ -123,7 +174,13 @@ def format_subconscious_context(
     if latest.sender is not None:
         sections.append(f"[当前发言人档案]\n- {_format_identity(latest.sender)}")
     else:
-        sections.append("[当前发言人档案]\n- 未知系统事件")
+        unprofiled_name = _resolve_unprofiled_name(latest)
+        if unprofiled_name:
+            sections.append(
+                f"[当前发言人档案]\n- 群友「{unprofiled_name}」（未建档，亲密度:0.10）"
+            )
+        else:
+            sections.append("[当前发言人档案]\n- 未知系统事件")
 
     if cross_channel_hint:
         sections.append(f"[跨频道近况提示]\n- {cross_channel_hint}")
@@ -167,14 +224,10 @@ def format_subconscious_context(
 
     hist_lines: list[str] = []
     for ev in recent_history[-12:]:
-        who = ev.sender.primary_alias if ev.sender else "系统"
+        who = _render_sender_label(ev)
         gap_min = max(0, int((now - ev.timestamp).total_seconds() // 60))
         quote_hint = f" (回复 {ev.quoted.sender_label}: {ev.quoted.text[:24]})" if ev.quoted else ""
-        body = ev.text.strip()
-        if ev.event_type == EventType.MENTION:
-            rendered_text = f"[@了你] {body}" if body else "[@了你] (仅@了一下，没说话)"
-        else:
-            rendered_text = ev.text
+        rendered_text = _render_event_content(ev)
         hist_lines.append(
             f"- [{ev.timestamp.strftime('%H:%M')} | {gap_min}分前] {who}{quote_hint}: {rendered_text}"
         )
