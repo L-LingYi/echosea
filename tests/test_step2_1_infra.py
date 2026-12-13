@@ -39,6 +39,8 @@ def test_sanitizer_masks_secrets_but_preserves_normal_chat_numbers() -> None:
 async def test_embedding_gracefully_returns_none_when_unconfigured(monkeypatch) -> None:
     monkeypatch.delenv("ECHOSEA_EMBED_BASE_URL", raising=False)
     monkeypatch.delenv("ECHOSEA_EMBED_API_KEY", raising=False)
+    monkeypatch.delenv("ECHOSEA_OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
 
     emb = OpenAICompatEmbedding()
     assert emb.dimensions == 1024
