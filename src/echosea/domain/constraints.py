@@ -46,7 +46,9 @@ class HardConstraints:
 def _circadian_vibe_override(
     global_state: GlobalState, ref_now: datetime
 ) -> str:
-    """Return physiological transition vibe for late-night, early-morning, or post-late-night."""
+    """Return physiological transition vibe for post-nap, late-night, early-morning, or post-late-night."""
+    if global_state.is_just_woke_from_nap(ref_now):
+        return "刚午睡醒有点懵，脑子还有点迷糊，说话慢半拍带点刚睡醒的懒散劲儿"
     minute_of_day = ref_now.hour * 60 + ref_now.minute
     energy = global_state.energy
     if 60 <= minute_of_day < 300:

@@ -11,7 +11,13 @@ def _clamp(value: float, low: float, high: float) -> float:
 
 class CircadianConfig(BaseModel):
     sleep_start_hour: int = 1
-    wake_hour: int = 9
+    sleep_start_minute: int = 0
+    wake_hour: int = 8
+    wake_minute: int = 30
+    nap_start_hour: int = 12
+    nap_start_minute: int = 30
+    nap_end_hour: int = 14
+    nap_end_minute: int = 30
     peak_hours: list[int] = Field(default_factory=lambda: [14, 15, 20, 21, 22])
 
     def target_energy(self, local_hour: int) -> float:
@@ -27,13 +33,39 @@ class CircadianConfig(BaseModel):
     def is_sleep_window(self, local_hour: int) -> bool:
         return self.sleep_start_hour <= local_hour < self.wake_hour
 
+    def is_sleep_time(self, now: datetime, *, wake_jitter_minutes: int = 0) -> bool:
+        """Exact minute-level sleep window check (default 01:00 ~ 08:30 + jitter)."""
+        minute_of_day = now.hour * 60 + now.minute
+        start_min = self.sleep_start_hour * 60 + self.sleep_start_minute
+        wake_min = self.wake_hour * 60 + self.wake_minute + max(0, int(wake_jitter_minutes))
+        return start_min <= minute_of_day < wake_min
+
+    def is_nap_window(self, now: datetime) -> bool:
+        """Minute-level elastic nap window check (default 12:30 ~ 14:30)."""
+        minute_of_day = now.hour * 60 + now.minute
+        start_min = self.nap_start_hour * 60 + self.nap_start_minute
+        end_min = self.nap_end_hour * 60 + self.nap_end_minute
+        return start_min <= minute_of_day < end_min
+
 
 class GlobalState(BaseModel):
-    """Agent-wide circadian energy shared across all channels."""
+    """Agent-wide circadian energy and sleep/nap state shared across all channels."""
 
     energy: float = Field(default=75.0, ge=0.0, le=100.0)
     last_late_night_wakeup_date: str | None = None
+    sleep_state: str = "awake"  # "awake" | "sleeping" | "napping"
+    wake_jitter_minutes: int = 10
+    wake_date: str | None = None
+    nap_until: datetime | None = None
+    nap_date: str | None = None
+    just_woke_from_nap_until: datetime | None = None
     last_updated_at: datetime
+
+    def is_just_woke_from_nap(self, now: datetime) -> bool:
+        return (
+            self.just_woke_from_nap_until is not None
+            and now <= self.just_woke_from_nap_until
+        )
 
     def mark_late_night_activity(self, now: datetime) -> None:
         """Record that the bot stayed up / interacted during local 01:00~04:59."""

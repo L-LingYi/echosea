@@ -4,6 +4,7 @@ import asyncio
 import inspect
 import logging
 import time
+import random
 import re
 import urllib.request
 import uuid
@@ -15,7 +16,11 @@ from typing import Any
 
 from echosea.app.config_store import probe_provider_models, read_editable_config, write_editable_config
 from echosea.app.event_bus import EventBus
-from echosea.cognition.context_formatter import build_cross_channel_hint, format_main_context
+from echosea.cognition.context_formatter import (
+    build_cross_channel_hint,
+    detect_self_alias_hits,
+    format_main_context,
+)
 from echosea.cognition.dreamer import DreamConsolidator
 from echosea.cognition.feedback import FeedbackObserver
 from echosea.cognition.identity_resolver import IdentityResolver
@@ -51,6 +56,10 @@ _STICKER_EMOJI_MAP: list[tuple[tuple[str, ...], str]] = [
 ]
 
 
+_EMERGENCY_WAKEUP_KEYWORDS: tuple[str, ...] = (
+    "救命", "急事", "出事了", "急救", "医院", "报警", "快醒醒",
+    "真的急", "撑不住", "崩溃了", "出车祸", "发烧", "急救车",
+)
 _SECRET_RE = re.compile(r"(Bearer\s+[A-Za-z0-9._\-]+|oc_sk_[A-Za-z0-9_\-]+|sk-[A-Za-z0-9_\-]+)", re.IGNORECASE)
 _HTTP_CODE_RE = re.compile(r"\b(401|403|404|408|429|500|502|503|504)\b")
 
@@ -202,6 +211,8 @@ class EchoSeaRuntime:
         self._day_summaries: dict[str, str] = {}
         self._group_fold_max_events: int = 150
         self._group_fold_max_chars: int = 12000
+        self._sleep_unread: dict[str, list[UnifiedEvent]] = {}
+        self._recent_dm_pings: dict[str, deque[datetime]] = {}
         self._debounce_tasks: dict[str, asyncio.Task[None]] = {}
         self._channel_locks: dict[str, asyncio.Lock] = {}
         self._bg_tasks: set[asyncio.Task[None]] = set()
@@ -239,6 +250,7 @@ class EchoSeaRuntime:
         await self._load_daily_tokens()
         await self._load_day_events()
         await self._load_day_summaries()
+        await self._load_sleep_unread()
         self._started_at = self._clock.now()
         self._stop_event.clear()
         self._spawn(self._circadian_loop())
@@ -300,6 +312,27 @@ class EchoSeaRuntime:
                 if att_type in ("image", "mface") and att_url.startswith(("http://", "https://")):
                     self._spawn(self._ingest_sticker_async(att_url))
                     break  # At most 1 image per message to keep Vision cost light
+
+        # True sleep / elastic nap silent queue gate
+        if self._is_resting_at(now):
+            if self._is_emergency_wakeup(enriched, now):
+                logger.info(
+                    "[紧急唤醒] 频道=%s | 触发高门槛唤醒，中断休眠进入响应",
+                    enriched.channel_id,
+                )
+                self.state.global_state.sleep_state = "awake"
+                self.state.global_state.nap_until = None
+                self.state.global_state.mark_late_night_activity(now)
+            else:
+                self._sleep_unread.setdefault(enriched.channel_id, []).append(enriched)
+                self._spawn(self._persist_sleep_unread(enriched.channel_id, enriched))
+                logger.info(
+                    "[休眠静默缓冲] 频道=%s | 状态=%s | 未读累计=%d",
+                    enriched.channel_id,
+                    self.state.global_state.sleep_state,
+                    len(self._sleep_unread[enriched.channel_id]),
+                )
+                return
 
         self._buffer.push(enriched)
         self._schedule_debounce(enriched.channel_id)
@@ -1137,18 +1170,293 @@ class EchoSeaRuntime:
             await self._storage.save_state(self.state)
             return True
 
+    # --- Circadian True Sleep, Wake-Up Catch-Up & Elastic Nap ---
+    def _is_resting_at(self, now: datetime) -> bool:
+        """Return True if the bot is currently in true night sleep or an active elastic nap."""
+        gs = self.state.global_state
+        today = now.date().isoformat()
+        if gs.sleep_state == "napping":
+            if gs.nap_until is not None and now < gs.nap_until:
+                return True
+            return False
+        if self._circadian.is_sleep_time(now, wake_jitter_minutes=gs.wake_jitter_minutes):
+            if gs.sleep_state != "sleeping" and gs.wake_date != today:
+                gs.sleep_state = "sleeping"
+            return gs.sleep_state == "sleeping"
+        return False
+
+    def _is_emergency_wakeup(self, event: UnifiedEvent, now: datetime) -> bool:
+        """High-bar emergency wakeup during sleep/nap:
+        1) High-intimacy DM (>=0.75) sending >= 3 messages within 2 minutes; OR
+        2) Clear emergency / strong distress keywords in DM or from an acquaintance (intimacy >= 0.4).
+        """
+        is_dm = event.channel_type == "dm" or event.channel_id.startswith(("dm:", "private:"))
+        intimacy = event.sender.intimacy if event.sender is not None else 0.0
+
+        if is_dm and intimacy >= 0.75:
+            dq = self._recent_dm_pings.setdefault(event.channel_id, deque(maxlen=10))
+            dq.append(now)
+            cutoff = now - timedelta(seconds=120)
+            while dq and dq[0] < cutoff:
+                dq.popleft()
+            if len(dq) >= 3:
+                return True
+
+        if is_dm or intimacy >= 0.4:
+            text = (event.text or "").strip()
+            if any(kw in text for kw in _EMERGENCY_WAKEUP_KEYWORDS):
+                return True
+
+        return False
+
+    async def _load_sleep_unread(self) -> None:
+        if self._redis_cache is None or not hasattr(self._redis_cache, "load_all_sleep_unread"):
+            return
+        try:
+            saved = await self._redis_cache.load_all_sleep_unread()
+            for cid, evs in saved.items():
+                if evs:
+                    self._sleep_unread[cid] = list(evs)
+            if saved:
+                logger.info(
+                    "Restored %d channel(s) of sleep_unread from Redis (%d total events)",
+                    len(saved),
+                    sum(len(v) for v in saved.values()),
+                )
+        except Exception as exc:
+            logger.debug("Failed to load sleep_unread from Redis: %s", exc)
+
+    async def _persist_sleep_unread(self, channel_id: str, event: UnifiedEvent) -> None:
+        if self._redis_cache is None or not hasattr(self._redis_cache, "append_sleep_unread"):
+            return
+        try:
+            await self._redis_cache.append_sleep_unread(channel_id, event)
+        except Exception as exc:
+            logger.debug("Failed to persist sleep_unread to Redis: %s", exc)
+
+    async def _clear_persisted_sleep_unread(self, channel_id: str) -> None:
+        if self._redis_cache is None or not hasattr(self._redis_cache, "clear_sleep_unread"):
+            return
+        try:
+            await self._redis_cache.clear_sleep_unread(channel_id)
+        except Exception as exc:
+            logger.debug("Failed to clear sleep_unread in Redis: %s", exc)
+
+    async def _process_unread_catchup(
+        self, now: datetime, *, reason: str
+    ) -> list[str]:
+        """Process buffered sleep/nap unread messages once on wakeup.
+
+        - DM unread -> merged into 1 natural catch-up reply.
+        - Group unread with explicit @ or bot name mention -> merged into 1 natural reply.
+        - Unrelated overnight/nap group chatter -> kept in day_events ONLY, NEVER necroposted.
+        """
+        if not self._sleep_unread:
+            return []
+        pending = list(self._sleep_unread.items())
+        self._sleep_unread.clear()
+
+        self_aliases = list(getattr(self._subconscious, "_self_aliases", ["小呆呆", "呆呆"]) or [])
+        replied_channels: list[str] = []
+
+        for cid, events in pending:
+            await self._clear_persisted_sleep_unread(cid)
+            if not events:
+                continue
+
+            is_dm = cid.startswith(("dm:", "private:"))
+            if not is_dm:
+                has_direct = any(ev.is_direct_to_bot() for ev in events)
+                has_alias = bool(detect_self_alias_hits(events, self_aliases))
+                if not (has_direct or has_alias):
+                    logger.info(
+                        "[醒后略过无关群聊] 频道=%s | 保留 %d 条进日内上下文，不挖坟回复",
+                        cid,
+                        len(events),
+                    )
+                    continue
+
+            lock = self._channel_locks.setdefault(cid, asyncio.Lock())
+            async with lock:
+                ch_state = self.state.get_channel(cid, now)
+                ch_state.drift_to(now)
+                day_evs = list(self._day_events.get(cid, ()))
+                batch = SensoryBatch(
+                    channel_id=cid,
+                    events=events[-5:],
+                    recent_history=day_evs[-20:] if day_evs else list(events[-20:]),
+                    epoch=self._buffer.current_epoch(cid),
+                )
+                if reason == "nap_wake":
+                    extra_hint = (
+                        f"你刚午睡醒还有点懵，看到午休期间积压了 {len(events)} 条找你的未读消息，"
+                        "请把它们自然合并成 1 次简短回复，绝对不要逐条回复或像客服补单。"
+                    )
+                    monologue = f"刚午睡醒有点懵，看到刚才有 {len(events)} 条未读消息，合并顺口回一下。"
+                else:
+                    extra_hint = (
+                        f"你刚睡醒看到睡眠期间积压了 {len(events)} 条找你的未读消息，"
+                        "请自然合并成 1 次回复顺带接一下，绝对不要逐条回复或像客服补单。"
+                    )
+                    monologue = f"刚睡醒看到昨晚/今早积压的 {len(events)} 条未读，合并自然回一句。"
+
+                main_ctx = await self._build_main_context(
+                    batch=batch,
+                    ch_state=ch_state,
+                    now=now,
+                    extra_hint=extra_hint,
+                )
+                thought = SubconsciousThought(
+                    monologue=monologue,
+                    intent="speak",
+                    reason=f"{reason}_catchup",
+                )
+                try:
+                    res = await self._speaker.speak(
+                        batch=batch,
+                        thought=thought,
+                        formatted_context=main_ctx,
+                        state=self.state,
+                        recent_bot_bubbles=self.get_recent_bot_bubbles(now),
+                    )
+                except Exception as exc:
+                    logger.warning("Wake-up catch-up speaker failed for %s: %s", cid, exc)
+                    continue
+
+                if res.sent_bubbles:
+                    sent_now = self._clock.now()
+                    self.record_bot_bubbles(res.sent_bubbles, sent_now)
+                    self._record_bot_day_event(cid, res.sent_bubbles, sent_now)
+                    replied_channels.append(cid)
+                    turn_id = f"turn-{uuid.uuid4().hex[:10]}"
+                    logger.info(
+                        "[醒后未读合并回复] 频道=%s | 场景=%s | 未读=%d | 气泡=%s",
+                        cid,
+                        reason,
+                        len(events),
+                        res.sent_bubbles,
+                    )
+                    self.event_bus.publish(
+                        kind="turn",
+                        channel_id=cid,
+                        channel_name=self.get_channel_name(cid),
+                        turn_id=turn_id,
+                        timestamp=sent_now,
+                        payload={
+                            "sender": "醒后未读回复",
+                            "input_text": events[-1].text,
+                            "monologue": monologue,
+                            "intent": "speak",
+                            "reason": f"{reason}_catchup",
+                            "bubbles": list(res.sent_bubbles),
+                            "interrupted": bool(res.interrupted),
+                            "feedback": None,
+                        },
+                    )
+                    if res.feedback_record is not None:
+                        self._schedule_feedback(res.feedback_record, turn_id=turn_id)
+
+        return replied_channels
+
+    async def tick_circadian(
+        self,
+        *,
+        force_wake_jitter: int | None = None,
+        force_nap_minutes: int | None = None,
+    ) -> dict[str, Any]:
+        """Advance circadian state machine: night sleep, morning wake catch-up, and elastic nap."""
+        now = self._clock.now()
+        today = now.date().isoformat()
+        gs = self.state.global_state
+        gs.drift_to(now, self._circadian)
+        for ch in self.state.channels.values():
+            ch.drift_to(now)
+
+        action = "steady"
+        caught_up: list[str] = []
+        folded_channels: list[str] = []
+
+        # 1. Night sleep window (01:00 ~ 08:30 + jitter)
+        if self._circadian.is_sleep_time(now, wake_jitter_minutes=gs.wake_jitter_minutes):
+            if gs.sleep_state != "sleeping" and gs.wake_date != today:
+                gs.wake_jitter_minutes = (
+                    int(force_wake_jitter)
+                    if force_wake_jitter is not None
+                    else random.randint(5, 20)
+                )
+                gs.sleep_state = "sleeping"
+                gs.nap_until = None
+                action = "enter_sleep"
+                logger.info(
+                    "[生物钟] 进入深夜真休眠 | 起床抖动=+%d分钟",
+                    gs.wake_jitter_minutes,
+                )
+
+        # 2. Morning wake-up transition (left sleep window)
+        elif gs.sleep_state == "sleeping":
+            gs.sleep_state = "awake"
+            gs.wake_date = today
+            action = "morning_wake"
+            logger.info("[生物钟] 早晨自然醒来 | 开始扫描隔夜未读")
+            caught_up = await self._process_unread_catchup(now, reason="morning_wake")
+
+        # 3. Elastic nap wake-up transition
+        elif gs.sleep_state == "napping" and gs.nap_until is not None and now >= gs.nap_until:
+            gs.sleep_state = "awake"
+            gs.nap_until = None
+            gs.just_woke_from_nap_until = now + timedelta(minutes=15)
+            gs.energy = min(100.0, gs.energy + 18.0)
+            action = "nap_wake"
+            logger.info("[生物钟] 午睡醒来（刚午睡醒有点懵）| 开始处理午休未读")
+            caught_up = await self._process_unread_catchup(now, reason="nap_wake")
+
+        # 4. Elastic nap entry (12:30 ~ 14:30 if tired / late-night / low channel battery)
+        elif (
+            gs.sleep_state == "awake"
+            and self._circadian.is_nap_window(now)
+            and gs.nap_date != today
+        ):
+            had_late_night = gs.had_late_night_today(now)
+            low_energy = gs.energy < 55.0
+            low_battery = any(ch.social_battery < 55.0 for ch in self.state.channels.values())
+            if had_late_night or low_energy or low_battery:
+                nap_mins = (
+                    int(force_nap_minutes)
+                    if force_nap_minutes is not None
+                    else random.randint(30, 60)
+                )
+                gs.sleep_state = "napping"
+                gs.nap_date = today
+                gs.nap_until = now + timedelta(minutes=nap_mins)
+                action = "enter_nap"
+                logger.info(
+                    "[生物钟] 触发弹性午睡 %d 分钟（熬夜=%s | 精力=%.0f | 低电量频道=%s）",
+                    nap_mins,
+                    had_late_night,
+                    gs.energy,
+                    low_battery,
+                )
+                # Lightweight micro-fold for long morning group logs
+                for cid in list(self._day_events.keys()):
+                    if await self._maybe_fold_group_day_events(cid, force_half=True):
+                        folded_channels.append(cid)
+
+        await self._storage.save_state(self.state)
+        return {
+            "sleep_state": gs.sleep_state,
+            "action": action,
+            "caught_up_channels": caught_up,
+            "folded_channels": folded_channels,
+        }
+
     # --- Background Life Loops ---
     async def _circadian_loop(self) -> None:
         while not self._stop_event.is_set():
             try:
-                await asyncio.wait_for(self._stop_event.wait(), timeout=600.0)
+                await asyncio.wait_for(self._stop_event.wait(), timeout=60.0)
                 return
             except asyncio.TimeoutError:
-                now = self._clock.now()
-                self.state.global_state.drift_to(now, self._circadian)
-                for ch in self.state.channels.values():
-                    ch.drift_to(now)
-                await self._storage.save_state(self.state)
+                await self.tick_circadian()
 
     async def _world_sense_loop(self) -> None:
         while not self._stop_event.is_set():
@@ -1673,9 +1981,18 @@ class EchoSeaRuntime:
             **base,
             "circadian": {
                 "wake_hour": self._circadian.wake_hour,
+                "wake_minute": self._circadian.wake_minute,
                 "sleep_start_hour": self._circadian.sleep_start_hour,
                 "current_hour": now.hour,
-                "is_awake": not self._circadian.is_sleep_window(now.hour),
+                "sleep_state": self.state.global_state.sleep_state,
+                "nap_until": self.state.global_state.nap_until.isoformat()
+                if self.state.global_state.nap_until
+                else None,
+                "sleep_unread_channels": len(self._sleep_unread),
+                "is_awake": self.state.global_state.sleep_state == "awake"
+                and not self._circadian.is_sleep_time(
+                    now, wake_jitter_minutes=self.state.global_state.wake_jitter_minutes
+                ),
             },
             "qq_guard_enabled": bool(self._guard.enabled) if self._guard is not None else False,
             "qzone_enabled": qzone_enabled,
