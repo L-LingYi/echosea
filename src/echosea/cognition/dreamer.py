@@ -68,7 +68,7 @@ class DreamConsolidator:
         self._persona_name = persona_name or "小呆呆"
 
     async def consolidate(
-        self, *, channel_id: str, day_events: list[UnifiedEvent]
+        self, *, channel_id: str, day_events: list[UnifiedEvent], day_summary: str = ""
     ) -> DreamReport:
         now = self._clock.now()
         report = DreamReport()
@@ -80,7 +80,7 @@ class DreamConsolidator:
             await self._storage.upsert_meme(meme)
         report.pruned_memes = await self._storage.prune_dead_memes(threshold=0.0)
 
-        if not day_events:
+        if not day_events and not day_summary.strip():
             return report
 
         lessons = await self._storage.list_recent_lessons(channel_id, limit=5)
@@ -101,8 +101,14 @@ class DreamConsolidator:
         lesson_lines = "\n".join(
             f"- {f.lesson_note}" for f in lessons if f.lesson_note
         )
+        summary_block = (
+            f"[今日较早对话摘要]\n{day_summary.strip()}\n\n"
+            if day_summary.strip()
+            else ""
+        )
         user_prompt = (
-            f"[今日对话记录]\n{log_lines}\n\n"
+            f"{summary_block}"
+            f"[今日对话记录]\n{log_lines or '无'}\n\n"
             f"[今日避坑反思]\n{lesson_lines or '无'}"
         )
 

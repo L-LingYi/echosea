@@ -15,12 +15,12 @@ from typing import Any
 
 from echosea.app.config_store import probe_provider_models, read_editable_config, write_editable_config
 from echosea.app.event_bus import EventBus
-from echosea.cognition.context_formatter import build_cross_channel_hint
+from echosea.cognition.context_formatter import build_cross_channel_hint, format_main_context
 from echosea.cognition.dreamer import DreamConsolidator
 from echosea.cognition.feedback import FeedbackObserver
 from echosea.cognition.identity_resolver import IdentityResolver
 from echosea.cognition.sensory_buffer import SensoryBatch, SensoryBuffer
-from echosea.cognition.speaker import SpeakerEngine
+from echosea.cognition.speaker import BOT_SNAPSHOT, SpeakerEngine
 from echosea.cognition.subconscious import SubconsciousStream, SubconsciousThought
 from echosea.cognition.world_sense import WorldSenseEngine
 from echosea.domain.events import EventType, UnifiedEvent
@@ -199,6 +199,9 @@ class EchoSeaRuntime:
         self.last_active_at: datetime | None = None
         self._last_dream_date: str = ""
         self._day_events: dict[str, deque[UnifiedEvent]] = {}
+        self._day_summaries: dict[str, str] = {}
+        self._group_fold_max_events: int = 150
+        self._group_fold_max_chars: int = 12000
         self._debounce_tasks: dict[str, asyncio.Task[None]] = {}
         self._channel_locks: dict[str, asyncio.Lock] = {}
         self._bg_tasks: set[asyncio.Task[None]] = set()
@@ -235,6 +238,7 @@ class EchoSeaRuntime:
             self.state = loaded
         await self._load_daily_tokens()
         await self._load_day_events()
+        await self._load_day_summaries()
         self._started_at = self._clock.now()
         self._stop_event.clear()
         self._spawn(self._circadian_loop())
@@ -277,7 +281,7 @@ class EchoSeaRuntime:
         self.last_active_at = now
         self._last_channel_activity[enriched.channel_id] = now
         await self.resolve_channel_name(enriched.channel_id, event=enriched)
-        self._day_events.setdefault(enriched.channel_id, deque(maxlen=200)).append(enriched)
+        self._day_events.setdefault(enriched.channel_id, deque(maxlen=500)).append(enriched)
         self._spawn(self._persist_day_event(enriched.channel_id, enriched))
 
         if enriched.event_type == EventType.FRIEND_REQUEST:
@@ -762,11 +766,19 @@ class EchoSeaRuntime:
                 and tts_mode != "off"
                 and self._gateway.capabilities.can_send_voice
             )
+            await self._maybe_fold_group_day_events(channel_id)
+            main_ctx = await self._build_main_context(
+                batch=batch,
+                ch_state=ch_state,
+                now=now,
+                cross_channel_hint=continuity_hint,
+                curiosity_notes=thought.curiosity_notes,
+            )
             try:
                 res = await self._speaker.speak(
                     batch=batch,
                     thought=thought,
-                    formatted_context=ctx,
+                    formatted_context=main_ctx,
                     state=self.state,
                     recent_bot_bubbles=self.get_recent_bot_bubbles(now),
                     voice_mode_active=voice_mode_active,
@@ -833,7 +845,9 @@ class EchoSeaRuntime:
                 )
 
             if res.sent_bubbles:
-                self.record_bot_bubbles(res.sent_bubbles, self._clock.now())
+                sent_now = self._clock.now()
+                self.record_bot_bubbles(res.sent_bubbles, sent_now)
+                self._record_bot_day_event(channel_id, res.sent_bubbles, sent_now)
             turn_payload["bubbles"] = list(res.sent_bubbles)
             turn_payload["interrupted"] = bool(res.interrupted)
             turn_payload["voice_accent"] = voice_sent
@@ -860,7 +874,9 @@ class EchoSeaRuntime:
         if not matches:
             return None
         chosen = matches[0]
-        await self._gateway.send_sticker(channel_id, chosen.local_path)
+        sent_id = await self._gateway.send_sticker(channel_id, chosen.local_path)
+        if not sent_id:
+            return None
         chosen.last_used_at = self._clock.now()
         logger.info("[轻互动] 频道=%s | 甩表情包=%s (%s)", channel_id, chosen.sticker_id, chosen.emotion_tags)
         return chosen.sticker_id
@@ -1085,7 +1101,9 @@ class EchoSeaRuntime:
                 recent_bot_bubbles=self.get_recent_bot_bubbles(now),
             )
             if res.sent_bubbles:
-                self.record_bot_bubbles(res.sent_bubbles, self._clock.now())
+                sent_now = self._clock.now()
+                self.record_bot_bubbles(res.sent_bubbles, sent_now)
+                self._record_bot_day_event(channel_id, res.sent_bubbles, sent_now)
             if not res.sent_bubbles and not res.interrupted:
                 logger.warning(
                     "[主动冒泡截断/空响应] 频道=%s | raw_tail=%r",
@@ -1173,6 +1191,176 @@ class EchoSeaRuntime:
             self._publish_runtime_error(stage="surf", exc=exc, channel_id=target_ch)
             return []
 
+    def _record_bot_day_event(
+        self, channel_id: str, bubbles: list[str], now: datetime
+    ) -> None:
+        joined = " / ".join(b.strip() for b in bubbles if b and b.strip())
+        if not joined:
+            return
+        ch_type = "dm" if channel_id.startswith(("dm:", "private:")) else "group"
+        bot_ev = UnifiedEvent(
+            event_id=f"bot-{uuid.uuid4().hex[:8]}",
+            event_type=EventType.MESSAGE,
+            platform=getattr(self._gateway, "platform_name", "snowluma"),
+            channel_id=channel_id,
+            channel_type=ch_type,  # type: ignore[arg-type]
+            timestamp=now,
+            sender=BOT_SNAPSHOT,
+            text=joined,
+        )
+        self._day_events.setdefault(channel_id, deque(maxlen=500)).append(bot_ev)
+        self._spawn(self._persist_day_event(channel_id, bot_ev))
+
+    async def _build_main_context(
+        self,
+        *,
+        batch: SensoryBatch,
+        ch_state: Any,
+        now: datetime,
+        cross_channel_hint: str = "",
+        curiosity_notes: str = "",
+        extra_hint: str = "",
+    ) -> str:
+        lessons = await self._storage.list_recent_lessons(batch.channel_id, limit=4)
+        memes = await self._storage.list_active_memes(batch.channel_id, min_vitality=10.0)
+        world_items = await self._storage.list_valid_world_context(now, limit=6)
+        episodes = await self._storage.list_recent_episodes(batch.channel_id, limit=5)
+
+        day_evs = list(self._day_events.get(batch.channel_id, ()))
+        if not day_evs:
+            day_evs = list(batch.recent_history)
+        day_sum = self._day_summaries.get(batch.channel_id, "")
+        persona_name = str(getattr(self._subconscious, "_persona_name", "小呆呆") or "小呆呆")
+        self_aliases = list(getattr(self._subconscious, "_self_aliases", ["小呆呆", "呆呆"]) or [])
+        persona_anchors = list(getattr(self._subconscious, "_persona_anchors", []) or [])
+
+        return format_main_context(
+            now=now,
+            global_state=self.state.global_state,
+            channel_state=ch_state,
+            latest_events=batch.events,
+            day_events=day_evs,
+            lessons=lessons,
+            memes=memes,
+            world_items=world_items,
+            episodes=episodes,
+            day_summary=day_sum,
+            curiosity_notes=curiosity_notes,
+            persona_name=persona_name,
+            self_aliases=self_aliases,
+            persona_anchors=persona_anchors,
+            cross_channel_hint=cross_channel_hint,
+            extra_hint=extra_hint,
+        )
+
+    @staticmethod
+    def _estimate_events_chars(events: list[UnifiedEvent]) -> int:
+        total = 0
+        for ev in events:
+            total += len(ev.text or "") + 24
+        return total
+
+    async def _summarize_folded_events(
+        self, channel_id: str, events: list[UnifiedEvent]
+    ) -> str:
+        if not events:
+            return ""
+        lines: list[str] = []
+        for ev in events:
+            who = (
+                "我(小呆呆)"
+                if str(ev.event_id).startswith("bot-")
+                or (ev.sender is not None and ev.sender.canonical_id == "bot-daidai")
+                else (
+                    ev.sender.primary_alias
+                    if ev.sender is not None
+                    else str((ev.raw_meta or {}).get("display_name") or "群友")
+                )
+            )
+            lines.append(f"[{ev.timestamp.strftime('%H:%M')}] {who}: {(ev.text or '')[:120]}")
+        transcript = "\n".join(lines[-80:])
+
+        if self._router is not None:
+            try:
+                from echosea.ports.llm import BrainChannel, LLMRequest
+
+                resp = await self._router.complete(
+                    LLMRequest(
+                        channel=BrainChannel.SUBCONSCIOUS,
+                        system_prompt=(
+                            "把下面这段群聊较早对话压缩成 3~5 句客观、紧凑的中文要点摘要，"
+                            "保留关键人物、核心话题、约定或笑点，不要编造，不超过 260 字。"
+                        ),
+                        user_prompt=transcript,
+                        max_tokens=400,
+                        temperature=0.3,
+                        expect_json=False,
+                    )
+                )
+                text = (resp.text or "").strip()
+                if text and not text.startswith("{"):
+                    return text[:360]
+            except Exception as exc:
+                logger.debug("Fold summary LLM fallback for %s: %s", channel_id, exc)
+
+        start_t = events[0].timestamp.strftime("%H:%M")
+        end_t = events[-1].timestamp.strftime("%H:%M")
+        speakers: list[str] = []
+        for ev in events:
+            name = (
+                ev.sender.primary_alias
+                if ev.sender is not None
+                else str((ev.raw_meta or {}).get("display_name") or "")
+            )
+            if name and name not in speakers:
+                speakers.append(name)
+        samples = [ev.text.strip()[:30] for ev in events if (ev.text or "").strip()][:4]
+        return (
+            f"{start_t}~{end_t} 群里共有 {len(events)} 条对话"
+            f"（参与：{'、'.join(speakers[:5]) or '群友'}），主要聊到：{'；'.join(samples)}"
+        )
+
+    async def _maybe_fold_group_day_events(
+        self, channel_id: str, *, force_half: bool = False
+    ) -> bool:
+        """Block-fold the first half of long group day_events into day_summary (no sliding eviction)."""
+        if channel_id.startswith(("dm:", "private:")):
+            return False
+        dq = self._day_events.get(channel_id)
+        if not dq:
+            return False
+        events = list(dq)
+        if force_half:
+            if len(events) < 20:
+                return False
+        else:
+            if (
+                len(events) <= self._group_fold_max_events
+                and self._estimate_events_chars(events) <= self._group_fold_max_chars
+            ):
+                return False
+
+        half = max(1, len(events) // 2)
+        to_fold = events[:half]
+        remaining = events[half:]
+        chunk_summary = await self._summarize_folded_events(channel_id, to_fold)
+        prev_summary = self._day_summaries.get(channel_id, "").strip()
+        merged = f"{prev_summary}\n{chunk_summary}".strip() if prev_summary else chunk_summary
+        if len(merged) > 1600:
+            merged = merged[-1600:]
+        self._day_summaries[channel_id] = merged
+        self._day_events[channel_id] = deque(remaining, maxlen=500)
+        await self._persist_day_summary(channel_id, merged)
+        await self._replace_persisted_day_events(channel_id, remaining)
+        logger.info(
+            "[日内折叠] 频道=%s | 折叠前段 %d 条 -> 保留后段 %d 条 | 摘要长度=%d",
+            channel_id,
+            len(to_fold),
+            len(remaining),
+            len(merged),
+        )
+        return True
+
     async def _load_day_events(self) -> None:
         if self._redis_cache is None or not hasattr(self._redis_cache, "load_all_day_events"):
             return
@@ -1180,8 +1368,8 @@ class EchoSeaRuntime:
             saved = await self._redis_cache.load_all_day_events()
             for cid, evs in saved.items():
                 if evs:
-                    dq = self._day_events.setdefault(cid, deque(maxlen=200))
-                    dq.extend(evs[-200:])
+                    dq = self._day_events.setdefault(cid, deque(maxlen=500))
+                    dq.extend(evs[-500:])
             if saved:
                 logger.info(
                     "Restored %d channel(s) of day_events from Redis (%d total events)",
@@ -1191,6 +1379,19 @@ class EchoSeaRuntime:
         except Exception as exc:
             logger.debug("Failed to load day_events from Redis: %s", exc)
 
+    async def _load_day_summaries(self) -> None:
+        if self._redis_cache is None or not hasattr(self._redis_cache, "load_all_day_summaries"):
+            return
+        try:
+            saved = await self._redis_cache.load_all_day_summaries()
+            for cid, summary in saved.items():
+                if summary:
+                    self._day_summaries[cid] = summary
+            if saved:
+                logger.info("Restored %d channel(s) of day_summary from Redis", len(saved))
+        except Exception as exc:
+            logger.debug("Failed to load day_summaries from Redis: %s", exc)
+
     async def _persist_day_event(self, channel_id: str, event: UnifiedEvent) -> None:
         if self._redis_cache is None or not hasattr(self._redis_cache, "append_day_event"):
             return
@@ -1199,13 +1400,35 @@ class EchoSeaRuntime:
         except Exception as exc:
             logger.debug("Failed to persist day_event to Redis: %s", exc)
 
-    async def _clear_persisted_day_events(self, channel_id: str) -> None:
-        if self._redis_cache is None or not hasattr(self._redis_cache, "clear_day_events"):
+    async def _replace_persisted_day_events(
+        self, channel_id: str, events: list[UnifiedEvent]
+    ) -> None:
+        if self._redis_cache is None or not hasattr(self._redis_cache, "replace_day_events"):
             return
         try:
-            await self._redis_cache.clear_day_events(channel_id)
+            await self._redis_cache.replace_day_events(channel_id, events)
         except Exception as exc:
-            logger.debug("Failed to clear day_events in Redis: %s", exc)
+            logger.debug("Failed to replace day_events in Redis: %s", exc)
+
+    async def _persist_day_summary(self, channel_id: str, summary: str) -> None:
+        if self._redis_cache is None or not hasattr(self._redis_cache, "save_day_summary"):
+            return
+        try:
+            await self._redis_cache.save_day_summary(channel_id, summary)
+        except Exception as exc:
+            logger.debug("Failed to persist day_summary to Redis: %s", exc)
+
+    async def _clear_persisted_day_events(self, channel_id: str) -> None:
+        if self._redis_cache is not None and hasattr(self._redis_cache, "clear_day_events"):
+            try:
+                await self._redis_cache.clear_day_events(channel_id)
+            except Exception as exc:
+                logger.debug("Failed to clear day_events in Redis: %s", exc)
+        if self._redis_cache is not None and hasattr(self._redis_cache, "clear_day_summary"):
+            try:
+                await self._redis_cache.clear_day_summary(channel_id)
+            except Exception as exc:
+                logger.debug("Failed to clear day_summary in Redis: %s", exc)
 
     async def trigger_dream_now(self, channel_id: str | None = None) -> dict[str, Any]:
         """Run a full Dreamer consolidation pass on demand and return metrics."""
@@ -1222,15 +1445,19 @@ class EchoSeaRuntime:
                 "error": "dreamer_unavailable",
             }
 
-        targets: list[tuple[str, list[UnifiedEvent]]] = []
+        targets: list[tuple[str, list[UnifiedEvent], str]] = []
         if channel_id:
             evs = list(self._day_events.get(channel_id, ()))
-            if evs:
-                targets.append((channel_id, evs))
+            dsum = self._day_summaries.get(channel_id, "")
+            if evs or dsum:
+                targets.append((channel_id, evs, dsum))
         else:
-            for cid, evs in list(self._day_events.items()):
-                if evs:
-                    targets.append((cid, list(evs)))
+            all_cids = list(dict.fromkeys([*self._day_events.keys(), *self._day_summaries.keys()]))
+            for cid in all_cids:
+                evs = list(self._day_events.get(cid, ()))
+                dsum = self._day_summaries.get(cid, "")
+                if evs or dsum:
+                    targets.append((cid, evs, dsum))
 
         total_ep = 0
         total_th = 0
@@ -1238,9 +1465,11 @@ class EchoSeaRuntime:
         details: list[dict[str, Any]] = []
         processed: list[str] = []
 
-        for cid, evs in targets:
+        for cid, evs, dsum in targets:
             try:
-                report = await self._dreamer.consolidate(channel_id=cid, day_events=evs)
+                report = await self._dreamer.consolidate(
+                    channel_id=cid, day_events=evs, day_summary=dsum
+                )
                 ep_cnt = len(report.episodes_added)
                 th_cnt = len(report.thoughts_added)
                 total_ep += ep_cnt
@@ -1268,6 +1497,7 @@ class EchoSeaRuntime:
                 )
                 if cid in self._day_events:
                     self._day_events[cid].clear()
+                self._day_summaries.pop(cid, None)
                 await self._clear_persisted_day_events(cid)
             except Exception as exc:
                 logger.warning("Dream consolidation failed for %s: %s", cid, exc)

@@ -253,7 +253,7 @@ def format_subconscious_context(
     sections.append("[当前时间与状态]\n" + "\n".join(state_lines))
 
     hist_lines: list[str] = []
-    for ev in recent_history[-12:]:
+    for ev in recent_history[-20:]:
         who = _render_sender_label(ev, persona_name=persona_name)
         gap_min = max(0, int((now - ev.timestamp).total_seconds() // 60))
         quote_hint = f" (回复 {ev.quoted.sender_label}: {ev.quoted.text[:24]})" if ev.quoted else ""
@@ -262,5 +262,157 @@ def format_subconscious_context(
             f"- [{ev.timestamp.strftime('%H:%M')} | {gap_min}分前] {who}{quote_hint}: {rendered_text}"
         )
     sections.append("[近期对话流]\n" + "\n".join(hist_lines))
+
+    return "\n\n".join(sections)
+
+
+def format_main_context(
+    *,
+    now: datetime,
+    global_state: GlobalState,
+    channel_state: ChannelState,
+    latest_events: list[UnifiedEvent],
+    day_events: list[UnifiedEvent],
+    lessons: list[UtteranceFeedback],
+    memes: list[DynamicMeme],
+    world_items: list[WorldContextItem],
+    episodes: list[EpisodicMemory] | None = None,
+    day_summary: str = "",
+    curiosity_notes: str = "",
+    persona_name: str = "",
+    self_aliases: list[str] | None = None,
+    persona_anchors: list[str] | None = None,
+    cross_channel_hint: str = "",
+    extra_hint: str = "",
+) -> str:
+    """Build KV-prefix-cache-friendly cumulative intra-day context for the main speaker brain.
+
+    Prefix stability order:
+      1. Static persona identity & anchors (constant across the whole day)
+      2. Folded intra-day summary (changes only on rare half-block fold)
+      3. Append-only intra-day dialogue stream (byte-stable lines without relative minutes)
+      4. Slow-changing background & volatile per-turn state/timestamp at the tail
+    """
+    latest = latest_events[-1]
+    in_hot_thread = channel_state.is_in_active_thread(now)
+    direct_at_any = any(e.is_direct_to_bot() for e in latest_events)
+    has_at_other = any(bool((e.raw_meta or {}).get("at_others")) for e in latest_events)
+
+    if in_hot_thread:
+        hot_thread_label = "是"
+    elif getattr(channel_state, "unanswered_chime_in", False) and not direct_at_any:
+        hot_thread_label = "否（上次插嘴暂无人接茬，双人互聊时请保持沉默旁观）"
+    elif has_at_other and not direct_at_any and latest.channel_type == "group":
+        hot_thread_label = "否（本轮消息在 @ 其他群友，非对你说话，双人互聊时请保持沉默旁观）"
+    else:
+        hot_thread_label = "否"
+
+    sections: list[str] = []
+
+    # 1. Static Persona Prefix
+    aliases = list(self_aliases or ([persona_name] if persona_name else []))
+    alias_hits = detect_self_alias_hits(latest_events, aliases) if aliases else []
+    if persona_name or aliases or persona_anchors:
+        p_lines: list[str] = []
+        if persona_name or aliases:
+            p_lines.append(
+                f"- 名字：{persona_name or aliases[0]} | 常见称呼：{', '.join(aliases)}"
+            )
+        for anchor in (persona_anchors or [])[:5]:
+            p_lines.append(f"- 底色：{anchor}")
+        sections.append("[自我称呼与底色]\n" + "\n".join(p_lines))
+
+    # 2. Block-Folded Earlier Intra-Day Summary (if any)
+    if day_summary.strip():
+        sections.append(f"[今日较早对话摘要]\n{day_summary.strip()}")
+
+    # 3. Append-Only Intra-Day Dialogue Stream (byte-stable for KV prefix cache)
+    stream_events = day_events if day_events else latest_events
+    stream_lines: list[str] = []
+    for ev in stream_events:
+        who = _render_sender_label(ev, persona_name=persona_name)
+        quote_hint = f" (回复 {ev.quoted.sender_label}: {ev.quoted.text[:24]})" if ev.quoted else ""
+        rendered_text = _render_event_content(ev)
+        stream_lines.append(
+            f"- [{ev.timestamp.strftime('%H:%M')}] {who}{quote_hint}: {rendered_text}"
+        )
+    sections.append("[今日完整对话流]\n" + "\n".join(stream_lines))
+
+    # 4. Background & Volatile Tail
+    bg_lines: list[str] = []
+    for m in memes[:5]:
+        bg_lines.append(f"- 群梗[{m.meme_id}]「{m.phrase}」：{m.meaning_and_vibe} (活力:{m.vitality:.0f})")
+    for w in world_items[:4]:
+        bg_lines.append(f"- 见闻「{w.topic}」：{w.subjective_take}")
+    if bg_lines:
+        sections.append("[近期世界见闻与活跃群梗]\n" + "\n".join(bg_lines))
+
+    if episodes:
+        ep_lines = [
+            f"- [来源：{_episode_source_tag(ep, channel_state.channel_id)}] {ep.summary}"
+            for ep in episodes[:5]
+        ]
+        sections.append("[跨频道记忆与印象]\n" + "\n".join(ep_lines))
+
+    if lessons:
+        lines = [f"- ({f.outcome.value}) {f.lesson_note}" for f in lessons if f.lesson_note]
+        if lines:
+            sections.append("[短期避坑反思]\n" + "\n".join(lines))
+
+    if latest.sender is not None:
+        sections.append(f"[当前发言人档案]\n- {_format_identity(latest.sender)}")
+    else:
+        unprofiled_name = _resolve_unprofiled_name(latest)
+        if unprofiled_name:
+            sections.append(
+                f"[当前发言人档案]\n- 群友「{unprofiled_name}」（未建档，亲密度:0.10）"
+            )
+        else:
+            sections.append("[当前发言人档案]\n- 未知系统事件")
+
+    if cross_channel_hint:
+        sections.append(f"[跨频道近况提示]\n- {cross_channel_hint}")
+
+    if extra_hint:
+        sections.append(f"[当前情境提示]\n- {extra_hint}")
+
+    if latest.quoted is not None:
+        sections.append(
+            f"[引用消息]\n- 被引用发言人：{latest.quoted.sender_label}\n"
+            f"- 原文：{latest.quoted.text}"
+        )
+
+    mentioned: dict[str, IdentitySnapshot] = {}
+    for ev in latest_events:
+        for ent in ev.mentioned_entities:
+            mentioned[ent.canonical_id] = ent
+    if mentioned:
+        lines = [f"- {_format_identity(ent)}" for ent in mentioned.values()]
+        sections.append("[文中提及的已知人物]\n" + "\n".join(lines))
+
+    if curiosity_notes:
+        sections.append(f"[静默查梗补充]\n{curiosity_notes}")
+
+    state_lines = [
+        f"- 时间：{now.strftime('%Y-%m-%d %H:%M:%S')} | 全局精力：{global_state.energy:.0f}/100",
+        f"- 频道：{channel_state.channel_id} ({latest.channel_type}) | 情绪：{channel_state.mood:+.2f} | "
+        f"社交电量：{channel_state.social_battery:.0f}/100 | 表达欲：{channel_state.urge:.0f}/100",
+        f"- 热聊窗口（3分钟内刚互动过）：{hot_thread_label}",
+    ]
+    if persona_name or aliases or persona_anchors:
+        state_lines.append(
+            "- 本轮是否被直接@：是（明确在叫你）"
+            if direct_at_any
+            else "- 本轮是否被直接@：否"
+        )
+        if alias_hits and not direct_at_any:
+            state_lines.append(
+                f"- 本轮非@自称感知：是（有人提到了「{'、'.join(alias_hits)}」，请自然提高关注度并自主决定是否回应）"
+            )
+        elif alias_hits:
+            state_lines.append(f"- 本轮点名感知：是（直接呼唤「{'、'.join(alias_hits)}」）")
+        else:
+            state_lines.append("- 本轮非@自称感知：否")
+    sections.append("[当前时间与状态]\n" + "\n".join(state_lines))
 
     return "\n\n".join(sections)

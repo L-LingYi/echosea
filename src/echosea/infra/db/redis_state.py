@@ -126,19 +126,38 @@ class RedisSensoryCache:
             ex=max(86400, int(ttl_seconds)),
         )
 
-    # --- Dreamer Day Events Persistence (survives container restarts) ---
+    # --- Intra-Day Cumulative Events & Block Summary Persistence (survives container restarts) ---
     async def append_day_event(
         self,
         channel_id: str,
         event: UnifiedEvent,
         *,
-        max_items: int = 200,
+        max_items: int = 500,
         ttl_seconds: int = 172800,
     ) -> None:
         ev_key = self.key("day_events", channel_id)
         ch_set = self.key("day_events", "channels")
         await self._redis.rpush(ev_key, event.model_dump_json())
         await self._redis.ltrim(ev_key, -max_items, -1)
+        await self._redis.expire(ev_key, ttl_seconds)
+        await self._redis.sadd(ch_set, channel_id)
+        await self._redis.expire(ch_set, ttl_seconds)
+
+    async def replace_day_events(
+        self,
+        channel_id: str,
+        events: list[UnifiedEvent],
+        *,
+        ttl_seconds: int = 172800,
+    ) -> None:
+        ev_key = self.key("day_events", channel_id)
+        ch_set = self.key("day_events", "channels")
+        await self._redis.delete(ev_key)
+        if not events:
+            await self._redis.srem(ch_set, channel_id)
+            return
+        for ev in events:
+            await self._redis.rpush(ev_key, ev.model_dump_json())
         await self._redis.expire(ev_key, ttl_seconds)
         await self._redis.sadd(ch_set, channel_id)
         await self._redis.expire(ch_set, ttl_seconds)
@@ -163,6 +182,75 @@ class RedisSensoryCache:
     async def clear_day_events(self, channel_id: str) -> None:
         await self._redis.delete(self.key("day_events", channel_id))
         await self._redis.srem(self.key("day_events", "channels"), channel_id)
+
+    async def save_day_summary(
+        self,
+        channel_id: str,
+        summary: str,
+        *,
+        ttl_seconds: int = 172800,
+    ) -> None:
+        sum_key = self.key("day_summary", channel_id)
+        ch_set = self.key("day_summary", "channels")
+        cleaned = summary.strip()
+        if not cleaned:
+            await self.clear_day_summary(channel_id)
+            return
+        await self._redis.set(sum_key, cleaned, ex=ttl_seconds)
+        await self._redis.sadd(ch_set, channel_id)
+        await self._redis.expire(ch_set, ttl_seconds)
+
+    async def load_all_day_summaries(self) -> dict[str, str]:
+        ch_set = self.key("day_summary", "channels")
+        channels = await self._redis.smembers(ch_set)
+        result: dict[str, str] = {}
+        for cid in channels or []:
+            val = await self._redis.get(self.key("day_summary", str(cid)))
+            if val and str(val).strip():
+                result[str(cid)] = str(val).strip()
+        return result
+
+    async def clear_day_summary(self, channel_id: str) -> None:
+        await self._redis.delete(self.key("day_summary", channel_id))
+        await self._redis.srem(self.key("day_summary", "channels"), channel_id)
+
+    # --- Sleep / Nap Unread Queue Persistence ---
+    async def append_sleep_unread(
+        self,
+        channel_id: str,
+        event: UnifiedEvent,
+        *,
+        max_items: int = 100,
+        ttl_seconds: int = 86400,
+    ) -> None:
+        uq_key = self.key("sleep_unread", channel_id)
+        ch_set = self.key("sleep_unread", "channels")
+        await self._redis.rpush(uq_key, event.model_dump_json())
+        await self._redis.ltrim(uq_key, -max_items, -1)
+        await self._redis.expire(uq_key, ttl_seconds)
+        await self._redis.sadd(ch_set, channel_id)
+        await self._redis.expire(ch_set, ttl_seconds)
+
+    async def load_all_sleep_unread(self) -> dict[str, list[UnifiedEvent]]:
+        ch_set = self.key("sleep_unread", "channels")
+        channels = await self._redis.smembers(ch_set)
+        result: dict[str, list[UnifiedEvent]] = {}
+        for cid in channels or []:
+            uq_key = self.key("sleep_unread", str(cid))
+            raw_items = await self._redis.lrange(uq_key, 0, -1)
+            events: list[UnifiedEvent] = []
+            for raw in raw_items or []:
+                try:
+                    events.append(UnifiedEvent.model_validate_json(raw))
+                except Exception:
+                    continue
+            if events:
+                result[str(cid)] = events
+        return result
+
+    async def clear_sleep_unread(self, channel_id: str) -> None:
+        await self._redis.delete(self.key("sleep_unread", channel_id))
+        await self._redis.srem(self.key("sleep_unread", "channels"), channel_id)
 
     async def close(self) -> None:
         close_fn = getattr(self._redis, "aclose", None) or getattr(self._redis, "close", None)
