@@ -27,7 +27,22 @@ def _resolve_unprofiled_name(ev: UnifiedEvent) -> str:
     return uid
 
 
-def _render_sender_label(ev: UnifiedEvent) -> str:
+def is_bot_self_event(ev: UnifiedEvent) -> bool:
+    if str(ev.event_id or "").startswith("bot-"):
+        return True
+    if ev.sender is not None and ev.sender.canonical_id == "bot-daidai":
+        return True
+    return False
+
+
+def _render_sender_label(ev: UnifiedEvent, persona_name: str = "") -> str:
+    if is_bot_self_event(ev):
+        self_name = (
+            persona_name.strip()
+            or (ev.sender.primary_alias if ev.sender is not None else "")
+            or "小呆呆"
+        )
+        return f"我({self_name})"
     if ev.sender is not None:
         return ev.sender.primary_alias
     unprofiled = _resolve_unprofiled_name(ev)
@@ -239,7 +254,7 @@ def format_subconscious_context(
 
     hist_lines: list[str] = []
     for ev in recent_history[-12:]:
-        who = _render_sender_label(ev)
+        who = _render_sender_label(ev, persona_name=persona_name)
         gap_min = max(0, int((now - ev.timestamp).total_seconds() // 60))
         quote_hint = f" (回复 {ev.quoted.sender_label}: {ev.quoted.text[:24]})" if ev.quoted else ""
         rendered_text = _render_event_content(ev)

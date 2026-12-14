@@ -59,19 +59,50 @@ class SnowLumaAdapter(OneBotV11Adapter):
             shadow_mode=shadow_mode,
         )
 
+    @staticmethod
+    def _is_unsupported_api_error(exc: Exception) -> bool:
+        msg = str(exc).lower()
+        markers = (
+            "unsupported",
+            "not found",
+            "unknown action",
+            "unknown api",
+            "not implemented",
+            "no such action",
+            "404",
+        )
+        return any(m in msg for m in markers)
+
     async def send_reaction(self, channel_id: str, target_event_id: str, emoji: str) -> None:
         if self.shadow_mode or not self._capabilities.can_react_emoji:
+            return
+        emoji_str = str(emoji or "").strip()
+        if not emoji_str.isdigit():
+            logger.warning("SnowLuma send_reaction skipped: non-numeric emoji_id=%r", emoji)
             return
         if not await self._guard.acquire("react_emoji", target=channel_id):
             return
         try:
             await self.call_rpc(
                 "set_msg_emoji_like",
-                {"message_id": int(target_event_id) if target_event_id.isdigit() else target_event_id, "emoji_id": emoji},
+                {
+                    "message_id": int(target_event_id) if target_event_id.isdigit() else target_event_id,
+                    "emoji_id": emoji_str,
+                },
             )
         except Exception as exc:
-            logger.warning("SnowLuma set_msg_emoji_like unsupported/failed (%s); degrading can_react_emoji", exc)
-            self._capabilities.can_react_emoji = False
+            if self._is_unsupported_api_error(exc):
+                logger.warning(
+                    "SnowLuma set_msg_emoji_like unsupported (%s); degrading can_react_emoji",
+                    exc,
+                )
+                self._capabilities.can_react_emoji = False
+            else:
+                logger.warning(
+                    "SnowLuma set_msg_emoji_like failed for emoji_id=%s (%s); skipping without degrading",
+                    emoji_str,
+                    exc,
+                )
 
     async def send_poke(self, channel_id: str, target_user_id: str) -> None:
         if self.shadow_mode or not self._capabilities.can_poke:

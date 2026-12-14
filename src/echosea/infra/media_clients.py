@@ -358,7 +358,7 @@ class OpenAICompatVision:
         timeout = (
             float(self._override_timeout)
             if self._override_timeout is not None
-            else float(ch_cfg.get("timeout_seconds", 12.0))
+            else float(ch_cfg.get("timeout_seconds", 20.0))
         )
         temperature = float(ch_cfg.get("temperature", 0.3))
         max_tokens = int(ch_cfg.get("max_tokens", 256))

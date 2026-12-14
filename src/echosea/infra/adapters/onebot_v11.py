@@ -223,10 +223,26 @@ class OneBotV11Adapter:
         if self.shadow_mode:
             logger.info("[SHADOW] send_sticker(%s): %s", channel_id, sticker_path)
             return "shadow-blocked"
+        import base64
+        from pathlib import Path
+
+        path = Path(str(sticker_path or "").strip())
+        if not str(sticker_path or "").strip() or not path.is_file():
+            logger.warning("send_sticker skipped: missing sticker file %s", sticker_path)
+            return ""
+        try:
+            raw_bytes = path.read_bytes()
+        except OSError as exc:
+            logger.warning("send_sticker skipped: unreadable sticker file %s (%s)", sticker_path, exc)
+            return ""
+        if not raw_bytes:
+            logger.warning("send_sticker skipped: empty sticker file %s", sticker_path)
+            return ""
+        b64 = base64.b64encode(raw_bytes).decode("ascii")
         kind, target = self._parse_channel(channel_id)
         action = "send_private_msg" if kind == "dm" else "send_group_msg"
         key = "user_id" if kind == "dm" else "group_id"
-        seg = [{"type": "image", "data": {"file": f"file://{sticker_path}"}}]
+        seg = [{"type": "image", "data": {"file": f"base64://{b64}"}}]
         data = await self.call_rpc(action, {key: int(target) if target.isdigit() else target, "message": seg})
         return str(data.get("message_id", ""))
 

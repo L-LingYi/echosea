@@ -592,7 +592,7 @@ class EchoSeaRuntime:
         if target_ev is None or not target_url:
             return
         try:
-            img_bytes = await asyncio.wait_for(self._fetch_image(target_url), timeout=6.0)
+            img_bytes = await asyncio.wait_for(self._fetch_image(target_url), timeout=10.0)
             if not img_bytes:
                 return
             res = await asyncio.wait_for(
@@ -601,7 +601,7 @@ class EchoSeaRuntime:
                     prompt="用一句简洁自然的中文描述这张图的核心画面和情绪/笑点（不超过60字）。",
                     for_sticker=False,
                 ),
-                timeout=6.0,
+                timeout=20.0,
             )
             desc = str(getattr(res, "description", "") or "").strip()
             if desc:

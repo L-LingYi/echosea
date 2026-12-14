@@ -59,11 +59,13 @@ class DreamConsolidator:
         storage: StoragePort,
         clock: Clock,
         prompts: PromptLoader,
+        persona_name: str = "小呆呆",
     ) -> None:
         self._router = router
         self._storage = storage
         self._clock = clock
         self._prompts = prompts
+        self._persona_name = persona_name or "小呆呆"
 
     async def consolidate(
         self, *, channel_id: str, day_events: list[UnifiedEvent]
@@ -82,10 +84,19 @@ class DreamConsolidator:
             return report
 
         lessons = await self._storage.list_recent_lessons(channel_id, limit=5)
+        def _fmt_sender(ev: UnifiedEvent) -> str:
+            if str(ev.event_id or "").startswith("bot-") or (
+                ev.sender is not None and ev.sender.canonical_id == "bot-daidai"
+            ):
+                return f"我({self._persona_name})"
+            if ev.sender is not None:
+                return ev.sender.primary_alias
+            meta = ev.raw_meta or {}
+            return str(meta.get("display_name") or meta.get("platform_user_id") or "系统")
+
         log_lines = "\n".join(
-            f"- [{ev.timestamp.strftime('%H:%M')}] "
-            f"{ev.sender.primary_alias if ev.sender else '系统'}: {ev.text}"
-            for ev in day_events[-40:]
+            f"- [{ev.timestamp.strftime('%H:%M')}] {_fmt_sender(ev)}: {ev.text}"
+            for ev in day_events[-60:]
         )
         lesson_lines = "\n".join(
             f"- {f.lesson_note}" for f in lessons if f.lesson_note
