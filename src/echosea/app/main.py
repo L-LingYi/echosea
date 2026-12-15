@@ -8,6 +8,7 @@ from pathlib import Path
 from echosea.app.config import RuntimeConfig
 from echosea.app.console_api import ConsoleServer
 from echosea.app.runtime import EchoSeaRuntime
+from echosea.domain.state import CircadianConfig
 from echosea.cognition.dreamer import DreamConsolidator
 from echosea.cognition.feedback import FeedbackObserver
 from echosea.cognition.identity_resolver import IdentityResolver
@@ -148,6 +149,12 @@ async def run_daemon(cfg: RuntimeConfig | None = None) -> None:
         redis_cache=redis_cache,
         router=router,
         models_yaml_path=config.models_yaml_path,
+        circadian=CircadianConfig(
+            sleep_start_hour=int(config.circadian_cfg.get("sleep_start_hour", 2)),
+            sleep_start_minute=int(config.circadian_cfg.get("sleep_start_minute", 30)),
+            wake_hour=int(config.circadian_cfg.get("wake_hour", 7)),
+            wake_minute=int(config.circadian_cfg.get("wake_minute", 0)),
+        ),
         feedback_delay_seconds=config.feedback_delay_seconds,
         surf_interval_seconds=config.surf_interval_seconds,
         surf_feeds=config.surf_feeds,

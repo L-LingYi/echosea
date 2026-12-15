@@ -70,6 +70,7 @@ class RuntimeConfig:
     proactive_min_battery: float = 60.0
     proactive_min_idle_minutes: float = 45.0
     proactive_cold_cooldown_hours: float = 12.0
+    circadian_cfg: dict[str, Any] = field(default_factory=dict)
     qq_guard_cfg: dict[str, Any] = field(default_factory=dict)
     raw_models_cfg: dict[str, Any] = field(default_factory=dict)
 
@@ -163,6 +164,7 @@ class RuntimeConfig:
             proactive_cold_cooldown_hours=float(
                 platform_cfg.get("proactive_cold_cooldown_hours", 12.0)
             ),
+            circadian_cfg=dict(raw.get("circadian") or {}),
             qq_guard_cfg=dict(raw.get("qq_guard") or {}),
             raw_models_cfg=raw,
         )

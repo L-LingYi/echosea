@@ -10,10 +10,10 @@ def _clamp(value: float, low: float, high: float) -> float:
 
 
 class CircadianConfig(BaseModel):
-    sleep_start_hour: int = 1
-    sleep_start_minute: int = 0
-    wake_hour: int = 8
-    wake_minute: int = 30
+    sleep_start_hour: int = 2
+    sleep_start_minute: int = 30
+    wake_hour: int = 7
+    wake_minute: int = 0
     nap_start_hour: int = 12
     nap_start_minute: int = 30
     nap_end_hour: int = 14
@@ -59,12 +59,20 @@ class GlobalState(BaseModel):
     nap_until: datetime | None = None
     nap_date: str | None = None
     just_woke_from_nap_until: datetime | None = None
+    sleep_defer_until: datetime | None = None
+    just_woke_by_ping_until: datetime | None = None
     last_updated_at: datetime
 
     def is_just_woke_from_nap(self, now: datetime) -> bool:
         return (
             self.just_woke_from_nap_until is not None
             and now <= self.just_woke_from_nap_until
+        )
+
+    def is_sleep_interrupted(self, now: datetime) -> bool:
+        return (
+            self.just_woke_by_ping_until is not None
+            and now <= self.just_woke_by_ping_until
         )
 
     def mark_late_night_activity(self, now: datetime) -> None:

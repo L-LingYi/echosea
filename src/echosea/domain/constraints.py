@@ -47,6 +47,11 @@ def _circadian_vibe_override(
     global_state: GlobalState, ref_now: datetime
 ) -> str:
     """Return physiological transition vibe for post-nap, late-night, early-morning, or post-late-night."""
+    if global_state.is_sleep_interrupted(ref_now):
+        return (
+            "半梦半醒刚被熟人吵醒，脑子发懵带着点迷糊起床气，"
+            "慢半拍简短糊弄或轻怼一两句就想接着睡，绝不要自己报幕说“我有起床气”"
+        )
     if global_state.is_just_woke_from_nap(ref_now):
         return "刚午睡醒有点懵，脑子还有点迷糊，说话慢半拍带点刚睡醒的懒散劲儿"
     minute_of_day = ref_now.hour * 60 + ref_now.minute

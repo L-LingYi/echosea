@@ -474,7 +474,7 @@ async def test_true_sleep_unread_and_morning_catchup_no_group_necropost() -> Non
 
 @pytest.mark.asyncio
 async def test_emergency_wakeup_high_intimacy_dm_burst() -> None:
-    clock = MutableClock(datetime(2026, 12, 15, 2, 0, tzinfo=TZ))
+    clock = MutableClock(datetime(2026, 12, 15, 2, 45, tzinfo=TZ))
     rt, _, _, _ = _make_runtime(clock)
     await rt.tick_circadian(force_wake_jitter=10)
     assert rt.state.global_state.sleep_state == "sleeping"

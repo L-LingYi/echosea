@@ -313,7 +313,7 @@ class EchoSeaRuntime:
                     self._spawn(self._ingest_sticker_async(att_url))
                     break  # At most 1 image per message to keep Vision cost light
 
-        # True sleep / elastic nap silent queue gate
+        # True sleep / elastic nap silent queue gate with acquaintance strong wakeup
         if self._is_resting_at(now):
             if self._is_emergency_wakeup(enriched, now):
                 logger.info(
@@ -322,6 +322,15 @@ class EchoSeaRuntime:
                 )
                 self.state.global_state.sleep_state = "awake"
                 self.state.global_state.nap_until = None
+                self.state.global_state.just_woke_by_ping_until = now + timedelta(minutes=8)
+                self.state.global_state.mark_late_night_activity(now)
+            elif self._is_acquaintance_strong_wakeup(enriched):
+                logger.info(
+                    "[熟人破眠唤醒] 频道=%s | 熟人=%s | 注入半梦半醒体感简短回复",
+                    enriched.channel_id,
+                    enriched.sender.primary_alias if enriched.sender else "",
+                )
+                self.state.global_state.just_woke_by_ping_until = now + timedelta(minutes=8)
                 self.state.global_state.mark_late_night_activity(now)
             else:
                 self._sleep_unread.setdefault(enriched.channel_id, []).append(enriched)
@@ -1171,6 +1180,26 @@ class EchoSeaRuntime:
             return True
 
     # --- Circadian True Sleep, Wake-Up Catch-Up & Elastic Nap ---
+    def _has_active_hot_thread(self, now: datetime) -> datetime | None:
+        """Return the latest active_thread_until across all channels if any is still hot."""
+        latest_until: datetime | None = None
+        for ch in self.state.channels.values():
+            if ch.is_in_active_thread(now) and ch.active_thread_until is not None:
+                if latest_until is None or ch.active_thread_until > latest_until:
+                    latest_until = ch.active_thread_until
+        return latest_until
+
+    def _is_acquaintance_strong_wakeup(self, event: UnifiedEvent) -> bool:
+        """Profiled acquaintance explicitly @ing or DMing breaks sleep for a brief sleepy reply.
+        Unprofiled strangers (sender is None) NEVER wake the bot during sleep.
+        """
+        if event.sender is None:
+            return False
+        is_dm = event.channel_type == "dm" or event.channel_id.startswith(("dm:", "private:"))
+        if is_dm:
+            return True
+        return event.is_direct_to_bot()
+
     def _is_resting_at(self, now: datetime) -> bool:
         """Return True if the bot is currently in true night sleep or an active elastic nap."""
         gs = self.state.global_state
@@ -1181,6 +1210,14 @@ class EchoSeaRuntime:
             return False
         if self._circadian.is_sleep_time(now, wake_jitter_minutes=gs.wake_jitter_minutes):
             if gs.sleep_state != "sleeping" and gs.wake_date != today:
+                # Defer entering sleep while any channel is still in an active hot thread
+                hot_until = self._has_active_hot_thread(now)
+                if hot_until is not None:
+                    gs.sleep_defer_until = hot_until + timedelta(minutes=12)
+                    return False
+                if gs.sleep_defer_until is not None and now < gs.sleep_defer_until:
+                    return False
+                gs.sleep_defer_until = None
                 gs.sleep_state = "sleeping"
             return gs.sleep_state == "sleeping"
         return False
@@ -1376,21 +1413,33 @@ class EchoSeaRuntime:
         caught_up: list[str] = []
         folded_channels: list[str] = []
 
-        # 1. Night sleep window (01:00 ~ 08:30 + jitter)
+        # 1. Night sleep window (default 02:30 ~ 07:00 + 5~15m jitter) with hot-thread deferral
         if self._circadian.is_sleep_time(now, wake_jitter_minutes=gs.wake_jitter_minutes):
             if gs.sleep_state != "sleeping" and gs.wake_date != today:
-                gs.wake_jitter_minutes = (
-                    int(force_wake_jitter)
-                    if force_wake_jitter is not None
-                    else random.randint(5, 20)
-                )
-                gs.sleep_state = "sleeping"
-                gs.nap_until = None
-                action = "enter_sleep"
-                logger.info(
-                    "[生物钟] 进入深夜真休眠 | 起床抖动=+%d分钟",
-                    gs.wake_jitter_minutes,
-                )
+                hot_until = self._has_active_hot_thread(now)
+                if hot_until is not None:
+                    gs.sleep_defer_until = hot_until + timedelta(minutes=12)
+                    action = "defer_sleep"
+                    logger.info(
+                        "[生物钟] 仍有热聊频道，顺延入睡至 %s",
+                        gs.sleep_defer_until.strftime("%H:%M"),
+                    )
+                elif gs.sleep_defer_until is not None and now < gs.sleep_defer_until:
+                    action = "defer_sleep"
+                else:
+                    gs.sleep_defer_until = None
+                    gs.wake_jitter_minutes = (
+                        int(force_wake_jitter)
+                        if force_wake_jitter is not None
+                        else random.randint(5, 15)
+                    )
+                    gs.sleep_state = "sleeping"
+                    gs.nap_until = None
+                    action = "enter_sleep"
+                    logger.info(
+                        "[生物钟] 进入深夜真休眠 | 起床抖动=+%d分钟",
+                        gs.wake_jitter_minutes,
+                    )
 
         # 2. Morning wake-up transition (left sleep window)
         elif gs.sleep_state == "sleeping":

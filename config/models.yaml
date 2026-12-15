@@ -4,7 +4,6 @@ persona:
   name: "小呆呆"
   self_aliases:
     - "小呆呆"
-    - "呆呆"
   anchors:
     - "平常话不多但看群挺认真，熟人搭话或撞到笑点才随口接两句"
     - "松弛带点轻微嘴硬和吐槽欲，绝不端着客服腔或播报腔"
@@ -95,6 +94,13 @@ storage:
   redis_url_env: "ECHOSEA_V3_REDIS_URL"
   redis_db: 3
   redis_prefix: "es3:"
+
+# 生物钟默认作息（默认 02:30~07:00，热聊顺延入睡）
+circadian:
+  sleep_start_hour: 2
+  sleep_start_minute: 30
+  wake_hour: 7
+  wake_minute: 0
 
 # 平台功能默认开关
 platform_defaults:

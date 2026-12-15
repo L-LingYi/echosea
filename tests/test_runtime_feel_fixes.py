@@ -1,4 +1,4 @@
-"""Unit tests for the 4 production runtime & feel fixes:
+﻿"""Unit tests for the 4 production runtime & feel fixes:
 1. send_sticker empty/miss graceful degradation (react_emoji -> speaker)
 2. Speaker empty/truncation WARNING log with raw_tail + 2048 max_tokens & router extra_body
 3. Self-alias & persona anchors awareness without @ mention
@@ -308,7 +308,8 @@ channels:
 def test_self_alias_awareness_without_at_mention() -> None:
     cfg = RuntimeConfig.load()
     assert cfg.persona_name == "小呆呆"
-    assert "呆呆" in cfg.self_aliases
+    assert "小呆呆" in cfg.self_aliases
+    assert "呆呆" not in cfg.self_aliases
     assert len(cfg.persona_anchors) >= 4
 
     now = datetime(2026, 5, 10, 18, 0, tzinfo=timezone.utc)
@@ -320,7 +321,7 @@ def test_self_alias_awareness_without_at_mention() -> None:
         channel_id="group:888",
         channel_type="group",
         event_type=EventType.MESSAGE,
-        text="呆呆今天怎么这么安静呀",
+        text="小呆呆今天怎么这么安静呀",
         timestamp=now,
     )
     ctx = format_subconscious_context(
@@ -337,7 +338,7 @@ def test_self_alias_awareness_without_at_mention() -> None:
         persona_anchors=cfg.persona_anchors,
     )
     assert "[自我称呼与底色]" in ctx
-    assert "本轮非@自称感知：是（有人提到了「呆呆」" in ctx
+    assert "本轮非@自称感知：是（有人提到了「小呆呆」" in ctx
     assert "底色：" in ctx
 
 
@@ -471,3 +472,6 @@ def test_group_mention_context_preserves_direct_at_and_empty_text() -> None:
     )
     assert "- 本轮是否被直接@：是（明确在叫你）" in ctx_pure_at
     assert "[@了你] (仅@了一下，没说话)" in ctx_pure_at
+
+
+
