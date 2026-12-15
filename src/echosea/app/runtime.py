@@ -820,12 +820,19 @@ class EchoSeaRuntime:
                 and self._gateway.capabilities.can_send_voice
             )
             await self._maybe_fold_group_day_events(channel_id)
+            matched_thought = await self._match_stimulus_thought(channel_id, batch, now)
+            stimulus_hint = (
+                f"脑海里顺带冒出个之前的余韵念头（自然顺口带一句就行，不想提也可以略过）：{matched_thought.thought_text}"
+                if matched_thought is not None
+                else ""
+            )
             main_ctx = await self._build_main_context(
                 batch=batch,
                 ch_state=ch_state,
                 now=now,
                 cross_channel_hint=continuity_hint,
                 curiosity_notes=thought.curiosity_notes,
+                extra_hint=stimulus_hint,
             )
             try:
                 res = await self._speaker.speak(
@@ -925,6 +932,14 @@ class EchoSeaRuntime:
                 sent_now = self._clock.now()
                 self.record_bot_bubbles(res.sent_bubbles, sent_now)
                 self._record_bot_day_event(channel_id, res.sent_bubbles, sent_now)
+                if matched_thought is not None:
+                    matched_thought.used_at = sent_now
+                    await self._storage.add_lingering_thought(matched_thought)
+                    logger.info(
+                        "[余韵触发] 频道=%s | 念头=%s | 已标记 used_at",
+                        channel_id,
+                        matched_thought.thought_id,
+                    )
             turn_payload["bubbles"] = list(res.sent_bubbles)
             turn_payload["interrupted"] = bool(res.interrupted)
             turn_payload["voice_accent"] = voice_sent
@@ -1603,6 +1618,33 @@ class EchoSeaRuntime:
         self._day_events.setdefault(channel_id, deque(maxlen=500)).append(bot_ev)
         self._spawn(self._persist_day_event(channel_id, bot_ev))
 
+    async def _match_stimulus_thought(
+        self, channel_id: str, batch: SensoryBatch, now: datetime
+    ) -> Any | None:
+        """Find an unexpired lingering thought triggered by keywords or speaker alias in the current batch."""
+        thoughts = await self._storage.list_active_thoughts(channel_id, now)
+        if not thoughts:
+            return None
+        haystack_parts = [ev.text or "" for ev in batch.events]
+        for ev in batch.events:
+            if ev.sender is not None:
+                haystack_parts.append(ev.sender.primary_alias)
+                haystack_parts.extend(ev.sender.known_aliases)
+        haystack = " ".join(haystack_parts).lower()
+        if not haystack.strip():
+            return None
+
+        token_re = re.compile(r"[\u4e00-\u9fff]{2,}|[a-z0-9]{3,}", re.IGNORECASE)
+        stop = {"今天", "明天", "昨天", "那个", "这个", "觉得", "一下", "什么", "怎么", "哈哈", "小呆呆"}
+        for th in thoughts:
+            if not th.is_active(now):
+                continue
+            source_text = f"{th.thought_text} {th.evidence_excerpt}"
+            tokens = [t.lower() for t in token_re.findall(source_text) if t.lower() not in stop]
+            if any(tok in haystack for tok in tokens):
+                return th
+        return None
+
     async def _build_main_context(
         self,
         *,
@@ -1967,8 +2009,12 @@ class EchoSeaRuntime:
                     targets.append((cid, evs, dsum))
 
         total_ep = 0
+        total_mm = 0
         total_th = 0
         total_pruned = 0
+        total_props = 0
+        total_id_upd = 0
+        total_decayed = 0
         details: list[dict[str, Any]] = []
         processed: list[str] = []
 
@@ -1978,28 +2024,43 @@ class EchoSeaRuntime:
                     channel_id=cid, day_events=evs, day_summary=dsum
                 )
                 ep_cnt = len(report.episodes_added)
+                mm_cnt = len(getattr(report, "memes_added", []) or [])
                 th_cnt = len(report.thoughts_added)
+                prop_cnt = 1 if report.proposal_added is not None else 0
+                id_upd_list = list(getattr(report, "identity_updates_applied", []) or [])
+                decayed_cnt = int(getattr(report, "decayed_memories", 0) or 0)
                 total_ep += ep_cnt
+                total_mm += mm_cnt
                 total_th += th_cnt
                 total_pruned += report.pruned_memes
+                total_props += prop_cnt
+                total_id_upd += len(id_upd_list)
+                total_decayed += decayed_cnt
                 processed.append(cid)
                 details.append(
                     {
                         "channel_id": cid,
                         "events_count": len(evs),
                         "episodes_added": ep_cnt,
-                        "memes_added": 0,
+                        "memes_added": mm_cnt,
                         "thoughts_added": th_cnt,
+                        "proposals_added": prop_cnt,
+                        "identity_updates": id_upd_list,
+                        "decayed_memories": decayed_cnt,
                         "pruned_memes": report.pruned_memes,
                         "episode_summaries": [ep.summary for ep in report.episodes_added],
                         "thought_texts": [th.thought_text for th in report.thoughts_added],
                     }
                 )
                 logger.info(
-                    "[深夜做梦] 频道=%s | 沉淀记忆=%d | 余韵念头=%d | 淘汰死梗=%d",
+                    "[深夜做梦] 频道=%s | 记忆=%d | 群梗=%d | 余韵=%d | 提案=%d | 档案回写=%d | 软衰减=%d | 淘汰死梗=%d",
                     cid,
                     ep_cnt,
+                    mm_cnt,
                     th_cnt,
+                    prop_cnt,
+                    len(id_upd_list),
+                    decayed_cnt,
                     report.pruned_memes,
                 )
                 if cid in self._day_events:
@@ -2015,8 +2076,11 @@ class EchoSeaRuntime:
         return {
             "channels_processed": processed,
             "episodes_added": total_ep,
-            "memes_added": 0,
+            "memes_added": total_mm,
             "thoughts_added": total_th,
+            "proposals_added": total_props,
+            "identity_updates_applied": total_id_upd,
+            "decayed_memories": total_decayed,
             "pruned_memes": total_pruned,
             "duration_ms": duration_ms,
             "details": details,

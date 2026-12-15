@@ -623,7 +623,7 @@ class PostgresStorage:
                 thought_id, channel_id, thought_text, evidence_excerpt,
                 mood_affinity, source, created_at, expires_at, used_at
             ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
-            ON CONFLICT (thought_id) DO NOTHING
+            ON CONFLICT (thought_id) DO UPDATE SET used_at = COALESCE(EXCLUDED.used_at, lingering_thoughts.used_at)
         """
         async with self._pool.connection() as conn:
             await conn.execute(
