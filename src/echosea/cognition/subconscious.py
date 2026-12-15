@@ -97,6 +97,14 @@ class SubconsciousStream:
         memes = await self._storage.list_active_memes(batch.channel_id, min_vitality=10.0)
         world_items = await self._storage.list_valid_world_context(now, limit=6)
         episodes = await self._storage.list_recent_episodes(batch.channel_id, limit=5)
+        alias_map: dict[str, str] = {}
+        try:
+            for prof in await self._storage.list_identities():
+                alias_map[prof.canonical_id] = prof.primary_alias
+                for bkey in prof.platform_bindings:
+                    alias_map[bkey] = prof.primary_alias
+        except Exception:
+            pass
 
         system_prompt = self._prompts.load("subconscious")
         ctx = format_subconscious_context(
@@ -113,6 +121,7 @@ class SubconsciousStream:
             self_aliases=self._self_aliases,
             persona_anchors=self._persona_anchors,
             cross_channel_hint=cross_channel_hint,
+            alias_map=alias_map,
         )
 
         thought = await self._invoke(system_prompt, ctx)
@@ -135,6 +144,7 @@ class SubconsciousStream:
                     persona_name=self._persona_name,
                     self_aliases=self._self_aliases,
                     persona_anchors=self._persona_anchors,
+                    alias_map=alias_map,
                 )
                 thought = await self._invoke(system_prompt, ctx)
                 thought.curiosity_notes = notes

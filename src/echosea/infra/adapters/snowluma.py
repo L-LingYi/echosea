@@ -11,6 +11,50 @@ from echosea.ports.gateway import PlatformCapabilities
 
 logger = logging.getLogger(__name__)
 
+# Common Unicode emoji -> official QQ face / emoji_like numeric IDs
+UNICODE_TO_QQ_EMOJI_ID: dict[str, str] = {
+    "😂": "182",
+    "🤣": "182",
+    "😄": "14",
+    "😃": "14",
+    "😀": "14",
+    "😊": "21",
+    "😁": "13",
+    "👍": "76",
+    "❤️": "66",
+    "❤": "66",
+    "♥": "66",
+    "😮": "0",
+    "😲": "0",
+    "😭": "5",
+    "😢": "9",
+    "🙏": "118",
+    "😅": "27",
+    "😓": "27",
+    "🔥": "137",
+    "👏": "99",
+    "🤔": "32",
+    "😎": "16",
+    "😍": "2",
+    "🥰": "66",
+    "😴": "8",
+    "🤯": "181",
+    "😱": "18",
+    "🎉": "144",
+    "👌": "124",
+    "💪": "146",
+    "🙄": "22",
+    "😑": "28",
+    "😏": "20",
+    "🤝": "78",
+    "✨": "187",
+    "💯": "76",
+    "🐶": "277",
+    "🌹": "63",
+    "🍺": "89",
+    "☕": "60",
+}
+
 
 class SnowLumaAdapter(OneBotV11Adapter):
     """Production QQ adapter reusing running SnowLuma container without touching login state."""
@@ -76,9 +120,11 @@ class SnowLumaAdapter(OneBotV11Adapter):
     async def send_reaction(self, channel_id: str, target_event_id: str, emoji: str) -> None:
         if self.shadow_mode or not self._capabilities.can_react_emoji:
             return
-        emoji_str = str(emoji or "").strip()
+        raw_emoji = str(emoji or "").strip()
+        normalized = raw_emoji.replace("\ufe0f", "")
+        emoji_str = UNICODE_TO_QQ_EMOJI_ID.get(raw_emoji) or UNICODE_TO_QQ_EMOJI_ID.get(normalized) or normalized
         if not emoji_str.isdigit():
-            logger.warning("SnowLuma send_reaction skipped: non-numeric emoji_id=%r", emoji)
+            logger.warning("SnowLuma send_reaction skipped: unmapped non-numeric emoji_id=%r", emoji)
             return
         if not await self._guard.acquire("react_emoji", target=channel_id):
             return

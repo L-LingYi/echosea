@@ -244,7 +244,7 @@ async def test_snowluma_reaction_guards_non_digit_and_preserves_capability_on_oi
     )
 
     # Non-numeric emoji_id is skipped before RPC
-    await adapter.send_reaction("group:1001", "12345", "😀")
+    await adapter.send_reaction("group:1001", "12345", "unmapped_emoji")
     assert rpc_count["n"] == 0
     assert adapter.capabilities.can_react_emoji is True
 

@@ -1,4 +1,4 @@
-"""Resident asyncio cognitive runtime wiring SnowLuma, cognition loop, stickers, feedback, surf, dream, proactive bubble, and EventBus."""
+﻿"""Resident asyncio cognitive runtime wiring SnowLuma, cognition loop, stickers, feedback, surf, dream, proactive bubble, and EventBus."""
 
 import asyncio
 import inspect
@@ -29,7 +29,7 @@ from echosea.cognition.speaker import BOT_SNAPSHOT, SpeakerEngine
 from echosea.cognition.subconscious import SubconsciousStream, SubconsciousThought
 from echosea.cognition.world_sense import WorldSenseEngine
 from echosea.domain.events import EventType, UnifiedEvent
-from echosea.domain.memory import FeedbackOutcome, UtteranceFeedback, WorldContextItem
+from echosea.domain.memory import FeedbackOutcome, IdentityProfile, UtteranceFeedback, WorldContextItem
 from echosea.domain.state import AgentState, CircadianConfig, GlobalState
 from echosea.infra.adapters.qq_guard import QQGuard
 from echosea.infra.adapters.sticker_repo import MAX_STICKER_BYTES, StickerRepo
@@ -213,6 +213,10 @@ class EchoSeaRuntime:
         self._group_fold_max_chars: int = 12000
         self._sleep_unread: dict[str, list[UnifiedEvent]] = {}
         self._recent_dm_pings: dict[str, deque[datetime]] = {}
+        # Progressive auto-identity counters (daily valid msgs & two-way interactions)
+        self._unprofiled_date: str = clock.now().strftime("%Y-%m-%d")
+        self._unprofiled_daily_msgs: dict[str, int] = {}
+        self._unprofiled_two_way: dict[str, int] = {}
         self._debounce_tasks: dict[str, asyncio.Task[None]] = {}
         self._channel_locks: dict[str, asyncio.Lock] = {}
         self._bg_tasks: set[asyncio.Task[None]] = set()
@@ -293,6 +297,13 @@ class EchoSeaRuntime:
         self.last_active_at = now
         self._last_channel_activity[enriched.channel_id] = now
         await self.resolve_channel_name(enriched.channel_id, event=enriched)
+        if enriched.sender is None and enriched.event_type != EventType.FRIEND_REQUEST:
+            auto_prof = await self._maybe_auto_create_identity(enriched, now, two_way=False)
+            if auto_prof is not None:
+                enriched = await self._identity.enrich(
+                    event,
+                    display_name=str(event.raw_meta.get("display_name", "")),
+                )
         self._day_events.setdefault(enriched.channel_id, deque(maxlen=500)).append(enriched)
         self._spawn(self._persist_day_event(enriched.channel_id, enriched))
 
@@ -870,13 +881,35 @@ class EchoSeaRuntime:
                     res.dropped_by_barge_in = dropped
                     res.feedback_record = fb
 
-            if not res.sent_bubbles and not res.interrupted:
-                logger.warning(
-                    "[发言截断/空响应] 频道=%s | 意图=%s 但未产出有效气泡 | raw_tail=%r",
-                    channel_id,
-                    turn_payload["intent"],
-                    res.raw_text[-200:],
-                )
+            if not res.sent_bubbles:
+                dropped_cnt = int(getattr(res.filter_report, "dropped_bubbles", 0) or 0) if res.filter_report is not None else 0
+                if res.interrupted:
+                    cancel_reason = "barge_in(被新消息打断)"
+                    logger.info(
+                        "[发言取消] 频道=%s | 原因=%s | 规划气泡=%d | 打断丢弃=%d",
+                        channel_id,
+                        cancel_reason,
+                        len(res.planned_bubbles),
+                        len(res.dropped_by_barge_in),
+                    )
+                elif dropped_cnt > 0:
+                    cancel_reason = f"post_filter(过滤丢弃={dropped_cnt})"
+                    logger.info(
+                        "[发言取消] 频道=%s | 原因=%s | 规划气泡=%d | raw_tail=%r",
+                        channel_id,
+                        cancel_reason,
+                        len(res.planned_bubbles),
+                        res.raw_text[-120:],
+                    )
+                else:
+                    cancel_reason = "empty_model_output(模型空输出或截断)"
+                    logger.warning(
+                        "[发言取消][发言截断/空响应] 频道=%s | 原因=%s | 意图=%s | raw_tail=%r",
+                        channel_id,
+                        cancel_reason,
+                        turn_payload["intent"],
+                        res.raw_text[-200:],
+                    )
             else:
                 logger.info(
                     "[发言] 频道=%s | 语音=%s | 气泡=%s | 打断=%s",
@@ -885,6 +918,8 @@ class EchoSeaRuntime:
                     res.sent_bubbles,
                     res.interrupted,
                 )
+                if latest.sender is None:
+                    await self._maybe_auto_create_identity(latest, self._clock.now(), two_way=True)
 
             if res.sent_bubbles:
                 sent_now = self._clock.now()
@@ -1591,6 +1626,7 @@ class EchoSeaRuntime:
         self_aliases = list(getattr(self._subconscious, "_self_aliases", ["小呆呆", "呆呆"]) or [])
         persona_anchors = list(getattr(self._subconscious, "_persona_anchors", []) or [])
 
+        alias_map = await self._build_latest_alias_map()
         return format_main_context(
             now=now,
             global_state=self.state.global_state,
@@ -1608,7 +1644,121 @@ class EchoSeaRuntime:
             persona_anchors=persona_anchors,
             cross_channel_hint=cross_channel_hint,
             extra_hint=extra_hint,
+            alias_map=alias_map,
         )
+
+    async def _build_latest_alias_map(self) -> dict[str, str]:
+        alias_map: dict[str, str] = {}
+        try:
+            for prof in await self._storage.list_identities():
+                alias_map[prof.canonical_id] = prof.primary_alias
+                for bkey in prof.platform_bindings:
+                    alias_map[bkey] = prof.primary_alias
+        except Exception:
+            pass
+        return alias_map
+
+    async def refresh_identity_alias_in_history(self, profile: IdentityProfile) -> int:
+        """Immediately propagate edited primary_alias into in-memory & Redis day_events and channel names."""
+        self.refresh_identity_channel_names(profile)
+        updated_count = 0
+        binding_keys = set(profile.platform_bindings.keys())
+        for cid, dq in list(self._day_events.items()):
+            changed = False
+            new_events: list[UnifiedEvent] = []
+            for ev in dq:
+                uid = str((ev.raw_meta or {}).get("platform_user_id") or "").strip()
+                bkey = f"{ev.platform}:{uid}" if uid else ""
+                if ev.sender is not None and ev.sender.canonical_id == profile.canonical_id:
+                    new_sender = ev.sender.model_copy(
+                        update={
+                            "primary_alias": profile.primary_alias,
+                            "known_aliases": list(profile.nicknames),
+                            "intimacy": profile.intimacy,
+                            "interaction_style": profile.interaction_style,
+                        }
+                    )
+                    new_events.append(ev.model_copy(update={"sender": new_sender}))
+                    changed = True
+                    updated_count += 1
+                elif bkey and bkey in binding_keys and ev.sender is None:
+                    from echosea.domain.events import IdentitySnapshot
+
+                    snap = IdentitySnapshot(
+                        canonical_id=profile.canonical_id,
+                        display_name=str((ev.raw_meta or {}).get("display_name") or profile.primary_alias),
+                        primary_alias=profile.primary_alias,
+                        known_aliases=list(profile.nicknames),
+                        intimacy=profile.intimacy,
+                        interaction_style=profile.interaction_style,
+                    )
+                    new_events.append(ev.model_copy(update={"sender": snap}))
+                    changed = True
+                    updated_count += 1
+                else:
+                    new_events.append(ev)
+            if changed:
+                self._day_events[cid] = deque(new_events, maxlen=500)
+                await self._replace_persisted_day_events(cid, new_events)
+        return updated_count
+
+    async def _maybe_auto_create_identity(
+        self,
+        event: UnifiedEvent,
+        now: datetime,
+        *,
+        two_way: bool = False,
+    ) -> IdentityProfile | None:
+        """Progressively auto-profile an unprofiled group/DM user after >=2 two-way turns or >=5 daily valid msgs."""
+        today = now.strftime("%Y-%m-%d")
+        if today != self._unprofiled_date:
+            self._unprofiled_date = today
+            self._unprofiled_daily_msgs.clear()
+
+        uid = str((event.raw_meta or {}).get("platform_user_id") or "").strip()
+        if not uid or str(event.event_id or "").startswith("bot-"):
+            return None
+        platform = event.platform or getattr(self._gateway, "platform_name", "snowluma")
+        key = f"{platform}:{uid}"
+
+        if two_way:
+            self._unprofiled_two_way[key] = self._unprofiled_two_way.get(key, 0) + 1
+        else:
+            is_valid = len((event.text or "").strip()) >= 2 or bool(event.attachments)
+            if is_valid:
+                self._unprofiled_daily_msgs[key] = self._unprofiled_daily_msgs.get(key, 0) + 1
+
+        daily_cnt = self._unprofiled_daily_msgs.get(key, 0)
+        two_way_cnt = self._unprofiled_two_way.get(key, 0)
+        if two_way_cnt < 2 and daily_cnt < 5:
+            return None
+
+        existing = await self._storage.resolve_identity(platform, uid)
+        if existing is not None:
+            return existing
+
+        raw_name = str((event.raw_meta or {}).get("display_name") or "").strip()
+        alias = raw_name or uid
+        profile = IdentityProfile(
+            canonical_id=f"auto-{platform}-{uid}",
+            primary_alias=alias,
+            nicknames=[],
+            platform_bindings={key: alias},
+            intimacy=0.25,
+            interaction_style="群里慢慢混脸熟的群友",
+            profile_summary="",
+            updated_at=now,
+        )
+        await self._storage.upsert_identity(profile)
+        await self.refresh_identity_alias_in_history(profile)
+        trigger_reason = f"two_way={two_way_cnt}" if two_way_cnt >= 2 else f"daily_msgs={daily_cnt}"
+        logger.info(
+            "[自动建档] %s (%s) | 触发=%s | 初始亲密度=0.25",
+            profile.primary_alias,
+            profile.canonical_id,
+            trigger_reason,
+        )
+        return profile
 
     @staticmethod
     def _estimate_events_chars(events: list[UnifiedEvent]) -> int:
@@ -2190,3 +2340,4 @@ class EchoSeaRuntime:
 
         fallback_client = LiveWebSense(search_strategy=strategy or "tavily_first")
         return await fallback_client.test_search(query, limit=3, strategy_override=strategy)
+

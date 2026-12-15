@@ -35,7 +35,11 @@ def is_bot_self_event(ev: UnifiedEvent) -> bool:
     return False
 
 
-def _render_sender_label(ev: UnifiedEvent, persona_name: str = "") -> str:
+def _render_sender_label(
+    ev: UnifiedEvent,
+    persona_name: str = "",
+    alias_map: dict[str, str] | None = None,
+) -> str:
     if is_bot_self_event(ev):
         self_name = (
             persona_name.strip()
@@ -44,7 +48,15 @@ def _render_sender_label(ev: UnifiedEvent, persona_name: str = "") -> str:
         )
         return f"我({self_name})"
     if ev.sender is not None:
+        if alias_map and ev.sender.canonical_id in alias_map:
+            return alias_map[ev.sender.canonical_id]
         return ev.sender.primary_alias
+    if alias_map:
+        uid = str((ev.raw_meta or {}).get("platform_user_id") or "").strip()
+        if uid:
+            binding_key = f"{ev.platform}:{uid}"
+            if binding_key in alias_map:
+                return alias_map[binding_key]
     unprofiled = _resolve_unprofiled_name(ev)
     return unprofiled if unprofiled else "系统"
 
@@ -147,6 +159,7 @@ def format_subconscious_context(
     self_aliases: list[str] | None = None,
     persona_anchors: list[str] | None = None,
     cross_channel_hint: str = "",
+    alias_map: dict[str, str] | None = None,
 ) -> str:
     """Build explicit sectioned prompt input with source-tagged unified memories and self-alias awareness."""
     latest = latest_events[-1]
@@ -254,7 +267,7 @@ def format_subconscious_context(
 
     hist_lines: list[str] = []
     for ev in recent_history[-20:]:
-        who = _render_sender_label(ev, persona_name=persona_name)
+        who = _render_sender_label(ev, persona_name=persona_name, alias_map=alias_map)
         gap_min = max(0, int((now - ev.timestamp).total_seconds() // 60))
         quote_hint = f" (回复 {ev.quoted.sender_label}: {ev.quoted.text[:24]})" if ev.quoted else ""
         rendered_text = _render_event_content(ev)
@@ -284,6 +297,7 @@ def format_main_context(
     persona_anchors: list[str] | None = None,
     cross_channel_hint: str = "",
     extra_hint: str = "",
+    alias_map: dict[str, str] | None = None,
 ) -> str:
     """Build KV-prefix-cache-friendly cumulative intra-day context for the main speaker brain.
 
@@ -330,7 +344,7 @@ def format_main_context(
     stream_events = day_events if day_events else latest_events
     stream_lines: list[str] = []
     for ev in stream_events:
-        who = _render_sender_label(ev, persona_name=persona_name)
+        who = _render_sender_label(ev, persona_name=persona_name, alias_map=alias_map)
         quote_hint = f" (回复 {ev.quoted.sender_label}: {ev.quoted.text[:24]})" if ev.quoted else ""
         rendered_text = _render_event_content(ev)
         stream_lines.append(
