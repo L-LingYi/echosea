@@ -309,7 +309,18 @@ class SpeakerEngine:
         raw_bubbles, meme_ids = parse_plain_text_bubbles(
             resp.text, resp.parsed_json, max_bubbles=1 if voice_mode_active else 3
         )
-        report = enforce_bubble_constraints(raw_bubbles, constraints)
+        inbound_texts = [
+            e.text
+            for e in (*batch.recent_history, *batch.events)
+            if e.text and not str(e.event_id or '').startswith('bot-')
+        ]
+        self_labels = [f'我({self._persona_name})', self._persona_name, *self._self_aliases]
+        report = enforce_bubble_constraints(
+            raw_bubbles,
+            constraints,
+            inbound_texts=inbound_texts,
+            self_labels=self_labels,
+        )
         planned = list(report.bubbles[:1] if voice_mode_active else report.bubbles)
 
         if defer_send:
