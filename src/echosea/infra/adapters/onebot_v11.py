@@ -213,7 +213,12 @@ class OneBotV11Adapter:
         reply_id = str(bubble.reply_to_event_id or "").strip()
         if reply_id and self._capabilities.can_quote and re.fullmatch(r"-?[1-9]\d*", reply_id):
             segments.append({"type": "reply", "data": {"id": reply_id}})
-        segments.append({"type": "text", "data": {"text": bubble.text}})
+        mention_uid = str(getattr(bubble, "mention_user_id", "") or "").strip()
+        if mention_uid and kind == "group" and mention_uid.isdigit():
+            segments.append({"type": "at", "data": {"qq": mention_uid}})
+            segments.append({"type": "text", "data": {"text": f" {bubble.text}"}})
+        else:
+            segments.append({"type": "text", "data": {"text": bubble.text}})
 
         action = "send_private_msg" if kind == "dm" else "send_group_msg"
         key = "user_id" if kind == "dm" else "group_id"

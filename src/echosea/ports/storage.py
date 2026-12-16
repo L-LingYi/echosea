@@ -5,6 +5,8 @@ from typing import Protocol
 
 from echosea.domain.memory import (
     CorePersonaProposal,
+    DailyMoodNote,
+    ScheduledCommitment,
     DynamicMeme,
     EpisodicMemory,
     IdentityProfile,
@@ -104,3 +106,24 @@ class StoragePort(Protocol):
     async def load_state(self) -> AgentState | None: ...
 
     async def save_state(self, state: AgentState) -> None: ...
+
+    # --- Personal Single-Shot Commitments ---
+    async def add_commitment(self, commitment: ScheduledCommitment) -> bool: ...
+
+    async def list_commitments(
+        self, *, channel_id: str | None = None, status: str | None = None
+    ) -> list[ScheduledCommitment]: ...
+
+    async def update_commitment(
+        self,
+        commitment_id: str,
+        *,
+        status: str,
+        run_count: int | None = None,
+        executed_at: datetime | None = None,
+    ) -> ScheduledCommitment | None: ...
+
+    # --- Dreamer Bedtime Mood Notes ---
+    async def upsert_daily_mood_note(self, note: DailyMoodNote) -> None: ...
+
+    async def get_latest_daily_mood_note(self) -> DailyMoodNote | None: ...

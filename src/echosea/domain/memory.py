@@ -149,3 +149,31 @@ class CorePersonaProposal(BaseModel):
     source_excerpt: str = ""
     status: Literal["pending", "approved", "rejected", "evicted"] = "pending"
     created_at: datetime
+
+
+class ScheduledCommitment(BaseModel):
+    """Single-shot acquaintance favor or light mischief commitment (hard-capped at max_runs=1)."""
+
+    id: str
+    channel_id: str
+    channel_type: str = "group"
+    instigator_id: str = ""
+    instigator_alias: str = ""
+    target_user_id: str = ""
+    target_alias: str = ""
+    action_summary: str
+    due_at: datetime
+    max_runs: int = 1
+    run_count: int = 0
+    status: Literal["pending", "done", "cancelled", "expired"] = "pending"
+    created_at: datetime
+    executed_at: datetime | None = None
+
+
+class DailyMoodNote(BaseModel):
+    """Short first-person bedtime reflection produced by Dreamer for next-day continuity."""
+
+    note_date: str
+    note_text: str
+    mood_tag: str = ""
+    created_at: datetime

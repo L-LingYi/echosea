@@ -12,6 +12,8 @@ from typing import Any
 from echosea.domain.memory import (
     MAX_CORE_PROPOSALS_PENDING,
     CorePersonaProposal,
+    DailyMoodNote,
+    ScheduledCommitment,
     DynamicMeme,
     EpisodicMemory,
     FeedbackOutcome,
@@ -913,3 +915,159 @@ class PostgresStorage:
                 "DELETE FROM sticker_library WHERE sticker_id = %s",
                 (sticker_id,),
             )
+
+    # --- Personal Single-Shot Commitments ---
+    async def add_commitment(self, commitment: ScheduledCommitment) -> bool:
+        async with self._pool.connection() as conn:
+            cur = await conn.execute(
+                "SELECT COUNT(*) FROM scheduled_commitments WHERE channel_id = %s AND status = 'pending'",
+                (commitment.channel_id,),
+            )
+            row = await cur.fetchone()
+            if row and int(row[0]) >= 2:
+                return False
+            await conn.execute(
+                """
+                INSERT INTO scheduled_commitments (
+                    id, channel_id, channel_type, instigator_id, instigator_alias,
+                    target_user_id, target_alias, action_summary, due_at,
+                    max_runs, run_count, status, created_at, executed_at
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, 1, 0, 'pending', %s, NULL)
+                """,
+                (
+                    commitment.id,
+                    commitment.channel_id,
+                    commitment.channel_type,
+                    commitment.instigator_id,
+                    commitment.instigator_alias,
+                    commitment.target_user_id,
+                    commitment.target_alias,
+                    sanitize_credentials(commitment.action_summary),
+                    commitment.due_at,
+                    commitment.created_at,
+                ),
+            )
+        return True
+
+    async def list_commitments(
+        self, *, channel_id: str | None = None, status: str | None = None
+    ) -> list[ScheduledCommitment]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if channel_id is not None:
+            clauses.append("channel_id = %s")
+            params.append(channel_id)
+        if status is not None:
+            clauses.append("status = %s")
+            params.append(status)
+        where_sql = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        sql = (
+            "SELECT id, channel_id, channel_type, instigator_id, instigator_alias, "
+            "target_user_id, target_alias, action_summary, due_at, max_runs, "
+            "run_count, status, created_at, executed_at "
+            f"FROM scheduled_commitments{where_sql} ORDER BY due_at ASC"
+        )
+        async with self._pool.connection() as conn:
+            cur = await conn.execute(sql, tuple(params))
+            rows = await cur.fetchall()
+        return [
+            ScheduledCommitment(
+                id=r[0],
+                channel_id=r[1],
+                channel_type=r[2],
+                instigator_id=r[3] or "",
+                instigator_alias=r[4] or "",
+                target_user_id=r[5] or "",
+                target_alias=r[6] or "",
+                action_summary=r[7],
+                due_at=r[8],
+                max_runs=int(r[9]),
+                run_count=int(r[10]),
+                status=r[11],
+                created_at=r[12],
+                executed_at=r[13],
+            )
+            for r in rows
+        ]
+
+    async def update_commitment(
+        self,
+        commitment_id: str,
+        *,
+        status: str,
+        run_count: int | None = None,
+        executed_at: datetime | None = None,
+    ) -> ScheduledCommitment | None:
+        async with self._pool.connection() as conn:
+            await conn.execute(
+                """
+                UPDATE scheduled_commitments
+                SET status = %s,
+                    run_count = COALESCE(%s, run_count),
+                    executed_at = COALESCE(%s, executed_at)
+                WHERE id = %s
+                """,
+                (status, run_count, executed_at, commitment_id),
+            )
+            cur = await conn.execute(
+                "SELECT id, channel_id, channel_type, instigator_id, instigator_alias, "
+                "target_user_id, target_alias, action_summary, due_at, max_runs, "
+                "run_count, status, created_at, executed_at "
+                "FROM scheduled_commitments WHERE id = %s",
+                (commitment_id,),
+            )
+            r = await cur.fetchone()
+        if r is None:
+            return None
+        return ScheduledCommitment(
+            id=r[0],
+            channel_id=r[1],
+            channel_type=r[2],
+            instigator_id=r[3] or "",
+            instigator_alias=r[4] or "",
+            target_user_id=r[5] or "",
+            target_alias=r[6] or "",
+            action_summary=r[7],
+            due_at=r[8],
+            max_runs=int(r[9]),
+            run_count=int(r[10]),
+            status=r[11],
+            created_at=r[12],
+            executed_at=r[13],
+        )
+
+    # --- Dreamer Bedtime Mood Notes ---
+    async def upsert_daily_mood_note(self, note: DailyMoodNote) -> None:
+        async with self._pool.connection() as conn:
+            await conn.execute(
+                """
+                INSERT INTO daily_mood_notes (note_date, note_text, mood_tag, created_at)
+                VALUES (%s, %s, %s, %s)
+                ON CONFLICT (note_date) DO UPDATE SET
+                    note_text = EXCLUDED.note_text,
+                    mood_tag = EXCLUDED.mood_tag,
+                    created_at = EXCLUDED.created_at
+                """,
+                (
+                    note.note_date,
+                    sanitize_credentials(note.note_text),
+                    note.mood_tag,
+                    note.created_at,
+                ),
+            )
+
+    async def get_latest_daily_mood_note(self) -> DailyMoodNote | None:
+        async with self._pool.connection() as conn:
+            cur = await conn.execute(
+                "SELECT note_date, note_text, mood_tag, created_at "
+                "FROM daily_mood_notes ORDER BY created_at DESC LIMIT 1"
+            )
+            r = await cur.fetchone()
+        if r is None:
+            return None
+        return DailyMoodNote(
+            note_date=r[0],
+            note_text=r[1],
+            mood_tag=r[2] or "",
+            created_at=r[3],
+        )

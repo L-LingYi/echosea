@@ -24,6 +24,7 @@ class OutgoingBubble(BaseModel):
     channel_id: str
     text: str
     reply_to_event_id: str | None = None
+    mention_user_id: str | None = None
     is_filler: bool = False
     is_fallback: bool = False
 

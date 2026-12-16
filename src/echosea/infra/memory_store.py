@@ -6,6 +6,8 @@ from typing import Literal, cast
 from echosea.domain.memory import (
     MAX_CORE_PROPOSALS_PENDING,
     CorePersonaProposal,
+    DailyMoodNote,
+    ScheduledCommitment,
     DynamicMeme,
     EpisodicMemory,
     FeedbackOutcome,
@@ -29,6 +31,8 @@ class InMemoryStorage:
         self._thoughts: dict[str, LingeringThought] = {}
         self._world_items: dict[str, WorldContextItem] = {}
         self._proposals: list[CorePersonaProposal] = []
+        self._commitments: list[ScheduledCommitment] = []
+        self._daily_mood_notes: dict[str, DailyMoodNote] = {}
         self._state: AgentState | None = None
 
     # --- Identity Graph ---
@@ -241,3 +245,53 @@ class InMemoryStorage:
 
     async def save_state(self, state: AgentState) -> None:
         self._state = state
+
+    # --- Personal Single-Shot Commitments ---
+    async def add_commitment(self, commitment: ScheduledCommitment) -> bool:
+        pending_in_ch = [
+            c for c in self._commitments
+            if c.channel_id == commitment.channel_id and c.status == "pending"
+        ]
+        if len(pending_in_ch) >= 2:
+            return False
+        enforced = commitment.model_copy(update={"max_runs": 1, "run_count": 0, "status": "pending"})
+        self._commitments.append(enforced)
+        return True
+
+    async def list_commitments(
+        self, *, channel_id: str | None = None, status: str | None = None
+    ) -> list[ScheduledCommitment]:
+        items = [
+            c for c in self._commitments
+            if (channel_id is None or c.channel_id == channel_id)
+            and (status is None or c.status == status)
+        ]
+        items.sort(key=lambda c: c.due_at)
+        return items
+
+    async def update_commitment(
+        self,
+        commitment_id: str,
+        *,
+        status: str,
+        run_count: int | None = None,
+        executed_at: datetime | None = None,
+    ) -> ScheduledCommitment | None:
+        for c in self._commitments:
+            if c.id == commitment_id:
+                c.status = cast(Literal["pending", "done", "cancelled", "expired"], status)
+                if run_count is not None:
+                    c.run_count = int(run_count)
+                if executed_at is not None:
+                    c.executed_at = executed_at
+                return c
+        return None
+
+    # --- Dreamer Bedtime Mood Notes ---
+    async def upsert_daily_mood_note(self, note: DailyMoodNote) -> None:
+        self._daily_mood_notes[note.note_date] = note
+
+    async def get_latest_daily_mood_note(self) -> DailyMoodNote | None:
+        if not self._daily_mood_notes:
+            return None
+        return max(self._daily_mood_notes.values(), key=lambda n: n.created_at)
