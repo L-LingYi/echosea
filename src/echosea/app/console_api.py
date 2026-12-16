@@ -219,12 +219,27 @@ def create_console_app(
             profile.primary_alias = str(body["primary_alias"]).strip()
         if "nicknames" in body and isinstance(body["nicknames"], list):
             profile.nicknames = [str(n).strip() for n in body["nicknames"] if str(n).strip()]
-        if "intimacy" in body:
+        other_fields_edited = any(
+            k in body for k in ("primary_alias", "nicknames", "interaction_style", "profile_summary")
+        )
+        if "intimacy" in body and body["intimacy"] is not None:
             try:
-                val = float(body["intimacy"])
-                profile.intimacy = max(0.0, min(1.0, val))
+                val = max(0.0, min(1.0, float(body["intimacy"])))
             except (TypeError, ValueError):
                 return JSONResponse({"error": "invalid_intimacy"}, status_code=400)
+            if (
+                val <= 0.001
+                and profile.intimacy >= 0.5
+                and other_fields_edited
+                and not bool(body.get("confirm_zero_intimacy", False))
+            ):
+                logger.warning(
+                    "[档案更新保护] 疑似误触归零好感度，已保留原值 | canonical_id=%s | old=%.2f",
+                    canonical_id,
+                    profile.intimacy,
+                )
+            else:
+                profile.intimacy = val
         if "interaction_style" in body:
             profile.interaction_style = str(body["interaction_style"]).strip()
         if "profile_summary" in body:

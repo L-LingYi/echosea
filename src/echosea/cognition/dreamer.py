@@ -96,8 +96,31 @@ def passes_proposal_red_lines(
     return True, "ok"
 
 
+_PROPOSAL_PUNCT_RE = re.compile(r"[\s，。！？、；：:,.!?()（）「」『』“”"'—\-]+")
+
+
 def _norm_proposal_text(text: str) -> str:
-    return re.sub(r"\s+", "", text).strip().lower()
+    return _PROPOSAL_PUNCT_RE.sub("", text).strip().lower()
+
+
+def _is_near_duplicate_proposal(a: str, b: str) -> bool:
+    na = _norm_proposal_text(a)
+    nb = _norm_proposal_text(b)
+    if not na or not nb:
+        return False
+    if na == nb:
+        return True
+    shorter, longer = (na, nb) if len(na) <= len(nb) else (nb, na)
+    if len(shorter) >= 8 and shorter in longer:
+        return True
+    if len(shorter) < 4:
+        return False
+    bg_a = {na[i : i + 2] for i in range(len(na) - 1)}
+    bg_b = {nb[i : i + 2] for i in range(len(nb) - 1)}
+    if not bg_a or not bg_b:
+        return False
+    jaccard = len(bg_a & bg_b) / float(len(bg_a | bg_b))
+    return jaccard >= 0.55
 
 
 @dataclass
@@ -174,16 +197,18 @@ class DreamConsolidator:
         if not approved:
             return []
         ordered = sorted(approved, key=lambda p: p.created_at, reverse=True)
-        seen: set[str] = set()
         kept: list[CorePersonaProposal] = []
         evicted_ids: list[str] = []
         for prop in ordered:
             key = _norm_proposal_text(prop.proposed_change)
-            if not key or key in seen or len(kept) >= self._max_dynamic_anchors:
+            is_dup = (not key) or any(
+                _is_near_duplicate_proposal(prop.proposed_change, existing.proposed_change)
+                for existing in kept
+            )
+            if is_dup or len(kept) >= self._max_dynamic_anchors:
                 await self._storage.update_proposal(prop.proposal_id, status="evicted")
                 evicted_ids.append(prop.proposal_id)
                 continue
-            seen.add(key)
             kept.append(prop)
         return evicted_ids
 
@@ -454,8 +479,10 @@ class DreamConsolidator:
             change_text = str(raw_prop["proposed_change"]).strip()
             rationale_text = str(raw_prop.get("rationale", "")).strip()
             existing_approved = await self._storage.list_proposals(status="approved")
-            norm_new = _norm_proposal_text(change_text)
-            is_dup = any(_norm_proposal_text(p.proposed_change) == norm_new for p in existing_approved)
+            is_dup = any(
+                _is_near_duplicate_proposal(p.proposed_change, change_text)
+                for p in existing_approved
+            )
             if not is_dup:
                 prop_status = "pending"
                 if self._auto_approve_proposals:
