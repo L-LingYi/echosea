@@ -254,7 +254,10 @@ class InMemoryStorage:
         ]
         if len(pending_in_ch) >= 2:
             return False
-        enforced = commitment.model_copy(update={"max_runs": 1, "run_count": 0, "status": "pending"})
+        default_max = 0 if commitment.recurrence == "daily" else max(1, int(commitment.max_runs))
+        enforced = commitment.model_copy(
+            update={"max_runs": default_max, "run_count": 0, "ignored_streak": 0, "status": "pending"}
+        )
         self._commitments.append(enforced)
         return True
 
@@ -276,6 +279,8 @@ class InMemoryStorage:
         status: str,
         run_count: int | None = None,
         executed_at: datetime | None = None,
+        due_at: datetime | None = None,
+        ignored_streak: int | None = None,
     ) -> ScheduledCommitment | None:
         for c in self._commitments:
             if c.id == commitment_id:
@@ -284,6 +289,10 @@ class InMemoryStorage:
                     c.run_count = int(run_count)
                 if executed_at is not None:
                     c.executed_at = executed_at
+                if due_at is not None:
+                    c.due_at = due_at
+                if ignored_streak is not None:
+                    c.ignored_streak = int(ignored_streak)
                 return c
         return None
 

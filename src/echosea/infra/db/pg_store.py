@@ -916,8 +916,10 @@ class PostgresStorage:
                 (sticker_id,),
             )
 
-    # --- Personal Single-Shot Commitments ---
+    # --- Personal Commitments (Once & Daily) ---
     async def add_commitment(self, commitment: ScheduledCommitment) -> bool:
+        recurrence = "daily" if commitment.recurrence == "daily" else "once"
+        max_runs = 0 if recurrence == "daily" else max(1, int(commitment.max_runs))
         async with self._pool.connection() as conn:
             cur = await conn.execute(
                 "SELECT COUNT(*) FROM scheduled_commitments WHERE channel_id = %s AND status = 'pending'",
@@ -931,8 +933,9 @@ class PostgresStorage:
                 INSERT INTO scheduled_commitments (
                     id, channel_id, channel_type, instigator_id, instigator_alias,
                     target_user_id, target_alias, action_summary, due_at,
-                    max_runs, run_count, status, created_at, executed_at
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, 1, 0, 'pending', %s, NULL)
+                    recurrence, max_runs, run_count, ignored_streak,
+                    status, created_at, executed_at
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 0, 0, 'pending', %s, NULL)
                 """,
                 (
                     commitment.id,
@@ -944,6 +947,8 @@ class PostgresStorage:
                     commitment.target_alias,
                     sanitize_credentials(commitment.action_summary),
                     commitment.due_at,
+                    recurrence,
+                    max_runs,
                     commitment.created_at,
                 ),
             )
@@ -963,8 +968,8 @@ class PostgresStorage:
         where_sql = (" WHERE " + " AND ".join(clauses)) if clauses else ""
         sql = (
             "SELECT id, channel_id, channel_type, instigator_id, instigator_alias, "
-            "target_user_id, target_alias, action_summary, due_at, max_runs, "
-            "run_count, status, created_at, executed_at "
+            "target_user_id, target_alias, action_summary, due_at, recurrence, "
+            "max_runs, run_count, ignored_streak, status, created_at, executed_at "
             f"FROM scheduled_commitments{where_sql} ORDER BY due_at ASC"
         )
         async with self._pool.connection() as conn:
@@ -981,11 +986,13 @@ class PostgresStorage:
                 target_alias=r[6] or "",
                 action_summary=r[7],
                 due_at=r[8],
-                max_runs=int(r[9]),
-                run_count=int(r[10]),
-                status=r[11],
-                created_at=r[12],
-                executed_at=r[13],
+                recurrence="daily" if r[9] == "daily" else "once",
+                max_runs=int(r[10]),
+                run_count=int(r[11]),
+                ignored_streak=int(r[12] or 0),
+                status=r[13],
+                created_at=r[14],
+                executed_at=r[15],
             )
             for r in rows
         ]
@@ -997,6 +1004,8 @@ class PostgresStorage:
         status: str,
         run_count: int | None = None,
         executed_at: datetime | None = None,
+        due_at: datetime | None = None,
+        ignored_streak: int | None = None,
     ) -> ScheduledCommitment | None:
         async with self._pool.connection() as conn:
             await conn.execute(
@@ -1004,15 +1013,17 @@ class PostgresStorage:
                 UPDATE scheduled_commitments
                 SET status = %s,
                     run_count = COALESCE(%s, run_count),
-                    executed_at = COALESCE(%s, executed_at)
+                    executed_at = COALESCE(%s, executed_at),
+                    due_at = COALESCE(%s, due_at),
+                    ignored_streak = COALESCE(%s, ignored_streak)
                 WHERE id = %s
                 """,
-                (status, run_count, executed_at, commitment_id),
+                (status, run_count, executed_at, due_at, ignored_streak, commitment_id),
             )
             cur = await conn.execute(
                 "SELECT id, channel_id, channel_type, instigator_id, instigator_alias, "
-                "target_user_id, target_alias, action_summary, due_at, max_runs, "
-                "run_count, status, created_at, executed_at "
+                "target_user_id, target_alias, action_summary, due_at, recurrence, "
+                "max_runs, run_count, ignored_streak, status, created_at, executed_at "
                 "FROM scheduled_commitments WHERE id = %s",
                 (commitment_id,),
             )
@@ -1029,11 +1040,13 @@ class PostgresStorage:
             target_alias=r[6] or "",
             action_summary=r[7],
             due_at=r[8],
-            max_runs=int(r[9]),
-            run_count=int(r[10]),
-            status=r[11],
-            created_at=r[12],
-            executed_at=r[13],
+            recurrence="daily" if r[9] == "daily" else "once",
+            max_runs=int(r[10]),
+            run_count=int(r[11]),
+            ignored_streak=int(r[12] or 0),
+            status=r[13],
+            created_at=r[14],
+            executed_at=r[15],
         )
 
     # --- Dreamer Bedtime Mood Notes ---

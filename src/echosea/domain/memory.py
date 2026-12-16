@@ -152,7 +152,7 @@ class CorePersonaProposal(BaseModel):
 
 
 class ScheduledCommitment(BaseModel):
-    """Single-shot acquaintance favor or light mischief commitment (hard-capped at max_runs=1)."""
+    """Semantic-driven personal commitment (once or daily, circadian-safe)."""
 
     id: str
     channel_id: str
@@ -163,8 +163,10 @@ class ScheduledCommitment(BaseModel):
     target_alias: str = ""
     action_summary: str
     due_at: datetime
+    recurrence: Literal["once", "daily"] = "once"
     max_runs: int = 1
     run_count: int = 0
+    ignored_streak: int = 0
     status: Literal["pending", "done", "cancelled", "expired"] = "pending"
     created_at: datetime
     executed_at: datetime | None = None

@@ -121,6 +121,8 @@ class StoragePort(Protocol):
         status: str,
         run_count: int | None = None,
         executed_at: datetime | None = None,
+        due_at: datetime | None = None,
+        ignored_streak: int | None = None,
     ) -> ScheduledCommitment | None: ...
 
     # --- Dreamer Bedtime Mood Notes ---
