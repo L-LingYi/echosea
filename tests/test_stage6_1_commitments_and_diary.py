@@ -1,4 +1,4 @@
-"""Stage 6.1 tests: personal commitments & light mischief, bedtime_note continuity, and KV invariance."""
+"""Stage 6.1 tests (updated for Stage 6.2 semantic commitments): bedtime_note, KV invariance, and circadian execution."""
 
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -8,15 +8,15 @@ import pytest
 from echosea.cognition.commitments import (
     execute_due_commitments,
     maybe_extract_and_save_commitment,
-    should_inspect_for_commitment,
 )
 from echosea.cognition.context_formatter import format_main_context
 from echosea.cognition.dreamer import DreamConsolidator
 from echosea.cognition.prompt_loader import PromptLoader
 from echosea.domain.events import EventType, IdentitySnapshot, UnifiedEvent
-from echosea.domain.memory import DailyMoodNote, IdentityProfile, ScheduledCommitment
+from echosea.domain.memory import IdentityProfile, ScheduledCommitment
 from echosea.domain.state import AgentState, GlobalState
 from echosea.infra.adapters.onebot_v11 import OneBotV11Adapter
+from echosea.infra.adapters.qq_guard import QQGuard
 from echosea.infra.memory_store import InMemoryStorage
 from echosea.ports.clock import VirtualClock
 from echosea.ports.gateway import OutgoingBubble
@@ -89,45 +89,61 @@ async def test_commitment_blocks_stranger_and_refusal_and_enforces_caps() -> Non
         )
     )
 
-    router = _StubRouter(
-        {
-            BrainChannel.SUBCONSCIOUS: LLMResponse(
-                text='{"agreed": true, "action_summary": "明早醒了@老王喊吃早饭", "target_alias": "老王", "due_at_iso": "2026-12-17T07:05:00+08:00"}',
-                parsed_json={
-                    "agreed": True,
-                    "action_summary": "明早醒了@老王喊吃早饭",
-                    "target_alias": "老王",
-                    "due_at_iso": "2026-12-17T07:05:00+08:00",
-                },
-                model_used="stub",
-            )
-        }
+    agree_resp = LLMResponse(
+        text="{}",
+        parsed_json={
+            "agreed": True,
+            "in_capability": True,
+            "is_future_commitment": True,
+            "recurrence": "once",
+            "action_summary": "明早醒了@老王喊吃早饭",
+            "target_alias": "老王",
+            "due_at_iso": "2026-12-17T07:05:00+08:00",
+        },
+        model_used="stub",
     )
+    refuse_resp = LLMResponse(
+        text="{}",
+        parsed_json={
+            "agreed": False,
+            "in_capability": True,
+            "is_future_commitment": True,
+            "recurrence": "once",
+            "action_summary": "",
+            "target_alias": "",
+            "due_at_iso": "",
+        },
+        model_used="stub",
+    )
+
+    router = _StubRouter([refuse_resp, agree_resp, agree_resp, agree_resp])
 
     # 1. Stranger / low intimacy (< 0.70) blocked before LLM
     stranger_ev = _make_event(text="明早醒了帮我@老王喊吃早饭", now=now, intimacy=0.35, canonical_id="u-stranger", alias="路人甲")
     res = await maybe_extract_and_save_commitment(
-        router=router, storage=storage, clock=clock, event=stranger_ev, bot_bubbles=["行吧帮你喊一声"]
+        router=router,
+        storage=storage,
+        clock=clock,
+        event=stranger_ev,
+        bot_bubbles=["行吧帮你喊一声"],
+        commitment_candidate=True,
     )
     assert res is None
     assert len(router.calls) == 0
 
-    # 2. High-intimacy acquaintance, but 小呆呆 refused -> blocked
+    # 2. High-intimacy acquaintance, but 小呆呆 refused -> semantic extractor returns agreed=False -> not saved
     friend_ev = _make_event(text="每天早上七点帮我@老王喊吃早饭", now=now, intimacy=0.85)
-    assert not should_inspect_for_commitment(
-        friend_ev.text, ["我才不当闹钟工具人，你自己定个闹钟去"], intimacy=0.85
-    )
     res_refused = await maybe_extract_and_save_commitment(
         router=router,
         storage=storage,
         clock=clock,
         event=friend_ev,
         bot_bubbles=["我才不当闹钟工具人，你自己定个闹钟去"],
+        commitment_candidate=True,
     )
     assert res_refused is None
-    assert len(router.calls) == 0
 
-    # 3. High-intimacy acquaintance coaxes & 小呆呆 agrees -> saved with max_runs=1 & target_user_id resolved
+    # 3. High-intimacy acquaintance coaxes & 小呆呆 agrees -> saved with recurrence=once & target_user_id resolved
     coax_ev = _make_event(text="呆呆拜托啦，就明天早上一次，醒了帮我@老王喊他吃早饭嘛", now=now, intimacy=0.85)
     cm1 = await maybe_extract_and_save_commitment(
         router=router,
@@ -135,8 +151,10 @@ async def test_commitment_blocks_stranger_and_refusal_and_enforces_caps() -> Non
         clock=clock,
         event=coax_ev,
         bot_bubbles=["行吧看你这么求我，就这一次啊，明早醒了顺手帮你喊他"],
+        commitment_candidate=True,
     )
     assert cm1 is not None
+    assert cm1.recurrence == "once"
     assert cm1.max_runs == 1
     assert cm1.run_count == 0
     assert cm1.status == "pending"
@@ -146,11 +164,21 @@ async def test_commitment_blocks_stranger_and_refusal_and_enforces_caps() -> Non
 
     # 4. Max 2 pending per channel cap
     cm2 = await maybe_extract_and_save_commitment(
-        router=router, storage=storage, clock=clock, event=coax_ev, bot_bubbles=["好吧记下了，就这一次"]
+        router=router,
+        storage=storage,
+        clock=clock,
+        event=coax_ev,
+        bot_bubbles=["好吧记下了，就这一次"],
+        commitment_candidate=True,
     )
     assert cm2 is not None
     cm3 = await maybe_extract_and_save_commitment(
-        router=router, storage=storage, clock=clock, event=coax_ev, bot_bubbles=["行吧再答应你一次"]
+        router=router,
+        storage=storage,
+        clock=clock,
+        event=coax_ev,
+        bot_bubbles=["行吧再答应你一次"],
+        commitment_candidate=True,
     )
     assert cm3 is None
     assert len(await storage.list_commitments(channel_id="group:10001", status="pending")) == 2
@@ -165,7 +193,6 @@ async def test_commitment_obeys_sleep_executes_after_wake_and_expires_after_6h()
     prompts = PromptLoader(PROMPTS_DIR)
     state = AgentState(global_state=GlobalState(last_updated_at=base, sleep_state="sleeping"))
 
-    # One due at 06:20, one stale due > 6h ago (00:00)
     cm_due = ScheduledCommitment(
         id="cm-due",
         channel_id="group:10001",
@@ -202,7 +229,6 @@ async def test_commitment_obeys_sleep_executes_after_wake_and_expires_after_6h()
         }
     )
 
-    # While sleeping: stale expires, due commitment is NOT executed
     res_sleep = await execute_due_commitments(
         router=router, storage=storage, gateway=gateway, clock=clock, prompts=prompts, state=state
     )
@@ -210,7 +236,6 @@ async def test_commitment_obeys_sleep_executes_after_wake_and_expires_after_6h()
     assert len(gateway.sent) == 0
     assert len(router.calls) == 0
 
-    # Natural wake at 07:05, checked at 07:06 (< 120s delay) -> waits
     woke_at = datetime(2026, 12, 17, 7, 5, tzinfo=TZ_SH)
     state.global_state.sleep_state = "awake"
     clock.set(datetime(2026, 12, 17, 7, 6, tzinfo=TZ_SH))
@@ -227,7 +252,6 @@ async def test_commitment_obeys_sleep_executes_after_wake_and_expires_after_6h()
     assert res_wait == []
     assert len(gateway.sent) == 0
 
-    # At 07:10 (> 120s delay) -> executes once with @mention and marks done
     clock.set(datetime(2026, 12, 17, 7, 10, tzinfo=TZ_SH))
     res_done = await execute_due_commitments(
         router=router,
@@ -252,7 +276,6 @@ async def test_commitment_obeys_sleep_executes_after_wake_and_expires_after_6h()
 
 @pytest.mark.asyncio
 async def test_onebot_send_bubble_emits_at_segment() -> None:
-    from echosea.infra.adapters.qq_guard import QQGuard
     sent_payloads: list[dict] = []
 
     async def _rpc(action: str, params: dict) -> dict:
@@ -318,7 +341,6 @@ async def test_dreamer_bedtime_note_and_kv_prefix_invariance() -> None:
     assert loaded is not None
     assert loaded.note_text == report.bedtime_note_saved.note_text
 
-    # KV Prefix Cache byte-invariance check
     morning = datetime(2026, 12, 17, 7, 30, tzinfo=TZ_SH)
     state = AgentState(global_state=GlobalState(last_updated_at=morning))
     ch_state = state.get_channel("group:10001", morning)
