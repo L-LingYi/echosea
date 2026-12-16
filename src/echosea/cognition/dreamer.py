@@ -96,7 +96,7 @@ def passes_proposal_red_lines(
     return True, "ok"
 
 
-_PROPOSAL_PUNCT_RE = re.compile(r"[\s，。！？、；：:,.!?()（）「」『』“”"'—\-]+")
+_PROPOSAL_PUNCT_RE = re.compile(r"[\s，。！？、；：:,.!?()（）「」『』“”\'—\-]+")
 
 
 def _norm_proposal_text(text: str) -> str:

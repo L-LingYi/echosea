@@ -131,12 +131,22 @@ async def test_dreamer_auto_approve_caps_at_8_and_holds_red_line():
     storage = InMemoryStorage()
     prompts = PromptLoader(Path("config/prompts"))
 
-    # Pre-seed 8 approved proposals
-    for i in range(8):
+    # Pre-seed 8 distinct approved proposals
+    distinct_seeds = [
+        "聊美食宵夜时喜欢顺嘴问一句加不加辣",
+        "听到熬夜写代码会先吐槽两句再催早点睡",
+        "周末下午通常犯懒不想展开长篇讨论",
+        "遇到冷笑话优先丢个无语表情包敷衍",
+        "熟人分享猫狗照片时语气会明显软下来",
+        "讨论电影剧情绝不剧透结局细节",
+        "听歌话题容易联想到以前单曲循环的老歌",
+        "下雨天聊天会自然带点慵懒发呆的节奏",
+    ]
+    for i, text in enumerate(distinct_seeds):
         await storage.add_core_proposal(
             CorePersonaProposal(
                 proposal_id=f"cp-old-{i}",
-                proposed_change=f"已有成长锚点第{i}条偏好",
+                proposed_change=text,
                 rationale="seed",
                 status="approved",
                 created_at=now - timedelta(days=8 - i),
