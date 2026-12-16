@@ -159,6 +159,10 @@ class EchoSeaRuntime:
         self._identity = identity_resolver
         self._buffer = sensory_buffer
         self._subconscious = subconscious
+        self._base_persona_anchors: list[str] = [
+            a for a in (getattr(subconscious, '_persona_anchors', []) or [])
+            if not str(a).startswith('[成长]')
+        ]
         self._speaker = speaker
         self._feedback = feedback_observer
         self._world_sense = world_sense
@@ -246,6 +250,32 @@ class EchoSeaRuntime:
         task.add_done_callback(self._bg_tasks.discard)
         return task
 
+    async def sync_dynamic_anchors(self, *, max_dynamic: int = 8) -> list[str]:
+        """Merge base persona anchors with up to max_dynamic approved growth proposals."""
+        try:
+            approved = await self._storage.list_proposals(status="approved")
+        except Exception as exc:
+            logger.debug("Failed to load approved proposals for dynamic anchors: %s", exc)
+            return list(getattr(self._subconscious, "_persona_anchors", []) or [])
+
+        ordered = sorted(approved, key=lambda p: p.created_at, reverse=True)
+        seen: set[str] = set()
+        growth: list[str] = []
+        for prop in ordered:
+            text = (prop.proposed_change or "").strip()
+            key = re.sub(r"\s+", "", text).lower()
+            if not text or key in seen:
+                continue
+            seen.add(key)
+            growth.append(f"[成长] {text}")
+            if len(growth) >= max_dynamic:
+                break
+
+        merged = [*self._base_persona_anchors, *growth]
+        if hasattr(self._subconscious, "_persona_anchors"):
+            self._subconscious._persona_anchors = list(merged)  # noqa: SLF001
+        return merged
+
     async def start(self) -> None:
         """Load persisted AgentState and start background circadian/surf/dream/proactive loops."""
         loaded = await self._storage.load_state()
@@ -255,6 +285,7 @@ class EchoSeaRuntime:
         await self._load_day_events()
         await self._load_day_summaries()
         await self._load_sleep_unread()
+        await self.sync_dynamic_anchors()
         self._started_at = self._clock.now()
         self._stop_event.clear()
         self._spawn(self._circadian_loop())
@@ -2072,6 +2103,7 @@ class EchoSeaRuntime:
                 self._publish_runtime_error(stage="dream", exc=exc, channel_id=cid)
                 details.append({"channel_id": cid, "events_count": len(evs), "error": str(exc)})
 
+        await self.sync_dynamic_anchors()
         duration_ms = int((time.perf_counter() - t0) * 1000.0)
         return {
             "channels_processed": processed,
@@ -2343,12 +2375,16 @@ class EchoSeaRuntime:
 
         # 2. Refresh persona across subconscious & speaker
         persona = updated["persona"]
+        self._base_persona_anchors = [
+            a for a in persona["anchors"] if not str(a).startswith("[成长]")
+        ]
         if hasattr(self._subconscious, "update_persona"):
             self._subconscious.update_persona(
                 persona_name=persona["name"],
                 self_aliases=persona["self_aliases"],
-                persona_anchors=persona["anchors"],
+                persona_anchors=self._base_persona_anchors,
             )
+        await self.sync_dynamic_anchors()
         if hasattr(self._speaker, "update_persona"):
             self._speaker.update_persona(
                 persona_name=persona["name"],

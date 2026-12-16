@@ -116,7 +116,14 @@ async def run_daemon(cfg: RuntimeConfig | None = None) -> None:
         self_aliases=config.self_aliases,
     )
     feedback = FeedbackObserver(router=router, storage=storage, clock=clock, prompts=prompts)
-    dreamer = DreamConsolidator(router=router, storage=storage, clock=clock, prompts=prompts)
+    dreamer = DreamConsolidator(
+        router=router,
+        storage=storage,
+        clock=clock,
+        prompts=prompts,
+        persona_name=config.persona_name,
+        auto_approve_proposals=config.auto_approve_proposals,
+    )
     vision = OpenAICompatVision(config.models_yaml_path)
     sticker_repo = StickerRepo(
         storage_dir=config.sticker_dir,

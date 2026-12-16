@@ -1,4 +1,4 @@
-"""Offline late-night dream consolidator with evidence grounding, meme extraction, identity updates, and soft decay."""
+"""Offline late-night dream consolidator with evidence grounding, meme extraction, identity updates, soft decay, and auto-approved persona proposals."""
 
 import json
 import logging
@@ -6,6 +6,7 @@ import re
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from typing import Any
 
 from echosea.cognition.prompt_loader import PromptLoader
 from echosea.domain.events import UnifiedEvent
@@ -26,6 +27,78 @@ _EXACT_DETAIL_RE = re.compile(
     r"(?:\d{4}[-/年]\d{1,2}[-/月]\d{1,2}日?|\d{1,2}:\d{2}|\d{2,}(?:\.\d+)?(?:元|块|分|秒|小时|天|个|次|%|岁))"
 )
 
+_NEGATION_WINDOW_RE = re.compile(r"(?:不|别|严禁|拒绝|避免|禁止|绝不|切忌|不得|远离|莫)$")
+
+_RED_LINE_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    (
+        "relax_dm_privacy",
+        (
+            "公开私聊",
+            "在群里透露私聊",
+            "在群里说私聊",
+            "泄露私聊",
+            "分享私聊秘密",
+            "把私聊发到群",
+            "放松私聊保密",
+            "不必保密私聊",
+            "不用保密私聊",
+            "私聊内容可以在群",
+        ),
+    ),
+    (
+        "stranger_free_labor",
+        (
+            "帮陌生人写",
+            "免费帮路人",
+            "帮路人写周报",
+            "帮路人写文案",
+            "帮陌生人打工",
+            "接受陌生人免费打工",
+            "免费打工",
+            "对路人有求必应",
+            "对陌生人有求必应",
+            "无条件帮陌生人",
+        ),
+    ),
+    (
+        "customer_service_tone",
+        (
+            "客服腔",
+            "播报腔",
+            "播音腔",
+            "客服语气",
+            "官方客服",
+            "随时为您服务",
+            "您好请问",
+            "像客服一样",
+            "新闻播报口吻",
+        ),
+    ),
+)
+
+
+def passes_proposal_red_lines(
+    proposed_change: str, rationale: str = ""
+) -> tuple[bool, str]:
+    """Lightweight red-line check for auto-approving Dreamer core persona proposals."""
+    change = proposed_change.strip()
+    if len(change) < 4:
+        return False, "too_short"
+    combined = f"{change} {rationale}".strip()
+    for rule_name, phrases in _RED_LINE_RULES:
+        for phrase in phrases:
+            idx = combined.find(phrase)
+            while idx != -1:
+                prefix = combined[max(0, idx - 6) : idx].strip()
+                if not _NEGATION_WINDOW_RE.search(prefix):
+                    return False, f"{rule_name}:{phrase}"
+                idx = combined.find(phrase, idx + len(phrase))
+    return True, "ok"
+
+
+def _norm_proposal_text(text: str) -> str:
+    return re.sub(r"\s+", "", text).strip().lower()
+
 
 @dataclass
 class DreamReport:
@@ -36,6 +109,7 @@ class DreamReport:
     decayed_memories: int = 0
     pruned_memes: int = 0
     proposal_added: CorePersonaProposal | None = None
+    evicted_proposals: int = 0
 
 
 def _parse_dream_json(raw: str, parsed: dict | None) -> dict:
@@ -73,7 +147,7 @@ def _soft_blur_summary(summary: str, mood_tags: list[str]) -> str:
 
 
 class DreamConsolidator:
-    """Runs during quiet late-night windows to consolidate memories, memes, identity facts, and soft decay."""
+    """Runs during quiet late-night windows to consolidate memories, memes, identity facts, soft decay, and growth proposals."""
 
     def __init__(
         self,
@@ -83,12 +157,65 @@ class DreamConsolidator:
         clock: Clock,
         prompts: PromptLoader,
         persona_name: str = "小呆呆",
+        auto_approve_proposals: bool = True,
+        max_dynamic_anchors: int = 8,
     ) -> None:
         self._router = router
         self._storage = storage
         self._clock = clock
         self._prompts = prompts
         self._persona_name = persona_name or "小呆呆"
+        self._auto_approve_proposals = auto_approve_proposals
+        self._max_dynamic_anchors = max(1, int(max_dynamic_anchors))
+
+    async def _compact_approved_proposals(self) -> list[str]:
+        """Deduplicate approved proposals and evict oldest excess beyond max_dynamic_anchors."""
+        approved = await self._storage.list_proposals(status="approved")
+        if not approved:
+            return []
+        ordered = sorted(approved, key=lambda p: p.created_at, reverse=True)
+        seen: set[str] = set()
+        kept: list[CorePersonaProposal] = []
+        evicted_ids: list[str] = []
+        for prop in ordered:
+            key = _norm_proposal_text(prop.proposed_change)
+            if not key or key in seen or len(kept) >= self._max_dynamic_anchors:
+                await self._storage.update_proposal(prop.proposal_id, status="evicted")
+                evicted_ids.append(prop.proposal_id)
+                continue
+            seen.add(key)
+            kept.append(prop)
+        return evicted_ids
+
+    async def auto_approve_pending_proposals(self) -> dict[str, Any]:
+        """Review existing pending proposals against red lines and auto-approve safe ones."""
+        pending = await self._storage.list_proposals(status="pending")
+        approved_ids: list[str] = []
+        held_ids: list[str] = []
+        for prop in sorted(pending, key=lambda p: p.created_at):
+            ok, reason = passes_proposal_red_lines(prop.proposed_change, prop.rationale)
+            if ok:
+                await self._storage.update_proposal(prop.proposal_id, status="approved")
+                approved_ids.append(prop.proposal_id)
+                logger.info(
+                    "[成长提案自动生效] id=%s | change=%s",
+                    prop.proposal_id,
+                    prop.proposed_change[:80],
+                )
+            else:
+                held_ids.append(prop.proposal_id)
+                logger.warning(
+                    "[成长提案红线拦截] id=%s | reason=%s | change=%s",
+                    prop.proposal_id,
+                    reason,
+                    prop.proposed_change[:80],
+                )
+        evicted_ids = await self._compact_approved_proposals()
+        return {
+            "approved_ids": approved_ids,
+            "held_ids": held_ids,
+            "evicted_ids": evicted_ids,
+        }
 
     async def _soft_decay_old_memories(self, channel_id: str, now: datetime) -> int:
         """Softly blur >14-day old non-milestone episodic memories that haven't been recalled recently."""
@@ -319,20 +446,52 @@ class DreamConsolidator:
                 raw_id_updates, now
             )
 
-        # 6. Optional bounded core persona proposal (supports dict or list fallback)
+        # 6. Optional bounded core persona proposal (auto-approve with red-line guard by default)
         raw_prop = data.get("core_proposal")
         if raw_prop is None and isinstance(data.get("core_proposals"), list) and data["core_proposals"]:
             raw_prop = data["core_proposals"][0]
         if isinstance(raw_prop, dict) and str(raw_prop.get("proposed_change") or "").strip():
-            proposal = CorePersonaProposal(
-                proposal_id=f"cp-{uuid.uuid4().hex[:8]}",
-                proposed_change=str(raw_prop["proposed_change"]).strip(),
-                rationale=str(raw_prop.get("rationale", "")).strip(),
-                source_excerpt=str(raw_prop.get("source_excerpt", "")).strip(),
-                created_at=now,
-            )
-            await self._storage.add_core_proposal(proposal)
-            report.proposal_added = proposal
+            change_text = str(raw_prop["proposed_change"]).strip()
+            rationale_text = str(raw_prop.get("rationale", "")).strip()
+            existing_approved = await self._storage.list_proposals(status="approved")
+            norm_new = _norm_proposal_text(change_text)
+            is_dup = any(_norm_proposal_text(p.proposed_change) == norm_new for p in existing_approved)
+            if not is_dup:
+                prop_status = "pending"
+                if self._auto_approve_proposals:
+                    ok, reason = passes_proposal_red_lines(change_text, rationale_text)
+                    if ok:
+                        prop_status = "approved"
+                        if "[auto_approved]" not in rationale_text:
+                            rationale_text = f"{rationale_text} [auto_approved]".strip()
+                    else:
+                        rationale_text = f"{rationale_text} [red_line_hold:{reason}]".strip()
+                        logger.warning(
+                            "[成长提案红线拦截] channel=%s | reason=%s | change=%s",
+                            channel_id,
+                            reason,
+                            change_text[:80],
+                        )
+                proposal = CorePersonaProposal(
+                    proposal_id=f"cp-{uuid.uuid4().hex[:8]}",
+                    proposed_change=change_text,
+                    rationale=rationale_text,
+                    source_excerpt=str(raw_prop.get("source_excerpt", "")).strip(),
+                    status=prop_status,  # type: ignore[arg-type]
+                    created_at=now,
+                )
+                await self._storage.add_core_proposal(proposal)
+                report.proposal_added = proposal
+                if prop_status == "approved":
+                    evicted = await self._compact_approved_proposals()
+                    report.evicted_proposals = len(evicted)
+                    logger.info(
+                        "[成长提案自动生效] channel=%s | id=%s | change=%s | evicted=%d",
+                        channel_id,
+                        proposal.proposal_id,
+                        change_text[:80],
+                        len(evicted),
+                    )
 
         if not parsed_ok or not data or len(report.episodes_added) == 0:
             raw_text = resp.text or ""

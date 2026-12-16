@@ -188,7 +188,7 @@ def format_subconscious_context(
             p_lines.append(
                 f"- 名字：{persona_name or aliases[0]} | 常见称呼：{', '.join(aliases)}"
             )
-        for anchor in (persona_anchors or [])[:5]:
+        for anchor in (persona_anchors or [])[:13]:
             p_lines.append(f"- 底色：{anchor}")
         sections.append("[自我称呼与底色]\n" + "\n".join(p_lines))
 
@@ -332,7 +332,7 @@ def format_main_context(
             p_lines.append(
                 f"- 名字：{persona_name or aliases[0]} | 常见称呼：{', '.join(aliases)}"
             )
-        for anchor in (persona_anchors or [])[:5]:
+        for anchor in (persona_anchors or [])[:13]:
             p_lines.append(f"- 底色：{anchor}")
         sections.append("[自我称呼与底色]\n" + "\n".join(p_lines))
 

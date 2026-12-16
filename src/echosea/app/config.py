@@ -70,6 +70,7 @@ class RuntimeConfig:
     proactive_min_battery: float = 60.0
     proactive_min_idle_minutes: float = 45.0
     proactive_cold_cooldown_hours: float = 12.0
+    auto_approve_proposals: bool = True
     circadian_cfg: dict[str, Any] = field(default_factory=dict)
     qq_guard_cfg: dict[str, Any] = field(default_factory=dict)
     raw_models_cfg: dict[str, Any] = field(default_factory=dict)
@@ -163,6 +164,10 @@ class RuntimeConfig:
             proactive_min_idle_minutes=float(platform_cfg.get("proactive_min_idle_minutes", 45.0)),
             proactive_cold_cooldown_hours=float(
                 platform_cfg.get("proactive_cold_cooldown_hours", 12.0)
+            ),
+            auto_approve_proposals=_env_bool(
+                "ECHOSEA_AUTO_APPROVE_PROPOSALS",
+                bool(platform_cfg.get("auto_approve_proposals", True)),
             ),
             circadian_cfg=dict(raw.get("circadian") or {}),
             qq_guard_cfg=dict(raw.get("qq_guard") or {}),

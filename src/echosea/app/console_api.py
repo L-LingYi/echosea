@@ -356,6 +356,8 @@ def create_console_app(
         )
         if updated is None:
             return JSONResponse({"error": "proposal_not_found"}, status_code=404)
+        if hasattr(runtime, "sync_dynamic_anchors"):
+            await runtime.sync_dynamic_anchors()
         return JSONResponse(updated.model_dump(mode="json"))
 
     async def list_memes(request: Request) -> JSONResponse:
