@@ -116,6 +116,47 @@ def _download_image_sync(url: str, max_bytes: int = MAX_STICKER_BYTES) -> bytes:
         return b""
 
 
+VOICE_SAFETY_MAX_CHARS = 450
+_VOICE_END_PUNCT = ("。", "！", "？", "!", "?", "…")
+
+
+def assemble_voice_text(
+    bubbles: list[str], *, max_chars: int = VOICE_SAFETY_MAX_CHARS
+) -> str:
+    """Join multi-bubble TTS text cleanly and enforce physical max_chars at sentence boundaries."""
+    parts: list[str] = []
+    for raw in bubbles:
+        cleaned = sanitize_for_tts(raw).strip()
+        if not cleaned:
+            continue
+        if not cleaned.endswith((*_VOICE_END_PUNCT, "，", ",", "；", ";")):
+            cleaned = f"{cleaned}。"
+        parts.append(cleaned)
+    joined = "".join(parts).strip()
+    if not joined:
+        return ""
+    if len(joined) <= max_chars:
+        return joined
+
+    window = joined[:max_chars]
+    best_idx = -1
+    for ch in _VOICE_END_PUNCT:
+        idx = window.rfind(ch)
+        if idx > best_idx:
+            best_idx = idx
+    if best_idx >= max(0, max_chars // 4):
+        return window[: best_idx + 1].strip()
+
+    for ch in ("，", ",", "；", ";"):
+        idx = window.rfind(ch)
+        if idx > best_idx:
+            best_idx = idx
+    if best_idx >= max(0, max_chars // 3):
+        return window[:best_idx].rstrip("，,;； ") + "。"
+
+    return window.rstrip()
+
+
 async def _default_fetch_image(url: str) -> bytes:
     if not url.startswith(("http://", "https://")):
         return b""
@@ -916,7 +957,7 @@ class EchoSeaRuntime:
 
             voice_sent = False
             if voice_mode_active and res.planned_bubbles:
-                candidate = sanitize_for_tts(res.planned_bubbles[0])[:60].strip()
+                candidate = assemble_voice_text(res.planned_bubbles, max_chars=VOICE_SAFETY_MAX_CHARS)
                 speech_rate = 0
                 if self.state.global_state.energy < 35.0:
                     speech_rate = -8
@@ -1065,7 +1106,7 @@ class EchoSeaRuntime:
         tts_mode = str(getattr(self._tts, "voice_mode", "accent_only") or "accent_only").strip().lower()
         if tts_mode == "off":
             return False
-        cleaned = sanitize_for_tts(text)[:60].strip()
+        cleaned = assemble_voice_text([text], max_chars=VOICE_SAFETY_MAX_CHARS)
         if not cleaned:
             return False
         try:

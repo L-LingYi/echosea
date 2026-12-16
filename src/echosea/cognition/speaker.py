@@ -6,7 +6,7 @@ import logging
 import re
 import uuid
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 
 from echosea.cognition.prompt_loader import PromptLoader
@@ -277,10 +277,16 @@ class SpeakerEngine:
 
         voice_block = ""
         if voice_mode_active:
+            constraints = replace(
+                constraints,
+                safety_max_chars=max(constraints.safety_max_chars, 450),
+                safety_max_bubbles=max(constraints.safety_max_bubbles, 6),
+            )
             tone_hint = f"\n参考语气：{thought.voice_tone.strip()}" if getattr(thought, "voice_tone", "").strip() else ""
             voice_block = (
                 "\n\n[本轮输出方式：语音点缀]\n"
-                "本轮你将直接发一条简短口语语音（不会再重复发文字气泡），请直接说出 1 句 5~45 字的自然口语，"
+                "本轮你将直接发一条口语语音（不会再重复发文字气泡），请直接用自然口语说出来；"
+                "平时随口捎几句就停，若你决定接下熟人的语音睡前故事请求就顺着语感一口气讲完，"
                 "不要写“明天再发语音”“懒得发语音”之类的矛盾话，也不要夹带颜文字、Emoji 或链接。"
                 f"{tone_hint}"
             )
@@ -307,7 +313,7 @@ class SpeakerEngine:
             )
         )
         raw_bubbles, meme_ids = parse_plain_text_bubbles(
-            resp.text, resp.parsed_json, max_bubbles=1 if voice_mode_active else 3
+            resp.text, resp.parsed_json, max_bubbles=6 if voice_mode_active else 3
         )
         inbound_texts = [
             e.text
@@ -322,7 +328,7 @@ class SpeakerEngine:
             inbound_texts=inbound_texts,
             self_labels=self_labels,
         )
-        planned = list(report.bubbles[:1] if voice_mode_active else report.bubbles)
+        planned = list(report.bubbles)
 
         if defer_send:
             return SpeakResult(
