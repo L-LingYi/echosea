@@ -28,6 +28,10 @@ from echosea.cognition.sensory_buffer import SensoryBatch, SensoryBuffer
 from echosea.cognition.speaker import BOT_SNAPSHOT, SpeakerEngine
 from echosea.cognition.subconscious import SubconsciousStream, SubconsciousThought
 from echosea.cognition.system_sense import SystemSense
+from echosea.cognition.commitments import (
+    execute_due_commitments,
+    maybe_extract_and_save_commitment,
+)
 from echosea.cognition.world_sense import WorldSenseEngine
 from echosea.domain.events import EventType, UnifiedEvent
 from echosea.domain.memory import FeedbackOutcome, IdentityProfile, UtteranceFeedback, WorldContextItem
@@ -216,6 +220,8 @@ class EchoSeaRuntime:
         self._started_at: datetime = clock.now()
         self.last_active_at: datetime | None = None
         self._last_dream_date: str = ""
+        self._last_woken_at: datetime | None = None
+        self._commitment_check_interval: float = 60.0
         self._day_events: dict[str, deque[UnifiedEvent]] = {}
         self._day_summaries: dict[str, str] = {}
         self._group_fold_max_events: int = 150
@@ -301,6 +307,7 @@ class EchoSeaRuntime:
         if self._dreamer is not None:
             self._spawn(self._dream_loop())
         self._spawn(self._proactive_loop())
+        self._spawn(self._commitment_loop())
         self._spawn(self._preload_channel_names())
         logger.info(
             "EchoSeaRuntime started | energy=%.0f | shadow_mode=%s | proactive=%s",
@@ -970,6 +977,17 @@ class EchoSeaRuntime:
                 sent_now = self._clock.now()
                 self.record_bot_bubbles(res.sent_bubbles, sent_now)
                 self._record_bot_day_event(channel_id, res.sent_bubbles, sent_now)
+                if self._router is not None and latest.sender is not None:
+                    try:
+                        await maybe_extract_and_save_commitment(
+                            router=self._router,
+                            storage=self._storage,
+                            clock=self._clock,
+                            event=latest,
+                            bot_bubbles=list(res.sent_bubbles),
+                        )
+                    except Exception as exc:
+                        logger.debug("Commitment extraction hook skipped: %s", exc)
                 if matched_thought is not None:
                     matched_thought.used_at = sent_now
                     await self._storage.add_lingering_thought(matched_thought)
@@ -1113,6 +1131,51 @@ class EchoSeaRuntime:
         self._spawn(_eval_later())
 
     # --- Restrained Proactive Bubble (with Cold-Room Cooldown) ---
+    async def run_due_commitments_now(
+        self, *, post_wake_delay_seconds: float | None = None
+    ) -> list[dict[str, Any]]:
+        """Run one pass of single-shot personal commitment expiry & execution."""
+        if self._router is None:
+            return []
+        prompts = getattr(self._speaker, "_prompts", None)
+        if prompts is None:
+            return []
+        persona_name = str(getattr(self._subconscious, "_persona_name", "小呆呆") or "小呆呆")
+        results = await execute_due_commitments(
+            router=self._router,
+            storage=self._storage,
+            gateway=self._gateway,
+            clock=self._clock,
+            prompts=prompts,
+            state=self.state,
+            persona_name=persona_name,
+            last_woken_at=self._last_woken_at,
+            post_wake_delay_seconds=post_wake_delay_seconds,
+        )
+        now = self._clock.now()
+        for item in results:
+            if item.get("status") == "done" and item.get("bubble"):
+                bubble_text = str(item["bubble"])
+                ch_id = str(item["channel_id"])
+                self.record_bot_bubbles([bubble_text], now)
+                self._record_bot_day_event(ch_id, [bubble_text], now)
+        return results
+
+    async def _commitment_loop(self) -> None:
+        """60s background check for personal commitments, independent of proactive_bubble_enabled."""
+        while not self._stop_event.is_set():
+            try:
+                await asyncio.wait_for(
+                    self._stop_event.wait(), timeout=self._commitment_check_interval
+                )
+                break
+            except asyncio.TimeoutError:
+                pass
+            try:
+                await self.run_due_commitments_now()
+            except Exception as exc:
+                logger.warning("Commitment loop error: %s", exc)
+
     async def _proactive_loop(self) -> None:
         while not self._stop_event.is_set():
             try:
@@ -1533,6 +1596,7 @@ class EchoSeaRuntime:
         elif gs.sleep_state == "sleeping":
             gs.sleep_state = "awake"
             gs.wake_date = today
+            self._last_woken_at = now
             action = "morning_wake"
             logger.info("[生物钟] 早晨自然醒来 | 开始扫描隔夜未读")
             caught_up = await self._process_unread_catchup(now, reason="morning_wake")
@@ -1541,6 +1605,7 @@ class EchoSeaRuntime:
         elif gs.sleep_state == "napping" and gs.nap_until is not None and now >= gs.nap_until:
             gs.sleep_state = "awake"
             gs.nap_until = None
+            self._last_woken_at = now
             gs.just_woke_from_nap_until = now + timedelta(minutes=15)
             gs.energy = min(100.0, gs.energy + 18.0)
             action = "nap_wake"
