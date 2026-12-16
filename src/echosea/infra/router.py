@@ -2,7 +2,9 @@
 
 import asyncio
 import json
+from collections import deque
 import os
+import time
 import urllib.request
 from collections.abc import Callable
 from pathlib import Path
@@ -46,6 +48,8 @@ class OpenAICompatRouter:
             self._config_path.read_text(encoding="utf-8")
         )
         self._on_usage: Callable[[BrainChannel, LLMResponse], None] | None = on_usage
+        # (monotonic_ts, latency_ms, is_timeout, is_fallback)
+        self._call_telemetry: deque[tuple[float, float, bool, bool]] = deque(maxlen=24)
 
     def set_usage_hook(
         self, hook: Callable[[BrainChannel, LLMResponse], None] | None
@@ -112,7 +116,8 @@ class OpenAICompatRouter:
             models.append(str(fb))
 
         last_err: Exception | None = None
-        for model_name in models:
+        for idx, model_name in enumerate(models):
+            t0 = time.monotonic()
             try:
                 resp = await asyncio.to_thread(
                     self._post_chat,
@@ -126,6 +131,8 @@ class OpenAICompatRouter:
                     extra_headers=extra_headers,
                     extra_body=extra_body,
                 )
+                latency_ms = (time.monotonic() - t0) * 1000.0
+                self._call_telemetry.append((time.monotonic(), latency_ms, False, idx > 0))
                 if self._on_usage is not None:
                     try:
                         self._on_usage(request.channel, resp)
@@ -133,8 +140,29 @@ class OpenAICompatRouter:
                         pass
                 return resp
             except Exception as exc:
+                latency_ms = (time.monotonic() - t0) * 1000.0
+                low_err = str(exc).lower()
+                is_timeout = isinstance(exc, TimeoutError) or "timed out" in low_err or "timeout" in low_err
+                self._call_telemetry.append((time.monotonic(), latency_ms, is_timeout, idx > 0))
                 last_err = exc
         raise RuntimeError(f"All models failed for {request.channel.value}: {last_err}")
+
+
+    def recent_health_metrics(self, window_seconds: float = 600.0) -> dict[str, Any]:
+        """Return recent LLM call latency, timeout, and fallback counts for system_sense."""
+        cutoff = time.monotonic() - max(10.0, float(window_seconds))
+        recent = [row for row in self._call_telemetry if row[0] >= cutoff]
+        if not recent:
+            return {"avg_latency_ms": 0.0, "timeouts": 0, "fallbacks": 0, "samples": 0}
+        avg_ms = sum(r[1] for r in recent) / len(recent)
+        timeouts = sum(1 for r in recent if r[2])
+        fallbacks = sum(1 for r in recent if r[3])
+        return {
+            "avg_latency_ms": round(avg_ms, 1),
+            "timeouts": timeouts,
+            "fallbacks": fallbacks,
+            "samples": len(recent),
+        }
 
     def _post_chat(
         self,

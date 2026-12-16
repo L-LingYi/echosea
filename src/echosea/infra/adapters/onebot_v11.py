@@ -5,7 +5,7 @@ import json
 import logging
 import re
 import urllib.request
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -51,6 +51,9 @@ class OneBotV11Adapter:
         self._msg_cache_size = msg_cache_size
         self._msg_cache: OrderedDict[str, QuotedContext] = OrderedDict()
         self.ws_connected: bool = False
+        self._ws_has_connected_once: bool = False
+        self.ws_reconnect_count: int = 0
+        self._ws_reconnect_timestamps: deque[datetime] = deque(maxlen=20)
         self._capabilities = PlatformCapabilities(
             can_quote=True,
             can_recall_own=True,
@@ -288,6 +291,21 @@ class OneBotV11Adapter:
             logger.warning("handle_friend_request failed: %s", exc)
             return False
 
+
+    def recent_reconnects(
+        self, now: datetime, window_seconds: float = 600.0
+    ) -> tuple[int, float | None]:
+        """Return (count_in_window, age_seconds_of_most_recent) for system_sense."""
+        recent = [
+            ts
+            for ts in self._ws_reconnect_timestamps
+            if 0.0 <= (now - ts).total_seconds() <= window_seconds
+        ]
+        if not recent:
+            return 0, None
+        latest_age = max(0.0, (now - recent[-1]).total_seconds())
+        return len(recent), latest_age
+
     # --- Non-blocking WS Loop with Exponential Backoff ---
     async def listen_ws(
         self,
@@ -303,6 +321,10 @@ class OneBotV11Adapter:
         while stop_event is None or not stop_event.is_set():
             try:
                 async with websockets.connect(self._ws_url, additional_headers=headers) as ws:
+                    if self._ws_has_connected_once:
+                        self.ws_reconnect_count += 1
+                        self._ws_reconnect_timestamps.append(self._clock.now())
+                    self._ws_has_connected_once = True
                     self.ws_connected = True
                     logger.info("Connected to %s WS: %s", self.platform_name, self._ws_url)
                     backoff = 1.0

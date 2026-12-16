@@ -27,6 +27,7 @@ from echosea.cognition.identity_resolver import IdentityResolver
 from echosea.cognition.sensory_buffer import SensoryBatch, SensoryBuffer
 from echosea.cognition.speaker import BOT_SNAPSHOT, SpeakerEngine
 from echosea.cognition.subconscious import SubconsciousStream, SubconsciousThought
+from echosea.cognition.system_sense import SystemSense
 from echosea.cognition.world_sense import WorldSenseEngine
 from echosea.domain.events import EventType, UnifiedEvent
 from echosea.domain.memory import FeedbackOutcome, IdentityProfile, UtteranceFeedback, WorldContextItem
@@ -130,6 +131,7 @@ class EchoSeaRuntime:
         speaker: SpeakerEngine,
         feedback_observer: FeedbackObserver,
         world_sense: WorldSenseEngine | None = None,
+        system_sense: SystemSense | None = None,
         dreamer: DreamConsolidator | None = None,
         sticker_repo: StickerRepo | None = None,
         vision: Any | None = None,
@@ -166,6 +168,9 @@ class EchoSeaRuntime:
         self._speaker = speaker
         self._feedback = feedback_observer
         self._world_sense = world_sense
+        self._system_sense = system_sense or SystemSense(
+            clock=clock, gateway=gateway, router=router
+        )
         self._dreamer = dreamer
         self._sticker_repo = sticker_repo
         self._vision = (
@@ -287,6 +292,8 @@ class EchoSeaRuntime:
         await self._load_sleep_unread()
         await self.sync_dynamic_anchors()
         self._started_at = self._clock.now()
+        if self._system_sense is not None:
+            self._system_sense.set_started_at(self._started_at)
         self._stop_event.clear()
         self._spawn(self._circadian_loop())
         if self._world_sense is not None and self._surf_feeds:
@@ -1718,6 +1725,11 @@ class EchoSeaRuntime:
             cross_channel_hint=cross_channel_hint,
             extra_hint=extra_hint,
             alias_map=alias_map,
+            system_sense_note=(
+                self._system_sense.describe_feeling(now)
+                if self._system_sense is not None
+                else ""
+            ),
         )
 
     async def _build_latest_alias_map(self) -> dict[str, str]:
