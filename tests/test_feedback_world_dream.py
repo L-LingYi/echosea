@@ -199,7 +199,7 @@ async def test_dreamer_prunes_dead_memes_enforces_evidence_and_caps_proposals() 
         ]
     )
     dreamer = DreamConsolidator(
-        router=router, storage=storage, clock=clock, prompts=PromptLoader()
+        router=router, storage=storage, clock=clock, prompts=PromptLoader(), auto_approve_proposals=False
     )
     ev = UnifiedEvent(
         event_id="e-day",

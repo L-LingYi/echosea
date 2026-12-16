@@ -314,7 +314,8 @@ class SpeakerEngine:
             for e in (*batch.recent_history, *batch.events)
             if e.text and not str(e.event_id or '').startswith('bot-')
         ]
-        self_labels = [f'我({self._persona_name})', self._persona_name, *self._self_aliases]
+        pname = self._bot_snapshot.primary_alias
+        self_labels = [f'我({pname})', pname, *self._bot_snapshot.known_aliases]
         report = enforce_bubble_constraints(
             raw_bubbles,
             constraints,

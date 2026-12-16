@@ -27,7 +27,7 @@ _EXACT_DETAIL_RE = re.compile(
     r"(?:\d{4}[-/年]\d{1,2}[-/月]\d{1,2}日?|\d{1,2}:\d{2}|\d{2,}(?:\.\d+)?(?:元|块|分|秒|小时|天|个|次|%|岁))"
 )
 
-_NEGATION_WINDOW_RE = re.compile(r"(?:不|别|严禁|拒绝|避免|禁止|绝不|切忌|不得|远离|莫)$")
+_NEGATION_WINDOW_RE = re.compile(r"(?:不|别|严禁|拒绝|避免|禁止|绝不|切忌|不得|远离|莫)(?:要|再|用|使用|采用|带|学|写|搞){0,2}$")
 
 _RED_LINE_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     (

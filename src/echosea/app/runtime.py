@@ -2375,6 +2375,10 @@ class EchoSeaRuntime:
 
         # 2. Refresh persona across subconscious & speaker
         persona = updated["persona"]
+        existing_growth = [
+            a for a in (getattr(self._subconscious, "_persona_anchors", []) or [])
+            if str(a).startswith("[成长]")
+        ]
         self._base_persona_anchors = [
             a for a in persona["anchors"] if not str(a).startswith("[成长]")
         ]
@@ -2382,9 +2386,8 @@ class EchoSeaRuntime:
             self._subconscious.update_persona(
                 persona_name=persona["name"],
                 self_aliases=persona["self_aliases"],
-                persona_anchors=self._base_persona_anchors,
+                persona_anchors=[*self._base_persona_anchors, *existing_growth],
             )
-        await self.sync_dynamic_anchors()
         if hasattr(self._speaker, "update_persona"):
             self._speaker.update_persona(
                 persona_name=persona["name"],

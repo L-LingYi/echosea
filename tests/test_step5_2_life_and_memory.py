@@ -493,7 +493,7 @@ async def test_lingering_thought_trigger_and_dreamer_full_evolution() -> None:
     memes = await storage.list_active_memes("group:400", min_vitality=0.0)
     assert any(m.phrase == "赛博认亲" for m in memes)
 
-    props = await storage.list_pending_proposals()
+    props = await storage.list_proposals(status="approved")
     assert len(props) == 1
     assert "核对档案备注" in props[0].proposed_change
 
