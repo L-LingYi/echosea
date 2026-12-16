@@ -40,6 +40,8 @@ class OneBotV11Adapter:
         shadow_mode: bool = False,
         rpc_transport: Callable[[str, dict[str, Any]], Awaitable[dict[str, Any]]] | None = None,
         msg_cache_size: int = 500,
+        self_id: str = "",
+        alias_resolver: Callable[[], Awaitable[dict[str, set[str]]]] | None = None,
     ) -> None:
         self._http_base = http_base_url.rstrip("/")
         self._ws_url = ws_url
@@ -51,6 +53,11 @@ class OneBotV11Adapter:
         self._rpc_override = rpc_transport
         self._msg_cache_size = msg_cache_size
         self._msg_cache: OrderedDict[str, QuotedContext] = OrderedDict()
+        self._self_id: str = str(self_id or "").strip()
+        self._alias_resolver = alias_resolver
+        # group_id -> (fetched_at, list of {user_id, card, nickname})
+        self._group_member_cache: dict[str, tuple[datetime, list[dict[str, str]]]] = {}
+        self._group_member_ttl_seconds: float = 1800.0
         self.ws_connected: bool = False
         self._ws_has_connected_once: bool = False
         self.ws_reconnect_count: int = 0
@@ -149,6 +156,248 @@ class OneBotV11Adapter:
             return str(data.get("nickname") or data.get("nick") or "").strip()
         return ""
 
+    def set_alias_resolver(
+        self, resolver: Callable[[], Awaitable[dict[str, set[str]]]] | None
+    ) -> None:
+        self._alias_resolver = resolver
+
+    async def get_group_member_list(
+        self,
+        group_id: str,
+        *,
+        force_refresh: bool = False,
+        timeout: float = 4.0,
+    ) -> list[dict[str, str]]:
+        gid = str(group_id or "").strip()
+        if not gid:
+            return []
+        now = self._clock.now()
+        cached = self._group_member_cache.get(gid)
+        if (
+            not force_refresh
+            and cached is not None
+            and (now - cached[0]).total_seconds() < self._group_member_ttl_seconds
+        ):
+            return cached[1]
+        try:
+            data = await self.call_rpc(
+                "get_group_member_list",
+                {"group_id": int(gid) if gid.isdigit() else gid},
+                timeout=timeout,
+            )
+        except Exception as exc:
+            logger.debug("OneBot get_group_member_list(%s) failed: %s", gid, exc)
+            return cached[1] if cached is not None else []
+        if isinstance(data, dict) and isinstance(data.get("data"), list):
+            data = data["data"]
+        if not isinstance(data, list):
+            return cached[1] if cached is not None else []
+        members: list[dict[str, str]] = []
+        for item in data:
+            if not isinstance(item, dict):
+                continue
+            uid = str(item.get("user_id") or "").strip()
+            if not uid:
+                continue
+            members.append(
+                {
+                    "user_id": uid,
+                    "card": str(item.get("card") or "").strip(),
+                    "nickname": str(item.get("nickname") or "").strip(),
+                }
+            )
+        self._group_member_cache[gid] = (now, members)
+        return members
+
+    async def _collect_forward_entries(
+        self,
+        forward_id: str,
+        *,
+        self_id: str,
+        depth: int,
+        entries: list[str],
+        max_depth: int = 2,
+        max_items: int = 15,
+    ) -> None:
+        if depth >= max_depth or len(entries) >= max_items:
+            return
+        try:
+            data = await self.call_rpc("get_forward_msg", {"id": forward_id}, timeout=3.5)
+        except Exception:
+            try:
+                data = await self.call_rpc(
+                    "get_forward_msg", {"message_id": forward_id}, timeout=3.5
+                )
+            except Exception as exc:
+                logger.debug("OneBot get_forward_msg(%s) failed: %s", forward_id, exc)
+                return
+        if isinstance(data, dict) and isinstance(data.get("data"), dict):
+            data = data["data"]
+        messages = data.get("messages") if isinstance(data, dict) else None
+        if not isinstance(messages, list):
+            return
+        for node in messages:
+            if len(entries) >= max_items:
+                break
+            if not isinstance(node, dict):
+                continue
+            node_data = node.get("data") if isinstance(node.get("data"), dict) else node
+            sender_info = node_data.get("sender") if isinstance(node_data.get("sender"), dict) else {}
+            sender_name = str(
+                sender_info.get("card")
+                or sender_info.get("nickname")
+                or node_data.get("nickname")
+                or node_data.get("name")
+                or sender_info.get("user_id")
+                or node_data.get("user_id")
+                or "群友"
+            ).strip()
+            raw_content = (
+                node_data.get("content")
+                if "content" in node_data
+                else node_data.get("message", "")
+            )
+            parsed = parse_message_content(raw_content, self_id=self_id)
+            text_part = parsed.text.strip()
+            if not text_part and parsed.attachments:
+                att_types = [str(a.get("type", "")) for a in parsed.attachments]
+                text_part = "[图片]" if "image" in att_types or "mface" in att_types else "[附件]"
+            if text_part:
+                entries.append(f"{sender_name}: {text_part}")
+            for nested_fid in parsed.forward_ids:
+                if len(entries) >= max_items:
+                    break
+                if depth + 1 < max_depth:
+                    await self._collect_forward_entries(
+                        nested_fid,
+                        self_id=self_id,
+                        depth=depth + 1,
+                        entries=entries,
+                        max_depth=max_depth,
+                        max_items=max_items,
+                    )
+                else:
+                    entries.append(f"{sender_name}: [嵌套合并聊天记录]")
+
+    async def _expand_forward_msg(
+        self, forward_id: str, *, self_id: str, max_chars: int = 1200
+    ) -> str:
+        entries: list[str] = []
+        await self._collect_forward_entries(
+            forward_id, self_id=self_id, depth=0, entries=entries
+        )
+        if not entries:
+            return "[分享了一段合并聊天记录]"
+        body = " | ".join(entries)
+        prefix = "[合并转发聊天记录："
+        suffix = "]"
+        budget = max(40, max_chars - len(prefix) - len(suffix))
+        if len(body) > budget:
+            body = body[: budget - 1].rstrip(" |") + "…"
+        return f"{prefix}{body}{suffix}"
+
+    async def _build_group_text_segments(
+        self,
+        group_id: str,
+        text: str,
+        *,
+        exclude_user_id: str = "",
+    ) -> list[dict[str, Any]]:
+        """Upgrade unique @alias mentions in group text into native OneBot `at` segments."""
+        if "@" not in text:
+            return [{"type": "text", "data": {"text": text}}]
+
+        excluded: set[str] = set()
+        if self._self_id:
+            excluded.add(self._self_id)
+        if exclude_user_id:
+            excluded.add(exclude_user_id)
+
+        # 1. Profiled identities (higher priority)
+        profile_map: dict[str, set[str]] = {}
+        if self._alias_resolver is not None:
+            try:
+                raw_map = await self._alias_resolver()
+                for alias, uids in raw_map.items():
+                    key = str(alias or "").strip().lower()
+                    valid = {u for u in uids if u and u.isdigit() and u not in excluded}
+                    if key and valid:
+                        profile_map.setdefault(key, set()).update(valid)
+            except Exception as exc:
+                logger.debug("alias_resolver failed: %s", exc)
+
+        # 2. Group member cache (card / nickname)
+        member_map: dict[str, set[str]] = {}
+        group_uids: set[str] = set()
+        members = await self.get_group_member_list(group_id)
+        for m in members:
+            uid = m.get("user_id", "")
+            if not uid or not uid.isdigit() or uid in excluded:
+                continue
+            group_uids.add(uid)
+            for field_name in ("card", "nickname"):
+                label = str(m.get(field_name) or "").strip().lower()
+                if label:
+                    member_map.setdefault(label, set()).add(uid)
+
+        # Combine candidate keys sorted longest-first to avoid partial prefix matching
+        all_keys = sorted(
+            set(profile_map.keys()) | set(member_map.keys()),
+            key=len,
+            reverse=True,
+        )
+        if not all_keys:
+            return [{"type": "text", "data": {"text": text}}]
+
+        def _resolve_unique_uid(alias_lower: str) -> str | None:
+            # Prefer profiled identities first
+            p_uids = profile_map.get(alias_lower)
+            if p_uids:
+                if group_uids:
+                    in_group = p_uids & group_uids
+                    if len(in_group) == 1:
+                        return next(iter(in_group))
+                    if len(in_group) > 1:
+                        return None
+                if len(p_uids) == 1:
+                    return next(iter(p_uids))
+                return None
+            m_uids = member_map.get(alias_lower)
+            if m_uids and len(m_uids) == 1:
+                return next(iter(m_uids))
+            return None
+
+        segments: list[dict[str, Any]] = []
+        buf: list[str] = []
+        i = 0
+        n = len(text)
+        while i < n:
+            if text[i] == "@":
+                rest_lower = text[i + 1 :].lower()
+                matched_key = None
+                for key in all_keys:
+                    if rest_lower.startswith(key):
+                        matched_key = key
+                        break
+                if matched_key is not None:
+                    uid = _resolve_unique_uid(matched_key)
+                    if uid is not None:
+                        if buf:
+                            segments.append({"type": "text", "data": {"text": "".join(buf)}})
+                            buf = []
+                        segments.append({"type": "at", "data": {"qq": uid}})
+                        i += 1 + len(matched_key)
+                        # Ensure a space follows `at` if next char is not whitespace
+                        if i < n and not text[i].isspace():
+                            buf.append(" ")
+                        continue
+            buf.append(text[i])
+            i += 1
+
+        if buf:
+            segments.append({"type": "text", "data": {"text": "".join(buf)}})
+        return segments or [{"type": "text", "data": {"text": text}}]
+
     # --- Inbound Handling + Quote Cache / get_msg Fallback ---
     def _cache_message(self, event: UnifiedEvent) -> None:
         if not event.event_id or not event.text:
@@ -183,13 +432,25 @@ class OneBotV11Adapter:
         return q
 
     async def handle_raw_payload(self, payload: dict[str, Any]) -> UnifiedEvent | None:
+        raw_self_id = str(payload.get("self_id", "") or "").strip()
+        if raw_self_id and not self._self_id:
+            self._self_id = raw_self_id
         event, reply_id = parse_onebot_payload(
             payload, platform=self.platform_name, now=self._clock.now()
         )
         if event is None:
             return None
+        forward_ids = list((event.raw_meta or {}).get("forward_ids") or [])
+        if forward_ids:
+            expanded_parts: list[str] = []
+            for fid in forward_ids[:2]:
+                expanded_parts.append(
+                    await self._expand_forward_msg(fid, self_id=raw_self_id or self._self_id)
+                )
+            joined = " ".join(p for p in [event.text.strip(), *expanded_parts] if p).strip()
+            event = event.model_copy(update={"text": joined})
         if reply_id:
-            quote = await self._resolve_quote(reply_id, str(payload.get("self_id", "")))
+            quote = await self._resolve_quote(reply_id, raw_self_id or self._self_id)
             if quote is not None:
                 event = event.model_copy(update={"quoted": quote})
         self._cache_message(event)
@@ -214,9 +475,15 @@ class OneBotV11Adapter:
         if reply_id and self._capabilities.can_quote and re.fullmatch(r"-?[1-9]\d*", reply_id):
             segments.append({"type": "reply", "data": {"id": reply_id}})
         mention_uid = str(getattr(bubble, "mention_user_id", "") or "").strip()
-        if mention_uid and kind == "group" and mention_uid.isdigit():
+        if mention_uid and kind == "group" and mention_uid.isdigit() and mention_uid != self._self_id:
             segments.append({"type": "at", "data": {"qq": mention_uid}})
-            segments.append({"type": "text", "data": {"text": f" {bubble.text}"}})
+            body_segs = await self._build_group_text_segments(
+                target, f" {bubble.text}", exclude_user_id=mention_uid
+            )
+            segments.extend(body_segs)
+        elif kind == "group":
+            body_segs = await self._build_group_text_segments(target, bubble.text)
+            segments.extend(body_segs)
         else:
             segments.append({"type": "text", "data": {"text": bubble.text}})
 

@@ -162,6 +162,8 @@ class EchoSeaRuntime:
         self._clock = clock
         self._storage = storage
         self._gateway = gateway
+        if hasattr(gateway, "set_alias_resolver"):
+            gateway.set_alias_resolver(self._resolve_outbound_aliases)
         self._identity = identity_resolver
         self._buffer = sensory_buffer
         self._subconscious = subconscious
@@ -1806,6 +1808,26 @@ class EchoSeaRuntime:
             ),
             bedtime_note=bedtime_note_text,
         )
+
+    async def _resolve_outbound_aliases(self) -> dict[str, set[str]]:
+        """Map profiled primary_alias & nicknames -> set of numeric platform user IDs for auto-@."""
+        mapping: dict[str, set[str]] = {}
+        try:
+            for prof in await self._storage.list_identities():
+                uids: set[str] = set()
+                for bkey in prof.platform_bindings:
+                    raw_uid = bkey.split(":", 1)[1].strip() if ":" in bkey else bkey.strip()
+                    if raw_uid.isdigit():
+                        uids.add(raw_uid)
+                if not uids:
+                    continue
+                for name in [prof.primary_alias, *prof.nicknames]:
+                    cleaned = str(name or "").strip()
+                    if cleaned:
+                        mapping.setdefault(cleaned, set()).update(uids)
+        except Exception:
+            pass
+        return mapping
 
     async def _build_latest_alias_map(self) -> dict[str, str]:
         alias_map: dict[str, str] = {}

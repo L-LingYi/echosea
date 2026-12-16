@@ -1,14 +1,188 @@
 """OneBot v11 / SnowLuma inbound payload parser (Array segments + CQ-code string)."""
 
 import html
+import json
 import re
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
+from urllib.parse import urlparse
 
 from echosea.domain.events import EventType, UnifiedEvent
 
 _CQ_RE = re.compile(r"\[CQ:([a-zA-Z0-9_\-]+)((?:,[^\]=]+=[^\],]*)*)\]")
+
+# Common QQ native face_id -> Chinese semantic label
+QQ_FACE_MAP: dict[str, str] = {
+    "0": "惊讶",
+    "1": "撇嘴",
+    "2": "色",
+    "3": "发呆",
+    "4": "得意",
+    "5": "流泪",
+    "6": "害羞",
+    "7": "闭嘴",
+    "8": "睡",
+    "9": "大哭",
+    "10": "尴尬",
+    "11": "发怒",
+    "12": "调皮",
+    "13": "呲牙",
+    "14": "微笑",
+    "15": "难过",
+    "16": "酷",
+    "18": "抓狂",
+    "19": "吐",
+    "20": "偷笑",
+    "21": "可爱",
+    "22": "白眼",
+    "23": "傲慢",
+    "24": "饥饿",
+    "25": "困",
+    "26": "惊恐",
+    "27": "流汗",
+    "28": "憨笑",
+    "29": "悠闲",
+    "30": "奋斗",
+    "31": "咒骂",
+    "32": "疑问",
+    "33": "嘘",
+    "34": "晕",
+    "36": "衰",
+    "37": "骷髅",
+    "38": "敲打",
+    "39": "再见",
+    "41": "发抖",
+    "42": "爱情",
+    "43": "跳跳",
+    "46": "猪头",
+    "49": "拥抱",
+    "53": "蛋糕",
+    "54": "闪电",
+    "55": "炸弹",
+    "56": "刀",
+    "59": "便便",
+    "60": "咖啡",
+    "63": "玫瑰",
+    "64": "凋谢",
+    "66": "爱心",
+    "67": "心碎",
+    "74": "太阳",
+    "75": "月亮",
+    "76": "赞",
+    "77": "踩",
+    "78": "握手",
+    "79": "胜利",
+    "85": "飞吻",
+    "89": "西瓜",
+    "96": "冷汗",
+    "97": "擦汗",
+    "98": "抠鼻",
+    "99": "鼓掌",
+    "100": "糗大了",
+    "101": "坏笑",
+    "102": "左哼哼",
+    "103": "右哼哼",
+    "104": "哈欠",
+    "105": "鄙视",
+    "106": "委屈",
+    "107": "快哭了",
+    "108": "阴险",
+    "109": "亲亲",
+    "110": "吓",
+    "111": "可怜",
+    "112": "菜刀",
+    "113": "啤酒",
+    "116": "示爱",
+    "118": "抱拳",
+    "119": "勾引",
+    "120": "拳头",
+    "121": "差劲",
+    "123": "NO",
+    "124": "OK",
+    "144": "喝彩",
+    "147": "棒棒糖",
+    "171": "茶",
+    "172": "眨眼睛",
+    "173": "泪奔",
+    "174": "无奈",
+    "175": "卖萌",
+    "176": "小纠结",
+    "177": "喷血",
+    "178": "斜眼笑",
+    "179": "doge",
+    "180": "惊喜",
+    "181": "骚扰",
+    "182": "笑哭",
+    "183": "我最美",
+    "201": "点赞",
+    "212": "托腮",
+    "262": "脑阔疼",
+    "263": "沧桑",
+    "264": "捂脸",
+    "265": "辣眼睛",
+    "266": "哦哟",
+    "267": "头秃",
+    "268": "问号脸",
+    "269": "暗中观察",
+    "270": "emm",
+    "271": "吃瓜",
+    "272": "呵呵哒",
+    "273": "我酸了",
+    "277": "汪汪",
+    "281": "无眼笑",
+    "282": "敬礼",
+    "283": "狂笑",
+    "284": "面无表情",
+    "285": "摸鱼",
+    "286": "魔鬼笑",
+    "287": "哦",
+    "289": "睁眼",
+    "293": "摸锦鲤",
+    "294": "期待",
+    "297": "拜谢",
+    "298": "元宝",
+    "299": "牛啊",
+    "305": "右亲亲",
+    "306": "牛气冲天",
+    "307": "喵喵",
+    "311": "打call",
+    "312": "变形",
+    "314": "仔细分析",
+    "315": "加油",
+    "318": "崇拜",
+    "319": "比心",
+    "320": "庆祝",
+    "322": "拒绝",
+    "324": "吃糖",
+    "325": "惊吓",
+    "326": "生气",
+    "332": "举牌",
+    "333": "烟花",
+    "334": "虎虎生威",
+    "336": "豹富",
+    "337": "花朵脸",
+    "338": "我想开了",
+    "339": "舔屏",
+    "341": "打招呼",
+    "342": "酸Q",
+    "343": "我方了",
+    "344": "大怨种",
+    "345": "红包多多",
+    "346": "你真棒棒",
+    "347": "大展宏兔",
+    "350": "贴贴",
+    "351": "敲敲",
+    "352": "咦",
+    "353": "拜托",
+    "354": "尊嘟假嘟",
+    "355": "耶",
+    "356": "666",
+    "357": "裂开",
+    "392": "破防",
+    "393": "叹气",
+    "394": "旺柴",
+}
 
 
 @dataclass
@@ -18,6 +192,7 @@ class ParsedMessageBody:
     reply_msg_id: str | None = None
     attachments: list[dict[str, Any]] = field(default_factory=list)
     at_user_ids: list[str] = field(default_factory=list)
+    forward_ids: list[str] = field(default_factory=list)
 
 
 def _unescape_cq(value: str) -> str:
@@ -27,6 +202,126 @@ def _unescape_cq(value: str) -> str:
         .replace("&#93;", "]")
         .replace("&#44;", ",")
     )
+
+
+def _render_face(face_id: Any) -> str:
+    fid = str(face_id or "").strip()
+    label = QQ_FACE_MAP.get(fid)
+    return f"[表情:{label}]" if label else "[QQ表情]"
+
+
+def _clean_short_url(raw_url: str) -> str:
+    url = str(raw_url or "").strip()
+    if not url:
+        return ""
+    try:
+        parsed = urlparse(url)
+        if parsed.scheme in ("http", "https") and parsed.netloc:
+            path = parsed.path.rstrip("/")
+            if len(path) > 32:
+                path = path[:32] + "…"
+            return f"{parsed.netloc}{path}" if path else parsed.netloc
+    except Exception:
+        pass
+    return ""
+
+
+def _parse_json_card(raw_data: Any) -> str:
+    obj: Any = raw_data
+    if isinstance(raw_data, str):
+        text = raw_data.strip()
+        if not text:
+            return "[分享了一个卡片链接]"
+        try:
+            obj = json.loads(text)
+        except json.JSONDecodeError:
+            return "[分享了一个卡片链接]"
+    if not isinstance(obj, dict):
+        return "[分享了一个卡片链接]"
+
+    title = ""
+    desc = ""
+    url = ""
+    prompt = str(obj.get("prompt") or "").strip()
+
+    meta = obj.get("meta")
+    if isinstance(meta, dict):
+        for card in meta.values():
+            if not isinstance(card, dict):
+                continue
+            title = str(
+                card.get("title")
+                or card.get("tag")
+                or card.get("appName")
+                or title
+            ).strip()
+            desc = str(
+                card.get("desc")
+                or card.get("summary")
+                or card.get("preview_text")
+                or desc
+            ).strip()
+            url = str(
+                card.get("jumpUrl")
+                or card.get("qqdocurl")
+                or card.get("url")
+                or card.get("musicUrl")
+                or url
+            ).strip()
+            if title or desc:
+                break
+
+    if not title and prompt:
+        title = prompt.strip("[]【】 ")
+    if not desc and prompt and prompt != title:
+        desc = prompt
+
+    short_url = _clean_short_url(url)
+    title = title[:60].strip()
+    desc = desc[:90].strip()
+    if title and desc and desc != title:
+        suffix = f" ({short_url})" if short_url else ""
+        return f"[分享卡片：《{title}》- {desc}{suffix}]"
+    if title:
+        suffix = f" ({short_url})" if short_url else ""
+        return f"[分享卡片：《{title}》{suffix}]"
+    if desc:
+        suffix = f" ({short_url})" if short_url else ""
+        return f"[分享卡片：{desc}{suffix}]"
+    return "[分享了一个卡片链接]"
+
+
+def _parse_xml_card(raw_xml: Any) -> str:
+    text = str(raw_xml or "").strip()
+    if not text:
+        return "[分享了一个卡片链接]"
+    title_m = re.search(r"<title>(.*?)</title>", text, re.DOTALL | re.IGNORECASE)
+    desc_m = re.search(r"<summary>(.*?)</summary>", text, re.DOTALL | re.IGNORECASE)
+    brief_m = re.search(r'brief="([^"]+)"', text, re.IGNORECASE)
+    url_m = re.search(r'url="([^"]+)"', text, re.IGNORECASE)
+    title = html.unescape(title_m.group(1)).strip() if title_m else ""
+    desc = html.unescape(desc_m.group(1)).strip() if desc_m else ""
+    if not title and brief_m:
+        title = html.unescape(brief_m.group(1)).strip("[]【】 ")
+    short_url = _clean_short_url(html.unescape(url_m.group(1))) if url_m else ""
+    title = title[:60].strip()
+    desc = desc[:90].strip()
+    if title and desc and desc != title:
+        suffix = f" ({short_url})" if short_url else ""
+        return f"[分享卡片：《{title}》- {desc}{suffix}]"
+    if title:
+        suffix = f" ({short_url})" if short_url else ""
+        return f"[分享卡片：《{title}》{suffix}]"
+    return "[分享了一个卡片链接]"
+
+
+def _render_file_segment(data: dict[str, Any]) -> str:
+    name = str(data.get("name") or data.get("file") or data.get("filename") or "").strip()
+    if name:
+        # Strip path prefixes if any
+        name = name.replace("\\", "/").rsplit("/", 1)[-1][:80]
+        return f"[发了文件：{name}]"
+    return "[发了一个文件]"
 
 
 def parse_message_content(raw_message: Any, *, self_id: str) -> ParsedMessageBody:
@@ -42,6 +337,8 @@ def _parse_array_segments(segments: list[dict[str, Any]], *, self_id: str) -> Pa
     out = ParsedMessageBody()
     texts: list[str] = []
     for seg in segments:
+        if not isinstance(seg, dict):
+            continue
         seg_type = str(seg.get("type", ""))
         data = seg.get("data") or {}
         if seg_type == "text":
@@ -61,6 +358,22 @@ def _parse_array_segments(segments: list[dict[str, Any]], *, self_id: str) -> Pa
                 out.reply_msg_id = rid
         elif seg_type in ("image", "record", "mface"):
             out.attachments.append({"type": seg_type, **data})
+        elif seg_type == "face":
+            texts.append(_render_face(data.get("id")))
+        elif seg_type == "json":
+            texts.append(_parse_json_card(data.get("data")))
+        elif seg_type == "xml":
+            texts.append(_parse_xml_card(data.get("data")))
+        elif seg_type == "video":
+            texts.append("[发了一段视频]")
+        elif seg_type == "file":
+            texts.append(_render_file_segment(data))
+        elif seg_type == "forward":
+            fid = str(data.get("id") or data.get("resid") or "").strip()
+            if fid:
+                out.forward_ids.append(fid)
+            else:
+                texts.append("[分享了一段合并聊天记录]")
     out.text = "".join(texts).strip()
     return out
 
@@ -96,6 +409,22 @@ def _parse_cq_string(raw: str, *, self_id: str) -> ParsedMessageBody:
                 out.reply_msg_id = rid
         elif cq_type in ("image", "record", "mface"):
             out.attachments.append({"type": cq_type, **params})
+        elif cq_type == "face":
+            parts.append(_render_face(params.get("id")))
+        elif cq_type == "json":
+            parts.append(_parse_json_card(params.get("data")))
+        elif cq_type == "xml":
+            parts.append(_parse_xml_card(params.get("data")))
+        elif cq_type == "video":
+            parts.append("[发了一段视频]")
+        elif cq_type == "file":
+            parts.append(_render_file_segment(params))
+        elif cq_type == "forward":
+            fid = str(params.get("id") or params.get("resid") or "").strip()
+            if fid:
+                out.forward_ids.append(fid)
+            else:
+                parts.append("[分享了一段合并聊天记录]")
 
     parts.append(_unescape_cq(raw[last_end:]))
     out.text = "".join(parts).strip()
@@ -157,6 +486,7 @@ def parse_onebot_payload(
                 "group_id": str(payload.get("group_id", "")),
                 "at_user_ids": list(parsed.at_user_ids),
                 "at_others": bool(parsed.at_user_ids),
+                "forward_ids": list(parsed.forward_ids),
             },
         )
         return event, parsed.reply_msg_id
