@@ -29,8 +29,10 @@ from echosea.cognition.speaker import BOT_SNAPSHOT, SpeakerEngine
 from echosea.cognition.subconscious import SubconsciousStream, SubconsciousThought
 from echosea.cognition.system_sense import SystemSense
 from echosea.cognition.commitments import (
+    cancel_commitments_by_ids,
     execute_due_commitments,
     maybe_extract_and_save_commitment,
+    reset_ignored_streak_on_interaction,
 )
 from echosea.cognition.world_sense import WorldSenseEngine
 from echosea.domain.events import EventType, UnifiedEvent
@@ -343,6 +345,15 @@ class EchoSeaRuntime:
         now = self._clock.now()
         self.last_active_at = now
         self._last_channel_activity[enriched.channel_id] = now
+        try:
+            await reset_ignored_streak_on_interaction(
+                self._storage,
+                enriched.channel_id,
+                sender_canonical_id=enriched.sender.canonical_id if enriched.sender else "",
+                sender_uid=str((enriched.raw_meta or {}).get("platform_user_id") or ""),
+            )
+        except Exception:
+            pass
         await self.resolve_channel_name(enriched.channel_id, event=enriched)
         if enriched.sender is None and enriched.event_type != EventType.FRIEND_REQUEST:
             auto_prof = await self._maybe_auto_create_identity(enriched, now, two_way=False)
@@ -758,6 +769,13 @@ class EchoSeaRuntime:
             )
 
             self._record_sender_interaction(latest, channel_id, now)
+            if getattr(thought, "cancel_commitment_ids", None):
+                try:
+                    await cancel_commitments_by_ids(
+                        self._storage, channel_id, list(thought.cancel_commitment_ids)
+                    )
+                except Exception as exc:
+                    logger.debug("Commitment cancel hook skipped: %s", exc)
             turn_id = f"turn-{uuid.uuid4().hex[:10]}"
             sender_label = (
                 latest.sender.primary_alias
@@ -987,6 +1005,9 @@ class EchoSeaRuntime:
                             clock=self._clock,
                             event=latest,
                             bot_bubbles=list(res.sent_bubbles),
+                            commitment_candidate=bool(getattr(thought, "commitment_candidate", False)),
+                            recent_history=list(batch.recent_history[-6:]),
+                            persona_name=str(getattr(self._subconscious, "_persona_name", "小呆呆") or "小呆呆"),
                         )
                     except Exception as exc:
                         logger.debug("Commitment extraction hook skipped: %s", exc)
@@ -1156,7 +1177,7 @@ class EchoSeaRuntime:
         )
         now = self._clock.now()
         for item in results:
-            if item.get("status") == "done" and item.get("bubble"):
+            if item.get("status") in {"done", "rescheduled"} and item.get("bubble"):
                 bubble_text = str(item["bubble"])
                 ch_id = str(item["channel_id"])
                 self.record_bot_bubbles([bubble_text], now)

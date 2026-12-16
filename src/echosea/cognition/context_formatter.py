@@ -6,10 +6,45 @@ from echosea.domain.events import EventType, IdentitySnapshot, UnifiedEvent
 from echosea.domain.memory import (
     DynamicMeme,
     EpisodicMemory,
+    ScheduledCommitment,
     UtteranceFeedback,
     WorldContextItem,
 )
 from echosea.domain.state import ChannelState, GlobalState
+
+
+_WEEKDAYS_ZH = ("星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日")
+
+
+def format_time_anchor(now: datetime) -> str:
+    """Render clear, weekday+period+timezone-aware time anchor for LLM temporal reasoning."""
+    weekday = _WEEKDAYS_ZH[now.weekday()]
+    h = now.hour
+    if h < 5:
+        period = "深夜"
+    elif h < 8:
+        period = "清晨"
+    elif h < 11:
+        period = "上午"
+    elif h < 13:
+        period = "中午"
+    elif h < 17:
+        period = "下午"
+    elif h < 19:
+        period = "傍晚"
+    elif h < 22:
+        period = "晚上"
+    else:
+        period = "深夜前"
+    offset = now.utcoffset()
+    if offset is not None:
+        total_min = int(offset.total_seconds() // 60)
+        sign = "+" if total_min >= 0 else "-"
+        hh, mm = divmod(abs(total_min), 60)
+        tz_str = f"{sign}{hh:02d}:{mm:02d}"
+    else:
+        tz_str = "+08:00"
+    return f"{now.strftime('%Y-%m-%d')} {weekday} {now.strftime('%H:%M')} ({period}) | 时区:{tz_str}"
 
 
 def _format_identity(snap: IdentitySnapshot) -> str:
@@ -162,6 +197,7 @@ def format_subconscious_context(
     alias_map: dict[str, str] | None = None,
     system_sense_note: str = "",
     bedtime_note: str = "",
+    active_commitments: list[ScheduledCommitment] | None = None,
 ) -> str:
     """Build explicit sectioned prompt input with source-tagged unified memories and self-alias awareness."""
     latest = latest_events[-1]
@@ -245,8 +281,19 @@ def format_subconscious_context(
     if curiosity_notes:
         sections.append(f"[静默查梗补充]\n{curiosity_notes}")
 
+    if active_commitments:
+        cm_lines: list[str] = []
+        for cm in active_commitments[:5]:
+            freq = "每日" if cm.recurrence == "daily" else "单次"
+            target = cm.target_alias or "本频道"
+            due_str = cm.due_at.strftime("%m-%d %H:%M")
+            cm_lines.append(
+                f"- [{cm.id}] ({freq}) 目标:{target} | 下次预计:{due_str} | 内容:{cm.action_summary}"
+            )
+        sections.append("[当前频道进行中的小约定]\n" + "\n".join(cm_lines))
+
     state_lines = [
-        f"- 时间：{now.strftime('%Y-%m-%d %H:%M:%S')} | 全局精力：{global_state.energy:.0f}/100",
+        f"- 时间：{format_time_anchor(now)} | 全局精力：{global_state.energy:.0f}/100",
         f"- 频道：{channel_state.channel_id} ({latest.channel_type}) | 情绪：{channel_state.mood:+.2f} | "
         f"社交电量：{channel_state.social_battery:.0f}/100 | 表达欲：{channel_state.urge:.0f}/100",
         f"- 热聊窗口（3分钟内刚互动过）：{hot_thread_label}",
@@ -416,7 +463,7 @@ def format_main_context(
         sections.append(f"[静默查梗补充]\n{curiosity_notes}")
 
     state_lines = [
-        f"- 时间：{now.strftime('%Y-%m-%d %H:%M:%S')} | 全局精力：{global_state.energy:.0f}/100",
+        f"- 时间：{format_time_anchor(now)} | 全局精力：{global_state.energy:.0f}/100",
         f"- 频道：{channel_state.channel_id} ({latest.channel_type}) | 情绪：{channel_state.mood:+.2f} | "
         f"社交电量：{channel_state.social_battery:.0f}/100 | 表达欲：{channel_state.urge:.0f}/100",
         f"- 热聊窗口（3分钟内刚互动过）：{hot_thread_label}",
