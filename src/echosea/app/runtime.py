@@ -1772,6 +1772,15 @@ class EchoSeaRuntime:
         persona_anchors = list(getattr(self._subconscious, "_persona_anchors", []) or [])
 
         alias_map = await self._build_latest_alias_map()
+        bedtime_note_text = ""
+        try:
+            latest_mood_note = await self._storage.get_latest_daily_mood_note()
+            if latest_mood_note is not None and latest_mood_note.note_text.strip():
+                age_hours = (now - latest_mood_note.created_at).total_seconds() / 3600.0
+                if -0.5 <= age_hours <= 12.0:
+                    bedtime_note_text = latest_mood_note.note_text.strip()
+        except Exception:
+            pass
         return format_main_context(
             now=now,
             global_state=self.state.global_state,
@@ -1795,6 +1804,7 @@ class EchoSeaRuntime:
                 if self._system_sense is not None
                 else ""
             ),
+            bedtime_note=bedtime_note_text,
         )
 
     async def _build_latest_alias_map(self) -> dict[str, str]:

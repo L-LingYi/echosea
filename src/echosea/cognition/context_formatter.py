@@ -161,6 +161,7 @@ def format_subconscious_context(
     cross_channel_hint: str = "",
     alias_map: dict[str, str] | None = None,
     system_sense_note: str = "",
+    bedtime_note: str = "",
 ) -> str:
     """Build explicit sectioned prompt input with source-tagged unified memories and self-alias awareness."""
     latest = latest_events[-1]
@@ -266,6 +267,8 @@ def format_subconscious_context(
             state_lines.append("- 本轮非@自称感知：否")
     if system_sense_note.strip():
         state_lines.append(f"- 系统体感：{system_sense_note.strip()}")
+    if bedtime_note.strip():
+        state_lines.append(f"- 昨晚睡前余温：{bedtime_note.strip()}")
     sections.append("[当前时间与状态]\n" + "\n".join(state_lines))
 
     hist_lines: list[str] = []
@@ -302,6 +305,7 @@ def format_main_context(
     extra_hint: str = "",
     alias_map: dict[str, str] | None = None,
     system_sense_note: str = "",
+    bedtime_note: str = "",
 ) -> str:
     """Build KV-prefix-cache-friendly cumulative intra-day context for the main speaker brain.
 
@@ -433,6 +437,8 @@ def format_main_context(
             state_lines.append("- 本轮非@自称感知：否")
     if system_sense_note.strip():
         state_lines.append(f"- 系统体感：{system_sense_note.strip()}")
+    if bedtime_note.strip():
+        state_lines.append(f"- 昨晚睡前余温：{bedtime_note.strip()}")
     sections.append("[当前时间与状态]\n" + "\n".join(state_lines))
 
     return "\n\n".join(sections)

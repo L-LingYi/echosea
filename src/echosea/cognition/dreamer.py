@@ -12,6 +12,7 @@ from echosea.cognition.prompt_loader import PromptLoader
 from echosea.domain.events import UnifiedEvent
 from echosea.domain.memory import (
     CorePersonaProposal,
+    DailyMoodNote,
     DynamicMeme,
     EpisodicMemory,
     LingeringThought,
@@ -133,6 +134,7 @@ class DreamReport:
     pruned_memes: int = 0
     proposal_added: CorePersonaProposal | None = None
     evicted_proposals: int = 0
+    bedtime_note_saved: DailyMoodNote | None = None
 
 
 def _parse_dream_json(raw: str, parsed: dict | None) -> dict:
@@ -519,6 +521,33 @@ class DreamConsolidator:
                         change_text[:80],
                         len(evicted),
                     )
+
+        # 7. Optional first-person bedtime mood note (<=80 chars) for next-day mood continuity
+        raw_bedtime = data.get("bedtime_note")
+        note_text = ""
+        mood_tag = "neutral"
+        if isinstance(raw_bedtime, dict):
+            note_text = str(raw_bedtime.get("note_text") or raw_bedtime.get("text") or "").strip()
+            mood_tag = str(raw_bedtime.get("mood_tag") or "neutral").strip() or "neutral"
+        elif isinstance(raw_bedtime, str):
+            note_text = raw_bedtime.strip()
+        if note_text:
+            if len(note_text) > 80:
+                note_text = note_text[:79].rstrip("，。；、 ") + "…"
+            mood_note = DailyMoodNote(
+                note_date=now.strftime("%Y-%m-%d"),
+                note_text=note_text,
+                mood_tag=mood_tag[:32],
+                created_at=now,
+            )
+            await self._storage.upsert_daily_mood_note(mood_note)
+            report.bedtime_note_saved = mood_note
+            logger.info(
+                "[睡前小记落库] date=%s | mood=%s | text=%s",
+                mood_note.note_date,
+                mood_note.mood_tag,
+                mood_note.note_text,
+            )
 
         if not parsed_ok or not data or len(report.episodes_added) == 0:
             raw_text = resp.text or ""
