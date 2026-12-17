@@ -106,9 +106,24 @@ class SnowLumaAdapter(OneBotV11Adapter):
     @staticmethod
     def _is_unsupported_api_error(exc: Exception) -> bool:
         msg = str(exc).lower()
+        # Per-message / parameter errors must NOT permanently disable react_emoji
+        per_msg_markers = (
+            "message not found",
+            "msg not found",
+            "not exist",
+            "invalid message",
+            "'retcode': 100",
+            '"retcode": 100',
+            "retcode=100",
+            "retcode: 100",
+            "参数错误",
+        )
+        if any(m in msg for m in per_msg_markers):
+            return False
         markers = (
             "unsupported",
-            "not found",
+            "action not found",
+            "api not found",
             "unknown action",
             "unknown api",
             "not implemented",

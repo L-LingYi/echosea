@@ -25,6 +25,7 @@ class SubconsciousThought(BaseModel):
     voice_accent: bool = False
     voice_tone: str = ""
     curiosity_query: str = ""
+    image_search_query: str = ""
     reply_target_id: str = ""
     reason: str = ""
     curiosity_notes: str = ""

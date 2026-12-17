@@ -278,6 +278,8 @@ class EchoSeaRuntime:
         self._group_fold_max_chars: int = 12000
         self._sleep_unread: dict[str, list[UnifiedEvent]] = {}
         self._recent_dm_pings: dict[str, deque[datetime]] = {}
+        self._web_image_sent_times: dict[str, deque[datetime]] = {}
+        self._web_image_seen_keys: dict[str, deque[tuple[datetime, str]]] = {}
         # Progressive auto-identity counters (daily valid msgs & two-way interactions)
         self._unprofiled_date: str = clock.now().strftime("%Y-%m-%d")
         self._unprofiled_daily_msgs: dict[str, int] = {}
@@ -895,7 +897,7 @@ class EchoSeaRuntime:
                 return "silent"
 
             if thought.intent == "react_emoji":
-                target_id = thought.reply_target_id or latest.event_id
+                target_id = self._resolve_valid_reply_target_id(channel_id, batch, thought.reply_target_id) or latest.event_id
                 emoji = thought.emoji or "128"
                 await self._gateway.send_reaction(channel_id, target_id, emoji)
                 logger.info("[轻互动] 频道=%s | 贴表情=%s -> msg=%s", channel_id, emoji, target_id)
@@ -931,7 +933,7 @@ class EchoSeaRuntime:
 
                 # Graceful degradation: never swallow send_sticker silently on empty/miss library!
                 if self._gateway.capabilities.can_react_emoji:
-                    target_id = thought.reply_target_id or latest.event_id
+                    target_id = self._resolve_valid_reply_target_id(channel_id, batch, thought.reply_target_id) or latest.event_id
                     fallback_emoji = thought.emoji or _semantic_emoji_for_sticker(query_tag, thought.monologue)
                     await self._gateway.send_reaction(channel_id, target_id, fallback_emoji)
                     logger.info(
@@ -974,13 +976,23 @@ class EchoSeaRuntime:
                 if matched_thought is not None
                 else ""
             )
+            web_img_query = str(getattr(thought, "image_search_query", "") or "").strip()
+            web_img_sent = False
+            if web_img_query and not voice_mode_active:
+                web_img_sent = await self._try_send_web_image(channel_id, web_img_query, now)
+            extra_parts = [p for p in [stimulus_hint] if p]
+            if web_img_sent:
+                turn_payload["image_search_query"] = web_img_query
+                extra_parts.append(
+                    f"你刚才已经顺手从网上找了张图发出去了（搜图词：{web_img_query}），顺口配一句自然口语吐槽就行，别提搜索过程"
+                )
             main_ctx = await self._build_main_context(
                 batch=batch,
                 ch_state=ch_state,
                 now=now,
                 cross_channel_hint=continuity_hint,
                 curiosity_notes=thought.curiosity_notes,
-                extra_hint=stimulus_hint,
+                extra_hint="；".join(extra_parts),
             )
             try:
                 res = await self._speaker.speak(
@@ -1120,6 +1132,92 @@ class EchoSeaRuntime:
 
             await self._storage.save_state(self.state)
             return "speak"
+
+    def _resolve_valid_reply_target_id(
+        self, channel_id: str, batch: SensoryBatch, raw_target_id: str
+    ) -> str:
+        """Validate reply_target_id against real inbound event_ids; fallback to latest real inbound event."""
+        valid_ids: set[str] = set()
+        for ev in (*batch.recent_history, *batch.events, *self._day_events.get(channel_id, ())):
+            eid = str(ev.event_id or "").strip()
+            if eid and not eid.startswith("bot-"):
+                valid_ids.add(eid)
+        candidate = str(raw_target_id or "").strip()
+        if candidate and candidate in valid_ids:
+            return candidate
+        for pool in (batch.events, batch.recent_history, list(self._day_events.get(channel_id, ()))):
+            for ev in reversed(pool):
+                eid = str(ev.event_id or "").strip()
+                if eid and not eid.startswith("bot-"):
+                    if candidate:
+                        logger.debug(
+                            "[reply_target_id纠偏] 频道=%s | 无效id=%r -> 回退最新入站id=%s",
+                            channel_id,
+                            candidate,
+                            eid,
+                        )
+                    return eid
+        return ""
+
+    async def _try_send_web_image(
+        self, channel_id: str, query: str, now: datetime
+    ) -> bool:
+        """Search and send one validated web image (sub_type=0) with anti-loop & dedup guards."""
+        clean_q = str(query or "").strip()
+        if not clean_q or not hasattr(self._gateway, "send_image_bytes"):
+            return False
+
+        # Anti-loop guard: max 3 web images per channel within 5 minutes
+        sent_q = self._web_image_sent_times.setdefault(channel_id, deque(maxlen=16))
+        while sent_q and (now - sent_q[0]).total_seconds() > 300.0:
+            sent_q.popleft()
+        if len(sent_q) >= 3:
+            logger.info("[网图防刷屏] 频道=%s | 5分钟内已发%d张，跳过本次搜图", channel_id, len(sent_q))
+            return False
+
+        # 10-minute dedup window for identical URL or sha256 hash
+        seen_q = self._web_image_seen_keys.setdefault(channel_id, deque(maxlen=64))
+        while seen_q and (now - seen_q[0][0]).total_seconds() > 600.0:
+            seen_q.popleft()
+        seen_keys = {k for _, k in seen_q}
+
+        web_client = getattr(self._world_sense, "_web", None) if self._world_sense is not None else None
+        if web_client is None or not hasattr(web_client, "search_web_images"):
+            from echosea.infra.web_client import LiveWebSense
+
+            web_client = LiveWebSense()
+
+        from echosea.infra.web_client import download_valid_web_image
+
+        try:
+            candidates = await asyncio.to_thread(web_client.search_web_images, clean_q, 5)
+        except Exception as exc:
+            logger.debug("[搜图失败] query=%r | err=%s", clean_q, exc)
+            return False
+
+        for url in candidates:
+            if url in seen_keys:
+                continue
+            dl = await asyncio.to_thread(download_valid_web_image, url)
+            if dl is None:
+                continue
+            img_bytes, sha = dl
+            if sha in seen_keys:
+                continue
+            try:
+                await self._gateway.send_image_bytes(channel_id, img_bytes, sub_type=0)
+            except Exception as exc:
+                logger.warning("[网图发送失败] channel=%s | err=%s", channel_id, exc)
+                return False
+            sent_q.append(now)
+            seen_q.append((now, url))
+            seen_q.append((now, sha))
+            self._record_bot_day_event(
+                channel_id, [f"[我顺手网上找了张图发出去：{clean_q}]"], now
+            )
+            logger.info("[网图发送] 频道=%s | query=%r | bytes=%d", channel_id, clean_q, len(img_bytes))
+            return True
+        return False
 
     async def _try_send_sticker(self, channel_id: str, query_tag: str) -> str | None:
         if self._sticker_repo is None or not self._gateway.capabilities.can_send_sticker:

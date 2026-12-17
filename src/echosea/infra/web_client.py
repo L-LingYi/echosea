@@ -397,6 +397,45 @@ class LiveWebSense:
                     errors.append(f"searxng: {exc}")
         return "none", [], errors
 
+
+    def search_web_images(self, query: str, max_results: int = 5) -> list[str]:
+        """Search web image URLs via existing Tavily API config (include_images=True)."""
+        cleaned = str(query or "").strip()
+        if not cleaned:
+            return []
+        api_key = os.getenv("TAVILY_API_KEY", "").strip()
+        if not api_key:
+            return []
+        payload = {
+            "api_key": api_key,
+            "query": cleaned,
+            "max_results": max(1, min(10, int(max_results))),
+            "include_images": True,
+        }
+        req = urllib.request.Request(
+            "https://api.tavily.com/search",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json", "User-Agent": _UA},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=self._search_timeout) as resp:
+                body = json.loads(resp.read().decode("utf-8"))
+        except Exception as exc:
+            logger.warning("[搜图] Tavily 搜图失败: %s", exc)
+            return []
+        urls: list[str] = []
+        seen: set[str] = set()
+        for item in body.get("images") or []:
+            raw_url = item.get("url") if isinstance(item, dict) else item
+            u = str(raw_url or "").strip()
+            if u.startswith(("http://", "https://")) and u not in seen:
+                seen.add(u)
+                urls.append(u)
+                if len(urls) >= max_results:
+                    break
+        return urls
+
     def _search_tavily(self, query: str, limit: int, api_key: str) -> list[WebSearchItem]:
         req = urllib.request.Request(
             "https://api.tavily.com/search",
@@ -550,3 +589,34 @@ class LiveWebSense:
         req = urllib.request.Request(url, headers=headers)
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return resp.read().decode("utf-8", errors="replace")
+
+
+def download_valid_web_image(
+    url: str,
+    *,
+    timeout: float = 8.0,
+    min_bytes: int = 5 * 1024,
+    max_bytes: int = 4 * 1024 * 1024,
+) -> tuple[bytes, str] | None:
+    """Download a candidate web image and validate HTTP 200, image Content-Type, and 5KB-4MB size."""
+    import hashlib
+
+    clean_url = str(url or "").strip()
+    if not clean_url.startswith(("http://", "https://")):
+        return None
+    req = urllib.request.Request(clean_url, headers={"User-Agent": _UA})
+    try:
+        with urllib.request.urlopen(req, timeout=min(8.0, float(timeout))) as resp:
+            status = getattr(resp, "status", 200)
+            if status != 200:
+                return None
+            ctype = str(resp.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            if ctype not in ("image/jpeg", "image/jpg", "image/png", "image/webp", "image/gif"):
+                return None
+            data = resp.read(max_bytes + 1)
+    except Exception as exc:
+        logger.debug("[搜图下载] 下载候选图失败 | url=%s | err=%s", clean_url[:100], exc)
+        return None
+    if len(data) < min_bytes or len(data) > max_bytes:
+        return None
+    return data, hashlib.sha256(data).hexdigest()

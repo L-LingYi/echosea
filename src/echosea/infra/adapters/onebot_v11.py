@@ -578,6 +578,25 @@ class OneBotV11Adapter:
         data = await self.call_rpc(action, {key: int(target) if target.isdigit() else target, "message": seg})
         return str(data.get("message_id", ""))
 
+    async def send_image_bytes(
+        self, channel_id: str, image_bytes: bytes, *, sub_type: int = 0
+    ) -> str:
+        """Send raw image bytes as a standard OneBot image segment (sub_type=0 for web images)."""
+        if self.shadow_mode:
+            logger.info("[SHADOW] send_image_bytes(%s): %d bytes", channel_id, len(image_bytes))
+            return "shadow-blocked"
+        if not image_bytes:
+            return ""
+        import base64
+
+        b64 = base64.b64encode(image_bytes).decode("ascii")
+        kind, target = self._parse_channel(channel_id)
+        action = "send_private_msg" if kind == "dm" else "send_group_msg"
+        key = "user_id" if kind == "dm" else "group_id"
+        seg = [{"type": "image", "data": {"file": f"base64://{b64}", "sub_type": int(sub_type)}}]
+        data = await self.call_rpc(action, {key: int(target) if target.isdigit() else target, "message": seg})
+        return str(data.get("message_id", ""))
+
     async def send_poke(self, channel_id: str, target_user_id: str) -> None:
         return None  # Implemented in SnowLumaAdapter subclass
 
