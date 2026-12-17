@@ -234,6 +234,25 @@ def _unescape_cq(value: str) -> str:
     )
 
 
+def format_ban_duration(seconds: int) -> str:
+    """Format ban duration seconds into natural Chinese duration text."""
+    sec = max(0, int(seconds or 0))
+    if sec <= 0:
+        return "0秒"
+    if sec < 60:
+        return f"{sec}秒"
+    if sec < 3600:
+        mins, rem = divmod(sec, 60)
+        return f"{mins}分{rem}秒" if rem else f"{mins}分钟"
+    if sec < 86400:
+        hours, rem = divmod(sec, 3600)
+        mins = rem // 60
+        return f"{hours}小时{mins}分钟" if mins else f"{hours}小时"
+    days, rem = divmod(sec, 86400)
+    hours = rem // 3600
+    return f"{days}天{hours}小时" if hours else f"{days}天"
+
+
 def _render_face(face_id: Any) -> str:
     fid = str(face_id or "").strip()
     label = QQ_FACE_MAP.get(fid)
@@ -551,6 +570,77 @@ def parse_onebot_payload(
                         "target_user_id": target_id,
                         "target_is_bot": target_is_bot,
                         "is_direct_to_bot": target_is_bot,
+                    },
+                ),
+                None,
+            )
+        if notice_type == "group_ban":
+            gid = payload.get("group_id")
+            if not gid:
+                return None, None
+            ban_sub = sub_type.strip().lower()
+            if ban_sub not in ("ban", "lift_ban"):
+                return None, None
+            raw_uid = payload.get("user_id")
+            target_uid = str(raw_uid if raw_uid is not None else "").strip()
+            raw_op = payload.get("operator_id")
+            operator_id = str(raw_op if raw_op is not None else "").strip()
+            try:
+                duration = max(0, int(payload.get("duration") or 0))
+            except (TypeError, ValueError):
+                duration = 0
+            if ban_sub == "lift_ban":
+                duration = 0
+            is_whole_ban = target_uid in ("", "0")
+            is_self_ban = bool((self_id and target_uid == self_id) or is_whole_ban)
+            short_op = (
+                operator_id[-4:]
+                if len(operator_id) > 6
+                else (operator_id or "管理员")
+            )
+            short_target = (
+                target_uid[-4:]
+                if len(target_uid) > 6
+                else (target_uid or "群友")
+            )
+            if is_whole_ban:
+                text = (
+                    f"[系统：{short_op} 开启了全员禁言]"
+                    if ban_sub == "ban"
+                    else f"[系统：{short_op} 解除了全员禁言]"
+                )
+            elif is_self_ban:
+                text = (
+                    f"[系统：你被 {short_op} 禁言了 {format_ban_duration(duration)}]"
+                    if ban_sub == "ban"
+                    else f"[系统：{short_op} 解除了你的禁言]"
+                )
+            else:
+                text = (
+                    f"[系统：{short_target} 被 {short_op} 禁言了 {format_ban_duration(duration)}]"
+                    if ban_sub == "ban"
+                    else f"[系统：{short_op} 解除了 {short_target} 的禁言]"
+                )
+            return (
+                UnifiedEvent(
+                    event_id=f"group_ban-{gid}-{ban_sub}-{target_uid or 'all'}-{int(now.timestamp())}",
+                    event_type=EventType.SYSTEM,
+                    platform=platform,
+                    channel_id=f"group:{gid}",
+                    channel_type="group",
+                    timestamp=now,
+                    text=text,
+                    raw_meta={
+                        "notice_type": "group_ban",
+                        "sub_type": ban_sub,
+                        "group_id": str(gid),
+                        "target_user_id": target_uid,
+                        "operator_id": operator_id,
+                        "platform_user_id": operator_id,
+                        "duration": duration,
+                        "is_whole_ban": is_whole_ban,
+                        "is_self_ban": is_self_ban,
+                        "is_direct_to_bot": is_self_ban,
                     },
                 ),
                 None,

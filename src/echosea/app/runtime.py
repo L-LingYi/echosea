@@ -38,6 +38,7 @@ from echosea.cognition.world_sense import WorldSenseEngine
 from echosea.domain.events import EventType, UnifiedEvent
 from echosea.domain.memory import FeedbackOutcome, IdentityProfile, UtteranceFeedback, WorldContextItem
 from echosea.domain.state import AgentState, CircadianConfig, GlobalState
+from echosea.infra.adapters.onebot_parser import format_ban_duration
 from echosea.infra.adapters.qq_guard import QQGuard
 from echosea.infra.adapters.sticker_repo import MAX_STICKER_BYTES, StickerRepo
 from echosea.infra.media_clients import OpenAICompatSTT, sanitize_for_tts
@@ -308,6 +309,11 @@ class EchoSeaRuntime:
         self._used_proactive_ids: set[str] = set()
         self._last_channel_activity: dict[str, datetime] = {}
         self._channel_names: dict[str, str] = {}
+        # Group ban / mute tracking & anti-spam intimacy deduction cooldown
+        self._channel_muted_until: dict[str, datetime] = {}
+        self._channel_mute_info: dict[str, dict[str, Any]] = {}
+        self._ban_intimacy_cooldown: dict[tuple[str, str], datetime] = {}
+        self._ban_protected_close_friends: set[str] = set()
         # Cross-channel self-repetition guard (only bot's own sent bubbles within 15m)
         self._recent_bot_bubbles: deque[tuple[datetime, str]] = deque(maxlen=16)
         # Per-acquaintance last interaction (canonical_id -> (channel_id, channel_type, timestamp))
@@ -464,7 +470,14 @@ class EchoSeaRuntime:
         except Exception:
             pass
         await self.resolve_channel_name(enriched.channel_id, event=enriched)
-        if enriched.sender is None and enriched.event_type != EventType.FRIEND_REQUEST:
+        notice_type = str((enriched.raw_meta or {}).get("notice_type") or "")
+        is_group_ban = enriched.event_type == EventType.SYSTEM and notice_type == "group_ban"
+
+        if (
+            enriched.sender is None
+            and enriched.event_type != EventType.FRIEND_REQUEST
+            and not is_group_ban
+        ):
             auto_prof = await self._maybe_auto_create_identity(enriched, now, two_way=False)
             if auto_prof is not None:
                 enriched = await self._identity.enrich(
@@ -476,8 +489,17 @@ class EchoSeaRuntime:
             for att in enriched.attachments
         ):
             enriched = await self._enrich_inbound_voice_event(enriched)
-        self._day_events.setdefault(enriched.channel_id, deque(maxlen=500)).append(enriched)
-        self._spawn(self._persist_day_event(enriched.channel_id, enriched))
+
+        if is_group_ban:
+            enriched, should_evaluate = await self._handle_group_ban_notice(enriched, now)
+            self._day_events.setdefault(enriched.channel_id, deque(maxlen=500)).append(enriched)
+            self._spawn(self._persist_day_event(enriched.channel_id, enriched))
+            if not should_evaluate:
+                self._buffer.record_bot_utterance(enriched)
+                return
+        else:
+            self._day_events.setdefault(enriched.channel_id, deque(maxlen=500)).append(enriched)
+            self._spawn(self._persist_day_event(enriched.channel_id, enriched))
 
         if enriched.event_type == EventType.FRIEND_REQUEST:
             await self._handle_friend_request(enriched)
@@ -485,10 +507,18 @@ class EchoSeaRuntime:
 
         if (
             enriched.event_type == EventType.SYSTEM
-            and str((enriched.raw_meta or {}).get("notice_type") or "")
-            in ("group_increase", "group_decrease")
+            and notice_type in ("group_increase", "group_decrease")
         ):
             self._buffer.record_bot_utterance(enriched)
+            return
+
+        # Physical mute guard: still observe & record messages, skip outbound cognition to save tokens
+        if self.is_channel_muted(enriched.channel_id, now):
+            self._buffer.record_bot_utterance(enriched)
+            logger.info(
+                "[禁言静默保护] 频道=%s | 禁言期内仅旁观记录，跳过出站决策",
+                enriched.channel_id,
+            )
             return
 
         if (
@@ -552,6 +582,213 @@ class EchoSeaRuntime:
 
         self._buffer.push(enriched)
         self._schedule_debounce(enriched.channel_id)
+
+    def is_channel_muted(self, channel_id: str, now: datetime | None = None) -> bool:
+        """Return True if bot is currently muted in channel_id; auto-clear expired mutes."""
+        until = self._channel_muted_until.get(channel_id)
+        if until is None:
+            return False
+        cur = now or self._clock.now()
+        if cur < until:
+            return True
+        self._channel_muted_until.pop(channel_id, None)
+        self._channel_mute_info.pop(channel_id, None)
+        return False
+
+    async def _resolve_user_readable_name(
+        self, platform: str, user_id: str, group_id: str = ""
+    ) -> str:
+        uid = str(user_id or "").strip()
+        if not uid or uid == "0":
+            return "管理员"
+        try:
+            prof = await self._storage.resolve_identity(platform, uid)
+            if prof is not None and prof.primary_alias:
+                return prof.primary_alias.strip()
+        except Exception:
+            pass
+        if group_id and hasattr(self._gateway, "get_group_member_list"):
+            try:
+                members = await self._gateway.get_group_member_list(group_id)
+                for m in members or []:
+                    if str(m.get("user_id") or "").strip() == uid:
+                        name = str(m.get("card") or m.get("nickname") or "").strip()
+                        if name:
+                            return name
+            except Exception:
+                pass
+        return uid[-4:] if len(uid) > 6 else uid
+
+    async def _handle_group_ban_notice(
+        self, event: UnifiedEvent, now: datetime
+    ) -> tuple[UnifiedEvent, bool]:
+        """Handle QQ group_ban / lift_ban notices: readable text, mute guard, and dynamic intimacy."""
+        meta = dict(event.raw_meta or {})
+        channel_id = event.channel_id
+        gid = str(meta.get("group_id") or "").strip()
+        sub_type = str(meta.get("sub_type") or "").strip().lower()
+        target_uid = str(meta.get("target_user_id") or "").strip()
+        operator_id = str(meta.get("operator_id") or "").strip()
+        try:
+            duration = max(0, int(meta.get("duration") or 0))
+        except (TypeError, ValueError):
+            duration = 0
+        is_whole_ban = bool(meta.get("is_whole_ban"))
+        is_self_ban = bool(meta.get("is_self_ban"))
+
+        operator_name = await self._resolve_user_readable_name(
+            event.platform, operator_id, gid
+        )
+        target_name = (
+            ""
+            if (is_whole_ban or is_self_ban)
+            else await self._resolve_user_readable_name(event.platform, target_uid, gid)
+        )
+
+        if is_whole_ban:
+            text = (
+                f"[系统：{operator_name} 开启了全员禁言]"
+                if sub_type == "ban"
+                else f"[系统：{operator_name} 解除了全员禁言]"
+            )
+        elif is_self_ban:
+            text = (
+                f"[系统：你被 {operator_name} 禁言了 {format_ban_duration(duration)}]"
+                if sub_type == "ban"
+                else f"[系统：{operator_name} 解除了你的禁言]"
+            )
+        else:
+            text = (
+                f"[系统：{target_name} 被 {operator_name} 禁言了 {format_ban_duration(duration)}]"
+                if sub_type == "ban"
+                else f"[系统：{operator_name} 解除了 {target_name} 的禁言]"
+            )
+
+        updated_meta = {
+            **meta,
+            "operator_name": operator_name,
+            "target_name": target_name,
+        }
+        updated_event = event.model_copy(update={"text": text, "raw_meta": updated_meta})
+
+        # 1. Self or whole-group ban -> activate physical mute guard
+        if is_self_ban and sub_type == "ban":
+            muted_until = (
+                now + timedelta(days=30)
+                if (is_whole_ban and duration <= 0)
+                else now + timedelta(seconds=max(1, duration))
+            )
+            self._channel_muted_until[channel_id] = muted_until
+            self._channel_mute_info[channel_id] = {
+                "operator_id": operator_id,
+                "operator_name": operator_name,
+                "duration": duration,
+                "banned_at": now,
+                "is_whole_ban": is_whole_ban,
+            }
+            existing_task = self._debounce_tasks.pop(channel_id, None)
+            if existing_task is not None and not existing_task.done():
+                existing_task.cancel()
+
+            if not is_whole_ban:
+                self.state.global_state.energy = max(
+                    0.0, round(self.state.global_state.energy - 5.0, 2)
+                )
+                if operator_id:
+                    cooldown_key = (channel_id, operator_id)
+                    last_deduct = self._ban_intimacy_cooldown.get(cooldown_key)
+                    if last_deduct is None or (now - last_deduct).total_seconds() >= 300.0:
+                        try:
+                            prof = await self._storage.resolve_identity(
+                                event.platform, operator_id
+                            )
+                        except Exception:
+                            prof = None
+                        if prof is not None:
+                            orig = float(prof.intimacy)
+                            if orig >= 0.70:
+                                self._ban_protected_close_friends.add(prof.canonical_id)
+                            is_close = orig >= 0.70 or prof.canonical_id in self._ban_protected_close_friends
+                            if duration <= 600:
+                                delta = -0.02 if is_close else -0.05
+                            elif duration <= 3600:
+                                delta = -0.04 if is_close else -0.08
+                            else:
+                                delta = -0.06 if is_close else -0.12
+                            new_val = orig + delta
+                            if is_close:
+                                new_val = max(0.55, new_val)
+                            new_val = max(0.05, min(1.0, round(new_val, 4)))
+                            prof.intimacy = new_val
+                            prof.updated_at = now
+                            await self._storage.upsert_identity(prof)
+                            self.refresh_identity_channel_names(prof)
+                            self._ban_intimacy_cooldown[cooldown_key] = now
+                            if updated_event.sender is not None and updated_event.sender.canonical_id == prof.canonical_id:
+                                updated_event = updated_event.model_copy(
+                                    update={
+                                        "sender": updated_event.sender.model_copy(
+                                            update={"intimacy": new_val}
+                                        )
+                                    }
+                                )
+                            logger.info(
+                                "[禁言好感反馈] 频道=%s | 操作人=%s | 时长=%ds | 亲密度 %.2f -> %.2f",
+                                channel_id,
+                                operator_name,
+                                duration,
+                                orig,
+                                new_val,
+                            )
+            return updated_event, False
+
+        # 2. Self or whole-group lift_ban -> clear mute state
+        if is_self_ban and sub_type == "lift_ban":
+            prev_info = self._channel_mute_info.pop(channel_id, None)
+            prev_until = self._channel_muted_until.pop(channel_id, None)
+
+            if (
+                not is_whole_ban
+                and prev_info is not None
+                and prev_until is not None
+                and now < prev_until
+                and operator_id
+                and operator_id != str(prev_info.get("operator_id") or "")
+            ):
+                try:
+                    rescuer = await self._storage.resolve_identity(
+                        event.platform, operator_id
+                    )
+                except Exception:
+                    rescuer = None
+                if rescuer is not None:
+                    orig = float(rescuer.intimacy)
+                    new_val = min(1.0, round(orig + 0.02, 4))
+                    rescuer.intimacy = new_val
+                    rescuer.updated_at = now
+                    await self._storage.upsert_identity(rescuer)
+                    self.refresh_identity_channel_names(rescuer)
+                    if updated_event.sender is not None and updated_event.sender.canonical_id == rescuer.canonical_id:
+                        updated_event = updated_event.model_copy(
+                            update={
+                                "sender": updated_event.sender.model_copy(
+                                    update={"intimacy": new_val}
+                                )
+                            }
+                        )
+                    logger.info(
+                        "[解禁解围回暖] 频道=%s | 解围人=%s | 亲密度 %.2f -> %.2f",
+                        channel_id,
+                        operator_name,
+                        orig,
+                        new_val,
+                    )
+
+            # Single-target self lift_ban enters one normal subconscious check; whole-group lift_ban stays quiet
+            return updated_event, (not is_whole_ban)
+
+        # 3. Third-party ban/lift_ban -> passive group context only
+        return updated_event, False
 
     async def _handle_friend_request(self, event: UnifiedEvent) -> None:
         flag = str(event.raw_meta.get("flag", ""))
@@ -973,6 +1210,8 @@ class EchoSeaRuntime:
                 return "empty"
 
             now = self._clock.now()
+            if self.is_channel_muted(channel_id, now):
+                return "muted"
             self.state.global_state.drift_to(now, self._circadian)
             ch_state = self.state.get_channel(channel_id, now)
             ch_state.drift_to(now)
@@ -1503,6 +1742,7 @@ class EchoSeaRuntime:
             persona_name=persona_name,
             last_woken_at=self._last_woken_at,
             post_wake_delay_seconds=post_wake_delay_seconds,
+            is_channel_muted=self.is_channel_muted,
         )
         now = self._clock.now()
         for item in results:
@@ -1548,6 +1788,8 @@ class EchoSeaRuntime:
             return False
 
         now = self._clock.now()
+        if self.is_channel_muted(channel_id, now):
+            return False
         self.state.global_state.drift_to(now, self._circadian)
         if self._circadian.is_sleep_window(now.hour):
             return False

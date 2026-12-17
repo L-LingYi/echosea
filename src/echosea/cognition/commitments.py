@@ -306,6 +306,7 @@ async def execute_due_commitments(
     persona_name: str = "小呆呆",
     last_woken_at: datetime | None = None,
     post_wake_delay_seconds: float | None = None,
+    is_channel_muted: Any | None = None,
 ) -> list[dict[str, Any]]:
     """Expire stale commitments and idempotently execute due commitments when awake."""
     now = clock.now()
@@ -343,6 +344,13 @@ async def execute_due_commitments(
     # 3. Execute due commitments (with 1-5m natural post-wake cushion)
     for cm in still_pending:
         if cm.due_at > now:
+            continue
+        if is_channel_muted is not None and is_channel_muted(cm.channel_id, now):
+            logger.info(
+                "[小约定禁言顺延] id=%s | 频道=%s | 当前处于禁言期，暂跳过发送",
+                cm.id,
+                cm.channel_id,
+            )
             continue
 
         # Anthropomorphic fade-out for ignored daily commitments
