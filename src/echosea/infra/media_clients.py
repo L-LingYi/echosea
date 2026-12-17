@@ -129,6 +129,49 @@ def split_tts_segments(text: str, *, max_chars: int = 120) -> list[str]:
     return segments
 
 
+
+def _strip_id3v2(data: bytes) -> bytes:
+    """Strip leading ID3v2 tag header (including optional footer) from an MP3 chunk."""
+    if len(data) < 10 or data[:3] != b"ID3":
+        return data
+    flags = data[5]
+    # Synchsafe 28-bit integer in bytes 6..9
+    size = (
+        ((data[6] & 0x7F) << 21)
+        | ((data[7] & 0x7F) << 14)
+        | ((data[8] & 0x7F) << 7)
+        | (data[9] & 0x7F)
+    )
+    end = 10 + size + (10 if (flags & 0x10) else 0)
+    return data[end:] if end < len(data) else data
+
+
+def _strip_id3v1(data: bytes) -> bytes:
+    """Strip trailing 128-byte ID3v1 tag if present."""
+    if len(data) > 128 and data[-128:-125] == b"TAG":
+        return data[:-128]
+    return data
+
+
+def merge_mp3_chunks(chunks: list[bytes]) -> bytes:
+    """Safely concatenate MP3 segments without duplicating ID3v2/ID3v1 headers."""
+    non_empty = [c for c in chunks if c]
+    if not non_empty:
+        return b""
+    if len(non_empty) == 1:
+        return non_empty[0]
+    out: list[bytes] = []
+    last_idx = len(non_empty) - 1
+    for idx, chunk in enumerate(non_empty):
+        part = chunk
+        if idx > 0:
+            part = _strip_id3v2(part)
+        if idx < last_idx:
+            part = _strip_id3v1(part)
+        out.append(part)
+    return b"".join(out)
+
+
 class DoubaoSeedICLTTS:
     """Volcengine Doubao voice-clone TTS (`seed-icl-2.0`), supporting V3 unidirectional and V1 APIs."""
 
@@ -157,7 +200,9 @@ class DoubaoSeedICLTTS:
         if not cleaned:
             return TTSResult(audio_bytes=b"", char_count=0, segments=0)
 
-        segments = split_tts_segments(cleaned, max_chars=120)
+        is_v3 = "/api/v3/tts/" in self._endpoint
+        seg_max_chars = 450 if is_v3 else 120
+        segments = split_tts_segments(cleaned, max_chars=seg_max_chars)
         if not segments:
             return TTSResult(audio_bytes=b"", char_count=0, segments=0)
 
@@ -179,7 +224,7 @@ class DoubaoSeedICLTTS:
         chars = sum(len(s) for s in segments)
         self.total_chars += chars
         return TTSResult(
-            audio_bytes=b"".join(chunks),
+            audio_bytes=merge_mp3_chunks(chunks),
             audio_format="mp3",
             char_count=chars,
             segments=len(segments),
@@ -474,7 +519,64 @@ class OpenAICompatVision:
 
 
 class OpenAICompatSTT:
-    """Placeholder Whisper-compatible STT port."""
+    """Optional Whisper-compatible STT client (gracefully returns empty when unconfigured)."""
 
-    async def transcribe(self, audio_bytes: bytes, *, fmt: str = "amr") -> STTResult:
-        return STTResult(text="", confidence=0.0)
+    def __init__(
+        self,
+        *,
+        endpoint: str = "",
+        api_key: str = "",
+        model: str = "",
+        timeout: float = 20.0,
+    ) -> None:
+        self._endpoint = (
+            endpoint or os.getenv("STT_API_URL", "").strip()
+        )
+        self._api_key = (
+            api_key or os.getenv("STT_API_KEY", "").strip()
+        )
+        self._model = model or os.getenv("STT_MODEL", "").strip() or "whisper-1"
+        self._timeout = float(timeout)
+
+    @property
+    def is_configured(self) -> bool:
+        return bool(self._endpoint and self._api_key)
+
+    async def transcribe(self, audio_bytes: bytes, *, fmt: str = "mp3") -> STTResult:
+        if not audio_bytes or not self.is_configured:
+            return STTResult(text="", confidence=0.0)
+        try:
+            return await asyncio.to_thread(self._call_stt, audio_bytes, fmt)
+        except Exception as exc:
+            logger.warning("[语音识别] STT 转写失败，静默降级: %s", exc)
+            return STTResult(text="", confidence=0.0)
+
+    def _call_stt(self, audio_bytes: bytes, fmt: str) -> STTResult:
+        boundary = f"----EchoSeaSTT{uuid.uuid4().hex}"
+        safe_ext = (fmt or "mp3").lstrip(".").lower() or "mp3"
+        parts = [
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="model"\r\n\r\n'
+            f"{self._model}\r\n".encode("utf-8"),
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="file"; filename="voice.{safe_ext}"\r\n'
+            f"Content-Type: application/octet-stream\r\n\r\n".encode("utf-8")
+            + audio_bytes
+            + b"\r\n",
+            f"--{boundary}--\r\n".encode("utf-8"),
+        ]
+        body = b"".join(parts)
+        req = urllib.request.Request(
+            self._endpoint,
+            data=body,
+            headers={
+                "Content-Type": f"multipart/form-data; boundary={boundary}",
+                "Authorization": f"Bearer {self._api_key}",
+                "User-Agent": _UA,
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=self._timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        text = str(data.get("text") or "").strip()
+        return STTResult(text=text, confidence=0.9 if text else 0.0)

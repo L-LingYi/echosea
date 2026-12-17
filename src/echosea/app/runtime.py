@@ -40,7 +40,7 @@ from echosea.domain.memory import FeedbackOutcome, IdentityProfile, UtteranceFee
 from echosea.domain.state import AgentState, CircadianConfig, GlobalState
 from echosea.infra.adapters.qq_guard import QQGuard
 from echosea.infra.adapters.sticker_repo import MAX_STICKER_BYTES, StickerRepo
-from echosea.infra.media_clients import sanitize_for_tts
+from echosea.infra.media_clients import OpenAICompatSTT, sanitize_for_tts
 from echosea.ports.clock import Clock
 from echosea.ports.gateway import GatewayPort
 from echosea.ports.media import TTSPort
@@ -157,6 +157,50 @@ def assemble_voice_text(
     return window.rstrip()
 
 
+def split_long_bubbles_for_text_fallback(
+    bubbles: list[str], *, max_bubble_chars: int = 80
+) -> list[str]:
+    """Split long voice-intended paragraphs into short chat bubbles when TTS falls back to text."""
+    out: list[str] = []
+    limit = max(20, int(max_bubble_chars))
+    for raw in bubbles:
+        s = str(raw or "").strip()
+        if not s:
+            continue
+        if len(s) <= limit:
+            out.append(s)
+            continue
+        # First split by newlines, then by sentence-ending punctuation
+        remaining = s
+        while remaining:
+            if len(remaining) <= limit:
+                out.append(remaining)
+                break
+            window = remaining[:limit]
+            cut = -1
+            for ch in ("\n", "。", "！", "？", "!", "?", "…"):
+                idx = window.rfind(ch)
+                if idx > cut:
+                    cut = idx
+            if cut >= max(10, limit // 4):
+                piece = remaining[: cut + 1].strip()
+                remaining = remaining[cut + 1 :].strip()
+            else:
+                for ch in ("，", ",", "；", ";", " "):
+                    idx = window.rfind(ch)
+                    if idx > cut:
+                        cut = idx
+                if cut >= max(10, limit // 3):
+                    piece = remaining[: cut + 1].strip()
+                    remaining = remaining[cut + 1 :].strip()
+                else:
+                    piece = window.strip()
+                    remaining = remaining[limit:].strip()
+            if piece:
+                out.append(piece)
+    return out
+
+
 async def _default_fetch_image(url: str) -> bytes:
     if not url.startswith(("http://", "https://")):
         return b""
@@ -183,6 +227,7 @@ class EchoSeaRuntime:
         sticker_repo: StickerRepo | None = None,
         vision: Any | None = None,
         tts: TTSPort | None = None,
+        stt: Any | None = None,
         guard: QQGuard | None = None,
         redis_cache: Any | None = None,
         router: Any | None = None,
@@ -233,6 +278,7 @@ class EchoSeaRuntime:
             else (getattr(sticker_repo, "_vision", None) if sticker_repo is not None else None)
         )
         self._tts = tts
+        self._stt = stt if stt is not None else OpenAICompatSTT()
         self._guard = guard or getattr(gateway, "_guard", None)
         self._redis_cache = redis_cache
         self._router = router
@@ -266,6 +312,8 @@ class EchoSeaRuntime:
         self._recent_bot_bubbles: deque[tuple[datetime, str]] = deque(maxlen=16)
         # Per-acquaintance last interaction (canonical_id -> (channel_id, channel_type, timestamp))
         self._person_last_interaction: dict[str, tuple[str, str, datetime]] = {}
+        # Non-hot group vision rate limit: channel_id -> recent call timestamps (max 3 / 60s)
+        self._non_hot_vision_timestamps: dict[str, deque[datetime]] = {}
 
         self._started_at: datetime = clock.now()
         self.last_active_at: datetime | None = None
@@ -423,6 +471,11 @@ class EchoSeaRuntime:
                     event,
                     display_name=str(event.raw_meta.get("display_name", "")),
                 )
+        if enriched.attachments and any(
+            str(att.get("type") or "").strip().lower() == "record"
+            for att in enriched.attachments
+        ):
+            enriched = await self._enrich_inbound_voice_event(enriched)
         self._day_events.setdefault(enriched.channel_id, deque(maxlen=500)).append(enriched)
         self._spawn(self._persist_day_event(enriched.channel_id, enriched))
 
@@ -764,6 +817,70 @@ class EchoSeaRuntime:
             return True
         return False
 
+    async def _enrich_inbound_voice_event(self, event: UnifiedEvent) -> UnifiedEvent:
+        """Transcribe inbound QQ voice (`record`) via STT when configured, else degrade gracefully."""
+        record_att = next(
+            (
+                att
+                for att in (event.attachments or [])
+                if str(att.get("type") or "").strip().lower() == "record"
+            ),
+            None,
+        )
+        if record_att is None:
+            return event
+
+        transcript = ""
+        stt = self._stt
+        if stt is not None and getattr(stt, "is_configured", False):
+            url = str(record_att.get("url") or "").strip()
+            file_id = str(record_att.get("file") or "").strip()
+            if not url.startswith(("http://", "https://")) and file_id.startswith(
+                ("http://", "https://")
+            ):
+                url = file_id
+            if not url.startswith(("http://", "https://")) and file_id and hasattr(
+                self._gateway, "get_record_url"
+            ):
+                try:
+                    url = await self._gateway.get_record_url(file_id, out_format="mp3")
+                except Exception as exc:
+                    logger.debug("[语音识别] get_record_url 失败: %s", exc)
+            if url.startswith(("http://", "https://")):
+                try:
+                    audio_bytes = await asyncio.wait_for(
+                        self._fetch_image(url), timeout=10.0
+                    )
+                    if audio_bytes:
+                        res = await asyncio.wait_for(
+                            stt.transcribe(audio_bytes, fmt="mp3"), timeout=20.0
+                        )
+                        transcript = str(getattr(res, "text", "") or "").strip()
+                except Exception as exc:
+                    logger.warning("[语音识别] 下载/转写失败，走降级占位: %s", exc)
+
+        voice_note = (
+            f"[语音消息：{transcript}]"
+            if transcript
+            else "[发了一条语音消息（暂时没听清内容）]"
+        )
+        new_text = (
+            f"{event.text.strip()} {voice_note}".strip()
+            if event.text.strip()
+            else voice_note
+        )
+        if hasattr(self._gateway, "update_cached_message_text") and event.event_id:
+            self._gateway.update_cached_message_text(event.event_id, new_text)
+        return event.model_copy(
+            update={
+                "text": new_text,
+                "raw_meta": {
+                    **(event.raw_meta or {}),
+                    "voice_transcript": transcript,
+                },
+            }
+        )
+
     async def _maybe_enrich_batch_vision(
         self, batch: SensoryBatch, ch_state: Any, now: datetime
     ) -> None:
@@ -791,6 +908,27 @@ class EchoSeaRuntime:
                 break
         if target_ev is None or not target_url:
             return
+
+        # Non-hot, non-DM, non-@ group images are throttled to max 3 calls per 60s per channel
+        latest = batch.events[-1]
+        is_exempt = (
+            latest.channel_type == "dm"
+            or ch_state.is_in_active_thread(now)
+            or any(e.is_direct_to_bot() for e in batch.events)
+        )
+        if not is_exempt:
+            dq = self._non_hot_vision_timestamps.setdefault(target_ev.channel_id, deque())
+            while dq and (now - dq[0]).total_seconds() >= 60.0:
+                dq.popleft()
+            if len(dq) >= 3:
+                logger.info(
+                    "[看图] 非热聊群聊看图限流跳过 | 频道=%s | 60s内已调用=%d",
+                    target_ev.channel_id,
+                    len(dq),
+                )
+                return
+            dq.append(now)
+
         try:
             img_bytes = await asyncio.wait_for(self._fetch_image(target_url), timeout=10.0)
             if not img_bytes:
@@ -806,6 +944,13 @@ class EchoSeaRuntime:
             desc = str(getattr(res, "description", "") or "").strip()
             if desc:
                 target_ev.raw_meta["vision_desc"] = desc
+                if hasattr(self._gateway, "update_cached_message_text") and target_ev.event_id:
+                    updated_summary = " ".join(
+                        p for p in [target_ev.text.strip(), f"[图片画面：{desc}]"] if p
+                    )
+                    self._gateway.update_cached_message_text(
+                        target_ev.event_id, updated_summary
+                    )
                 logger.info(
                     "[看图] 频道=%s | 描述=%r",
                     target_ev.channel_id,
@@ -1035,12 +1180,15 @@ class EchoSeaRuntime:
                         meme_ids=res.used_meme_ids,
                     )
                 else:
-                    # Voice failed or sanitized empty -> gracefully fall back to text bubble
+                    # Voice failed or sanitized empty -> split long voice script into short chat bubbles
+                    fallback_bubbles = split_long_bubbles_for_text_fallback(
+                        res.planned_bubbles, max_bubble_chars=80
+                    )
                     sent, interrupted, dropped, fb = await self._speaker.deliver_text_bubbles(
                         batch=batch,
                         thought=thought,
                         state=self.state,
-                        bubbles=res.planned_bubbles,
+                        bubbles=fallback_bubbles or res.planned_bubbles,
                         meme_ids=res.used_meme_ids,
                     )
                     res.sent_bubbles = sent

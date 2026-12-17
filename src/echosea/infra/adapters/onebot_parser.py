@@ -598,10 +598,12 @@ def parse_onebot_payload(
                     channel_id=f"group:{gid}" if gid else f"dm:{uid}",
                     channel_type="group" if gid else "dm",
                     timestamp=now,
-                    text="",
+                    text="撤回了一条消息",
                     raw_meta={
                         "platform_user_id": uid,
+                        "group_id": str(gid or ""),
                         "recalled_message_id": str(payload.get("message_id", "")),
+                        "is_direct_to_bot": False,
                     },
                 ),
                 None,

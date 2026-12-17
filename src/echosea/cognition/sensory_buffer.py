@@ -44,10 +44,14 @@ class SensoryBuffer:
         *,
         in_active_thread: bool = False,
     ) -> float:
-        """Shorter wait for direct mentions or active threads, longer for group chatter."""
+        """Merge rapid same-sender multi-bubble bursts smoothly while keeping DM snappy."""
         pending = self._pending.get(channel_id, [])
+        is_group = channel_id.startswith("group:") or any(
+            e.channel_type == "group" for e in pending
+        )
         if any(e.is_direct_to_bot() for e in pending) or in_active_thread:
-            return 1.2
+            # In group chat, wait ~2.0s so a user splitting 2-3 short lines merges cleanly
+            return 2.0 if is_group else 1.2
         return 3.0
 
     def drain(self, channel_id: str) -> SensoryBatch | None:

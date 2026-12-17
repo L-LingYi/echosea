@@ -408,16 +408,67 @@ class OneBotV11Adapter:
         return segments or [{"type": "text", "data": {"text": text}}]
 
     # --- Inbound Handling + Quote Cache / get_msg Fallback ---
+    @staticmethod
+    def _describe_attachments_for_cache(
+        attachments: list[dict[str, Any]], vision_desc: str = ""
+    ) -> str:
+        if vision_desc.strip():
+            return f"[图片画面：{vision_desc.strip()}]"
+        parts: list[str] = []
+        for att in attachments or []:
+            atype = str(att.get("type") or "").strip().lower()
+            if atype == "mface":
+                summary = str(att.get("summary") or "").strip().strip("[]【】")
+                parts.append(f"[表情包：{summary}]" if summary else "[表情包]")
+            elif atype == "image":
+                parts.append("[图片]")
+            elif atype == "record":
+                parts.append("[语音消息]")
+        return " ".join(parts).strip()
+
+    def update_cached_message_text(self, event_id: str, new_text: str) -> None:
+        eid = str(event_id or "").strip()
+        txt = str(new_text or "").strip()
+        if not eid or not txt:
+            return
+        existing = self._msg_cache.get(eid)
+        if existing is not None:
+            self._msg_cache[eid] = QuotedContext(
+                message_id=eid, sender_label=existing.sender_label, text=txt
+            )
+
     def _cache_message(self, event: UnifiedEvent) -> None:
-        if not event.event_id or not event.text:
+        if not event.event_id or event.event_type.value == "recall":
+            return
+        vision_desc = str((event.raw_meta or {}).get("vision_desc") or "").strip()
+        att_desc = self._describe_attachments_for_cache(event.attachments, vision_desc=vision_desc)
+        summary = " ".join(p for p in [event.text.strip(), att_desc] if p).strip()
+        if not summary:
             return
         label = str(event.raw_meta.get("display_name") or event.raw_meta.get("platform_user_id", ""))
         self._msg_cache[event.event_id] = QuotedContext(
-            message_id=event.event_id, sender_label=label, text=event.text
+            message_id=event.event_id, sender_label=label, text=summary
         )
         self._msg_cache.move_to_end(event.event_id)
         while len(self._msg_cache) > self._msg_cache_size:
             self._msg_cache.popitem(last=False)
+
+    async def get_record_url(self, file_id: str, out_format: str = "mp3") -> str:
+        fid = str(file_id or "").strip()
+        if not fid:
+            return ""
+        try:
+            data = await self.call_rpc(
+                "get_record", {"file": fid, "out_format": out_format}, timeout=4.0
+            )
+        except Exception as exc:
+            logger.debug("OneBot get_record(%s) failed: %s", fid[:40], exc)
+            return ""
+        if isinstance(data, dict) and isinstance(data.get("data"), dict):
+            data = data["data"]
+        if isinstance(data, dict):
+            return str(data.get("url") or data.get("file") or "").strip()
+        return ""
 
     async def _resolve_quote(self, reply_msg_id: str, self_id: str) -> QuotedContext | None:
         cached = self._msg_cache.get(reply_msg_id)
@@ -434,9 +485,19 @@ class OneBotV11Adapter:
         label = str(sender.get("card") or sender.get("nickname") or sender.get("user_id", ""))
         raw_msg = data.get("message") if "message" in data else data.get("raw_message", "")
         parsed = parse_message_content(raw_msg, self_id=self_id)
-        if not parsed.text:
+        parts: list[str] = []
+        if parsed.text.strip():
+            parts.append(parsed.text.strip())
+        if parsed.forward_ids:
+            for fid in parsed.forward_ids[:1]:
+                parts.append(await self._expand_forward_msg(fid, self_id=self_id))
+        att_desc = self._describe_attachments_for_cache(parsed.attachments)
+        if att_desc:
+            parts.append(att_desc)
+        resolved_text = " ".join(p for p in parts if p).strip()
+        if not resolved_text:
             return None
-        q = QuotedContext(message_id=reply_msg_id, sender_label=label, text=parsed.text)
+        q = QuotedContext(message_id=reply_msg_id, sender_label=label, text=resolved_text)
         self._msg_cache[reply_msg_id] = q
         return q
 
@@ -484,6 +545,19 @@ class OneBotV11Adapter:
                     update={"text": new_text, "raw_meta": {**meta, "display_name": display_label}}
                 )
             self.invalidate_group_member_cache(gid)
+        elif event.event_type.value == "recall":
+            recalled_id = str(meta.get("recalled_message_id") or "").strip()
+            cached_recalled = self._msg_cache.get(recalled_id) if recalled_id else None
+            if cached_recalled is not None and cached_recalled.text.strip():
+                orig = cached_recalled.text.strip()[:120]
+                event = event.model_copy(
+                    update={
+                        "text": f"撤回了一条消息（撤回前发的是：{orig}）",
+                        "raw_meta": {**meta, "recalled_text": orig},
+                    }
+                )
+            else:
+                event = event.model_copy(update={"text": "撤回了一条消息"})
         elif (
             event.event_type.value == "poke"
             and meta.get("target_is_bot") is False
