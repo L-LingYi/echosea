@@ -39,7 +39,11 @@ class StoragePort(Protocol):
     ) -> list[EpisodicMemory]: ...
 
     async def list_episodes_for_identity(
-        self, canonical_id: str, *, limit: int = 50
+        self,
+        canonical_id: str,
+        *,
+        limit: int = 50,
+        exclude_aliases: list[str] | None = None,
     ) -> list[EpisodicMemory]: ...
 
     async def delete_episodic_memory(self, memory_id: str) -> bool: ...

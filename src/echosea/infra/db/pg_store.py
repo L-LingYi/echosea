@@ -346,14 +346,21 @@ class PostgresStorage:
         ]
 
     async def list_episodes_for_identity(
-        self, canonical_id: str, *, limit: int = 50
+        self,
+        canonical_id: str,
+        *,
+        limit: int = 50,
+        exclude_aliases: list[str] | None = None,
     ) -> list[EpisodicMemory]:
+        from echosea.cognition.identity_resolver import filter_non_bot_aliases
+
         profile = await self.get_identity(canonical_id)
-        aliases = (
+        raw_aliases = (
             [a.strip() for a in [profile.primary_alias, *profile.nicknames] if a.strip()]
             if profile is not None
             else []
         )
+        aliases = filter_non_bot_aliases(raw_aliases, exclude_aliases)
         if aliases:
             patterns = [f"%{a}%" for a in aliases]
             sql = """
@@ -361,8 +368,10 @@ class PostgresStorage:
                        mood_tags, participant_ids, importance, created_at, last_recalled_at
                 FROM episodic_memories
                 WHERE %s = ANY(participant_ids)
-                   OR summary ILIKE ANY(%s)
-                   OR source_excerpt ILIKE ANY(%s)
+                   OR (
+                        cardinality(participant_ids) = 0
+                        AND (summary ILIKE ANY(%s) OR source_excerpt ILIKE ANY(%s))
+                   )
                 ORDER BY created_at DESC
                 LIMIT %s
             """

@@ -256,7 +256,11 @@ def create_console_app(
         profile = await runtime.storage.get_identity(canonical_id)
         if profile is None:
             return JSONResponse({"error": "identity_not_found"}, status_code=404)
-        episodes = await runtime.storage.list_episodes_for_identity(canonical_id, limit=50)
+        episodes = await runtime.storage.list_episodes_for_identity(
+            canonical_id,
+            limit=50,
+            exclude_aliases=runtime.bot_self_aliases() if hasattr(runtime, 'bot_self_aliases') else None,
+        )
         return JSONResponse({"items": [ep.model_dump(mode="json") for ep in episodes]})
 
     async def delete_memory(request: Request) -> JSONResponse:

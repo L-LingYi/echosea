@@ -82,20 +82,27 @@ class InMemoryStorage:
         return scoped[:limit]
 
     async def list_episodes_for_identity(
-        self, canonical_id: str, *, limit: int = 50
+        self,
+        canonical_id: str,
+        *,
+        limit: int = 50,
+        exclude_aliases: list[str] | None = None,
     ) -> list[EpisodicMemory]:
+        from echosea.cognition.identity_resolver import filter_non_bot_aliases
+
         profile = self._identities.get(canonical_id)
-        aliases = (
-            [a.strip().lower() for a in [profile.primary_alias, *profile.nicknames] if a.strip()]
+        raw_aliases = (
+            [a.strip() for a in [profile.primary_alias, *profile.nicknames] if a.strip()]
             if profile is not None
             else []
         )
+        aliases = [a.lower() for a in filter_non_bot_aliases(raw_aliases, exclude_aliases)]
         matched: list[EpisodicMemory] = []
         for ep in self._episodes:
             if canonical_id in ep.participant_ids:
                 matched.append(ep)
                 continue
-            if aliases:
+            if not ep.participant_ids and aliases:
                 haystack = f"{ep.summary} {ep.source_excerpt}".lower()
                 if any(alias in haystack for alias in aliases):
                     matched.append(ep)

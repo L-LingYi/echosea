@@ -1,8 +1,12 @@
 """Pre-cognition identity binder preventing speaker mix-ups and alias amnesia."""
 
+import re
+
 from echosea.domain.events import IdentitySnapshot, UnifiedEvent
 from echosea.domain.memory import IdentityProfile
 from echosea.ports.storage import StoragePort
+
+DEFAULT_BOT_SELF_ALIASES: tuple[str, ...] = ("小呆呆", "呆呆", "小肥鱼")
 
 
 def _to_snapshot(profile: IdentityProfile, display_name: str = "") -> IdentitySnapshot:
@@ -16,11 +20,84 @@ def _to_snapshot(profile: IdentityProfile, display_name: str = "") -> IdentitySn
     )
 
 
+def _normalize_aliases(aliases: list[str] | tuple[str, ...] | None) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in aliases or ():
+        s = str(raw or "").strip()
+        low = s.lower()
+        if s and low not in seen:
+            seen.add(low)
+            out.append(s)
+    return out
+
+
+def filter_non_bot_aliases(
+    aliases: list[str],
+    bot_self_aliases: list[str] | tuple[str, ...] | None = None,
+) -> list[str]:
+    """Filter out aliases that equal or overlap (substring either way) with bot self-aliases."""
+    excluded = [a.lower() for a in _normalize_aliases(bot_self_aliases or DEFAULT_BOT_SELF_ALIASES)]
+    result: list[str] = []
+    for raw in aliases:
+        s = str(raw or "").strip()
+        low = s.lower()
+        if not low:
+            continue
+        if any(low == ex or low in ex or ex in low for ex in excluded):
+            continue
+        result.append(s)
+    return result
+
+
+def mask_bot_self_mentions(
+    text: str,
+    bot_self_aliases: list[str] | tuple[str, ...] | None = None,
+) -> str:
+    """Strip bot self-mentions (e.g. 我(小呆呆), @小呆呆, 小呆呆) before alias text scanning."""
+    if not text:
+        return ""
+    aliases = sorted(
+        _normalize_aliases(bot_self_aliases or DEFAULT_BOT_SELF_ALIASES),
+        key=len,
+        reverse=True,
+    )
+    masked = text
+    for alias in aliases:
+        esc = re.escape(alias)
+        masked = re.sub(rf"我\(\s*{esc}\s*\)", " ", masked, flags=re.IGNORECASE)
+        masked = re.sub(rf"@\s*{esc}", " ", masked, flags=re.IGNORECASE)
+        masked = re.sub(esc, " ", masked, flags=re.IGNORECASE)
+    return masked.strip()
+
+
 class IdentityResolver:
     """Binds canonical sender and mentioned-entity profiles before cognition runs."""
 
-    def __init__(self, storage: StoragePort) -> None:
+    def __init__(
+        self,
+        storage: StoragePort,
+        *,
+        self_aliases: list[str] | None = None,
+    ) -> None:
         self._storage = storage
+        self._self_aliases: list[str] = _normalize_aliases(
+            self_aliases if self_aliases is not None else DEFAULT_BOT_SELF_ALIASES
+        )
+
+    def update_self_aliases(
+        self,
+        *,
+        persona_name: str = "",
+        self_aliases: list[str] | None = None,
+    ) -> None:
+        combined: list[str] = []
+        if persona_name.strip():
+            combined.append(persona_name.strip())
+        if self_aliases:
+            combined.extend(self_aliases)
+        if combined:
+            self._self_aliases = _normalize_aliases(combined)
 
     async def enrich(
         self,
@@ -63,11 +140,22 @@ class IdentityResolver:
             updated_text = updated_text.replace(f"@{at_uid}", replacement)
 
         if updated_text:
-            matched_profiles = await self._storage.find_identities_by_text(updated_text)
-            for profile in matched_profiles:
-                if profile.canonical_id not in seen_ids:
-                    mentioned.append(_to_snapshot(profile))
-                    seen_ids.add(profile.canonical_id)
+            masked_text = mask_bot_self_mentions(updated_text, self._self_aliases)
+            if masked_text:
+                masked_lower = masked_text.lower()
+                matched_profiles = await self._storage.find_identities_by_text(masked_text)
+                for profile in matched_profiles:
+                    if profile.canonical_id in seen_ids:
+                        continue
+                    safe_aliases = filter_non_bot_aliases(
+                        [profile.primary_alias, *profile.nicknames],
+                        self._self_aliases,
+                    )
+                    if not safe_aliases:
+                        continue
+                    if any(a.lower() in masked_lower for a in safe_aliases):
+                        mentioned.append(_to_snapshot(profile))
+                        seen_ids.add(profile.canonical_id)
 
         return event.model_copy(
             update={

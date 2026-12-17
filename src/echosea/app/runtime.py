@@ -208,6 +208,11 @@ class EchoSeaRuntime:
         if hasattr(gateway, "set_alias_resolver"):
             gateway.set_alias_resolver(self._resolve_outbound_aliases)
         self._identity = identity_resolver
+        if hasattr(self._identity, "update_self_aliases"):
+            self._identity.update_self_aliases(
+                persona_name=str(getattr(subconscious, "_persona_name", "小呆呆") or "小呆呆"),
+                self_aliases=list(getattr(subconscious, "_self_aliases", ["小呆呆", "呆呆"]) or []),
+            )
         self._buffer = sensory_buffer
         self._subconscious = subconscious
         self._base_persona_anchors: list[str] = [
@@ -299,6 +304,19 @@ class EchoSeaRuntime:
     @property
     def clock(self) -> Clock:
         return self._clock
+
+    def bot_self_aliases(self) -> list[str]:
+        pname = str(getattr(self._subconscious, "_persona_name", "小呆呆") or "小呆呆").strip()
+        aliases = [
+            str(a).strip()
+            for a in (getattr(self._subconscious, "_self_aliases", ["小呆呆", "呆呆"]) or [])
+            if str(a).strip()
+        ]
+        out: list[str] = []
+        for item in [pname, *aliases]:
+            if item and item not in out:
+                out.append(item)
+        return out
 
     def _spawn(self, coro: Awaitable[Any]) -> asyncio.Task[None]:
         task = asyncio.create_task(coro)  # type: ignore[arg-type]
@@ -2585,6 +2603,11 @@ class EchoSeaRuntime:
             )
         if hasattr(self._speaker, "update_persona"):
             self._speaker.update_persona(
+                persona_name=persona["name"],
+                self_aliases=persona["self_aliases"],
+            )
+        if hasattr(self._identity, "update_self_aliases"):
+            self._identity.update_self_aliases(
                 persona_name=persona["name"],
                 self_aliases=persona["self_aliases"],
             )

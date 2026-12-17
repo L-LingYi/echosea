@@ -386,7 +386,39 @@ class DreamConsolidator:
         )
         data, parsed_ok = _parse_dream_json_checked(resp.text, resp.parsed_json)
 
-        # 2. Save evidence-grounded episodic memories
+        # 2. Save evidence-grounded episodic memories with accurate participant_ids
+        from echosea.cognition.identity_resolver import (
+            DEFAULT_BOT_SELF_ALIASES,
+            filter_non_bot_aliases,
+            mask_bot_self_mentions,
+        )
+
+        active_participants: dict[str, list[str]] = {}
+        active_event_senders: list[tuple[str, str]] = []
+        for ev in day_events:
+            if str(ev.event_id or "").startswith("bot-"):
+                continue
+            if ev.sender is not None and ev.sender.canonical_id != "bot-daidai":
+                cid = ev.sender.canonical_id
+                names = [
+                    n.strip()
+                    for n in [ev.sender.primary_alias, ev.sender.display_name, *ev.sender.known_aliases]
+                    if n and n.strip()
+                ]
+                active_participants.setdefault(cid, [])
+                for n in names:
+                    if n not in active_participants[cid]:
+                        active_participants[cid].append(n)
+                if ev.text and ev.text.strip():
+                    active_event_senders.append((cid, ev.text.strip()))
+            for ent in ev.mentioned_entities:
+                if ent.canonical_id != "bot-daidai":
+                    active_participants.setdefault(ent.canonical_id, [])
+                    for n in [ent.primary_alias, ent.display_name, *ent.known_aliases]:
+                        ns = str(n or "").strip()
+                        if ns and ns not in active_participants[ent.canonical_id]:
+                            active_participants[ent.canonical_id].append(ns)
+
         for ep in data.get("episodes", [])[:4]:
             if not isinstance(ep, dict):
                 continue
@@ -394,12 +426,43 @@ class DreamConsolidator:
             excerpt = str(ep.get("source_excerpt", "")).strip()
             if not summary or not excerpt:
                 continue  # Reject ungrounded hallucinations
+
+            ep_pids: list[str] = []
+            seen_pids: set[str] = set()
+
+            def _add_pid(cid: str) -> None:
+                if cid and cid != "bot-daidai" and cid in active_participants and cid not in seen_pids:
+                    seen_pids.add(cid)
+                    ep_pids.append(cid)
+
+            # (a) Optional explicit model output restricted to active non-bot participants
+            raw_pids = ep.get("participant_ids")
+            if isinstance(raw_pids, list):
+                for raw_pid in raw_pids:
+                    _add_pid(str(raw_pid or "").strip())
+
+            # (b) Exact event sender match against source_excerpt
+            for cid, ev_txt in active_event_senders:
+                if len(ev_txt) >= 4 and (ev_txt in excerpt or excerpt in ev_txt):
+                    _add_pid(cid)
+
+            # (c) Safe alias match on bot-masked summary + source_excerpt
+            masked_haystack = mask_bot_self_mentions(
+                f"{summary} {excerpt}", DEFAULT_BOT_SELF_ALIASES
+            ).lower()
+            if masked_haystack:
+                for cid, aliases in active_participants.items():
+                    safe_aliases = filter_non_bot_aliases(aliases, DEFAULT_BOT_SELF_ALIASES)
+                    if any(a.lower() in masked_haystack for a in safe_aliases):
+                        _add_pid(cid)
+
             memory = EpisodicMemory(
                 memory_id=f"ep-{uuid.uuid4().hex[:8]}",
                 channel_id=channel_id,
                 summary=summary,
                 source_excerpt=excerpt,
                 mood_tags=list(ep.get("mood_tags", [])),
+                participant_ids=ep_pids,
                 importance=float(ep.get("importance", 0.5)),
                 created_at=now,
             )
