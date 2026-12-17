@@ -70,12 +70,24 @@ class PostgresStorage:
             return None
 
     # --- Identity Graph ---
+    @staticmethod
+    def _parse_portrait(raw: Any) -> dict[str, Any]:
+        if isinstance(raw, dict):
+            return raw
+        if isinstance(raw, str) and raw.strip():
+            try:
+                parsed = json.loads(raw)
+                return parsed if isinstance(parsed, dict) else {}
+            except Exception:
+                return {}
+        return {}
+
     async def resolve_identity(
         self, platform: str, platform_user_id: str
     ) -> IdentityProfile | None:
         sql = """
             SELECT i.canonical_id, i.primary_alias, i.nicknames, i.intimacy,
-                   i.interaction_style, i.profile_summary, i.updated_at
+                   i.interaction_style, i.profile_summary, i.updated_at, i.portrait_json
             FROM identity_bindings b
             JOIN identities i ON i.canonical_id = b.canonical_id
             WHERE b.platform = %s AND b.platform_user_id = %s
@@ -93,6 +105,7 @@ class PostgresStorage:
             intimacy=float(row[3]),
             interaction_style=row[4] or "",
             profile_summary=row[5] or "",
+            portrait_json=self._parse_portrait(row[7]),
             updated_at=row[6],
         )
 
@@ -101,7 +114,7 @@ class PostgresStorage:
             return []
         sql = """
             SELECT canonical_id, primary_alias, nicknames, intimacy,
-                   interaction_style, profile_summary, updated_at
+                   interaction_style, profile_summary, updated_at, portrait_json
             FROM identities
             WHERE %s ILIKE ('%%' || primary_alias || '%%')
                OR EXISTS (
@@ -120,6 +133,7 @@ class PostgresStorage:
                 intimacy=float(r[3]),
                 interaction_style=r[4] or "",
                 profile_summary=r[5] or "",
+                portrait_json=self._parse_portrait(r[7]),
                 updated_at=r[6],
             )
             for r in rows
@@ -128,7 +142,7 @@ class PostgresStorage:
     async def list_identities(self) -> list[IdentityProfile]:
         sql_ids = """
             SELECT canonical_id, primary_alias, nicknames, intimacy,
-                   interaction_style, profile_summary, updated_at
+                   interaction_style, profile_summary, updated_at, portrait_json
             FROM identities
             ORDER BY intimacy DESC, updated_at DESC
         """
@@ -153,6 +167,7 @@ class PostgresStorage:
                 intimacy=float(r[3]),
                 interaction_style=r[4] or "",
                 profile_summary=r[5] or "",
+                portrait_json=self._parse_portrait(r[7]),
                 updated_at=r[6],
             )
             for r in rows
@@ -161,7 +176,7 @@ class PostgresStorage:
     async def get_identity(self, canonical_id: str) -> IdentityProfile | None:
         sql_id = """
             SELECT canonical_id, primary_alias, nicknames, intimacy,
-                   interaction_style, profile_summary, updated_at
+                   interaction_style, profile_summary, updated_at, portrait_json
             FROM identities
             WHERE canonical_id = %s
         """
@@ -186,22 +201,25 @@ class PostgresStorage:
             intimacy=float(row[3]),
             interaction_style=row[4] or "",
             profile_summary=row[5] or "",
+            portrait_json=self._parse_portrait(row[7]),
             updated_at=row[6],
         )
 
     async def upsert_identity(self, profile: IdentityProfile) -> None:
         clean_summary = sanitize_credentials(profile.profile_summary)
+        portrait_payload = json.dumps(profile.portrait_json or {}, ensure_ascii=False)
         sql_id = """
             INSERT INTO identities (
                 canonical_id, primary_alias, nicknames, intimacy,
-                interaction_style, profile_summary, updated_at
-            ) VALUES (%s, %s, %s, %s, %s, %s, %s)
+                interaction_style, profile_summary, portrait_json, updated_at
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb, %s)
             ON CONFLICT (canonical_id) DO UPDATE SET
                 primary_alias = EXCLUDED.primary_alias,
                 nicknames = EXCLUDED.nicknames,
                 intimacy = EXCLUDED.intimacy,
                 interaction_style = EXCLUDED.interaction_style,
                 profile_summary = EXCLUDED.profile_summary,
+                portrait_json = EXCLUDED.portrait_json,
                 updated_at = EXCLUDED.updated_at
         """
         sql_bind = """
@@ -221,6 +239,7 @@ class PostgresStorage:
                     profile.intimacy,
                     profile.interaction_style,
                     clean_summary,
+                    portrait_payload,
                     profile.updated_at,
                 ),
             )
@@ -228,6 +247,18 @@ class PostgresStorage:
                 if ":" in key:
                     platform, uid = key.split(":", 1)
                     await conn.execute(sql_bind, (platform, uid, profile.canonical_id, display))
+
+    async def delete_identity(self, canonical_id: str) -> bool:
+        async with self._pool.connection() as conn:
+            await conn.execute(
+                "DELETE FROM identity_bindings WHERE canonical_id = %s",
+                (canonical_id,),
+            )
+            cur = await conn.execute(
+                "DELETE FROM identities WHERE canonical_id = %s",
+                (canonical_id,),
+            )
+            return bool(cur.rowcount and cur.rowcount > 0)
 
     # --- Unified Cross-Channel Episodic Memories ---
     async def add_episodic_memory(self, memory: EpisodicMemory) -> None:

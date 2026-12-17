@@ -1,14 +1,17 @@
 """Structured context formatting for subconscious and speaker brain channels."""
 
+import re
 from datetime import datetime
 
 from echosea.domain.events import EventType, IdentitySnapshot, UnifiedEvent
 from echosea.domain.memory import (
     DynamicMeme,
     EpisodicMemory,
+    IdentityProfile,
     ScheduledCommitment,
     UtteranceFeedback,
     WorldContextItem,
+    normalize_portrait,
 )
 from echosea.domain.state import ChannelState, GlobalState
 
@@ -47,10 +50,142 @@ def format_time_anchor(now: datetime) -> str:
     return f"{now.strftime('%Y-%m-%d')} {weekday} {now.strftime('%H:%M')} ({period}) | 时区:{tz_str}"
 
 
-def _format_identity(snap: IdentitySnapshot) -> str:
+_TOKEN_SPLIT_RE = re.compile(r'[\s,，。、；;：:！？!?()（）【】\[\]「」"·/\\\-_|]+')
+
+
+_CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]{2,}")
+_ASCII_RUN_RE = re.compile(r"[a-z0-9_]{2,}")
+_CJK_STOP_CHARS = set(
+    "的了是在我你他她它们这那就有不也都还要会可以没很太说吧呀嘛呢啊吗嘛被把给和与跟对从到让叫个一二三只总常最又才就挺真太超"
+)
+
+
+def _extract_match_tokens(text: str) -> list[str]:
+    """Extract meaningful >=2-char ASCII words and non-stopword CJK bigrams for Chinese/English matching."""
+    raw = str(text or "").strip().lower()
+    tokens: list[str] = []
+    seen: set[str] = set()
+
+    def _add(tok: str) -> None:
+        if len(tok) >= 2 and tok not in seen:
+            seen.add(tok)
+            tokens.append(tok)
+
+    for w in _ASCII_RUN_RE.findall(raw):
+        _add(w)
+    for run in _CJK_RUN_RE.findall(raw):
+        if len(run) <= 4 and not all(ch in _CJK_STOP_CHARS for ch in run):
+            _add(run)
+        for i in range(len(run) - 1):
+            bg = run[i : i + 2]
+            if bg[0] in _CJK_STOP_CHARS or bg[1] in _CJK_STOP_CHARS:
+                continue
+            _add(bg)
+    return tokens
+
+
+def format_level1_portrait(
+    profile: IdentityProfile | None, *, now: datetime | None = None
+) -> str:
+    """Render compact Level-1 resident portrait (tags + active recent_focus + brief impression)."""
+    if profile is None:
+        return ""
+    portrait = normalize_portrait(profile.portrait_json, now=now)
+    parts: list[str] = []
+    tags = [str(t).strip() for t in (portrait.get("tags") or []) if str(t).strip()]
+    if tags:
+        parts.append(f"标签：{'、'.join(tags[:6])}")
+    focus = [
+        str(f.get("topic") or "").strip()
+        for f in (portrait.get("recent_focus") or [])
+        if isinstance(f, dict) and str(f.get("topic") or "").strip()
+    ]
+    if focus:
+        parts.append(f"近期关注：{'、'.join(focus[:3])}")
+    summary = (profile.profile_summary or "").strip()
+    if summary:
+        parts.append(f"印象：{summary[:80]}")
+    return " | ".join(parts)
+
+
+def extract_level2_trait_evidence(
+    *,
+    latest_events: list[UnifiedEvent],
+    channel_id: str,
+    identity_profiles: dict[str, IdentityProfile] | None,
+    max_items: int = 2,
+) -> list[str]:
+    """On-demand Level-2 evidence lookup (KV-safe tail; strictly blocks dm: evidence in group: chats)."""
+    if not identity_profiles or not latest_events or max_items <= 0:
+        return []
+
+    is_group_channel = channel_id.startswith("group:")
+    query_text = " ".join(
+        str(ev.text or "").strip() for ev in latest_events if str(ev.text or "").strip()
+    ).lower()
+    if not query_text:
+        return []
+
+    participant_ids: list[str] = []
+    for ev in latest_events:
+        if ev.sender is not None and ev.sender.canonical_id not in participant_ids:
+            participant_ids.append(ev.sender.canonical_id)
+        for ent in ev.mentioned_entities:
+            if ent.canonical_id not in participant_ids:
+                participant_ids.append(ent.canonical_id)
+
+    hits: list[tuple[int, str]] = []
+    seen_lines: set[str] = set()
+    for cid in participant_ids:
+        prof = identity_profiles.get(cid)
+        if prof is None or not prof.portrait_json:
+            continue
+        portrait = normalize_portrait(prof.portrait_json)
+        tags = [str(t).strip() for t in (portrait.get("tags") or []) if str(t).strip()]
+        tag_tokens = [tok for t in tags for tok in _extract_match_tokens(t)]
+        tag_matched = any(tok in query_text for tok in tag_tokens)
+
+        evidences = list(portrait.get("trait_evidence") or [])
+        for item in reversed(evidences):
+            if not isinstance(item, dict):
+                continue
+            ev_channel = str(item.get("channel_id") or "").strip()
+            # STRICT PRIVACY: never expand dm:/private: evidence into group: chat
+            if is_group_channel and ev_channel.startswith(("dm:", "private:")):
+                continue
+            fact = str(item.get("fact") or "").strip()
+            excerpt = str(item.get("source_excerpt") or "").strip()
+            if not fact or not excerpt:
+                continue
+            haystack_l = f"{fact} {excerpt}".lower()
+            fact_tokens = _extract_match_tokens(f"{fact} {excerpt}")
+            score = sum(1 for tok in fact_tokens if tok in query_text)
+            if score == 0 and tag_matched:
+                matched_tags = [tok for tok in tag_tokens if tok in query_text]
+                if any(mt in haystack_l for mt in matched_tags):
+                    score = 1
+            if score <= 0:
+                continue
+            line = f"- {prof.primary_alias}｜事实：{fact}（上次原话：「{excerpt[:60]}」）"
+            if line not in seen_lines:
+                seen_lines.add(line)
+                hits.append((score, line))
+
+    hits.sort(key=lambda x: x[0], reverse=True)
+    return [line for _, line in hits[:max_items]]
+
+
+def _format_identity(
+    snap: IdentitySnapshot,
+    *,
+    profile: IdentityProfile | None = None,
+    now: datetime | None = None,
+) -> str:
     aliases = f"（外号：{', '.join(snap.known_aliases)}）" if snap.known_aliases else ""
     style = f" | 相处基调：{snap.interaction_style}" if snap.interaction_style else ""
-    return f"{snap.primary_alias}[{snap.display_name}]{aliases} | 亲密度:{snap.intimacy:.2f}{style}"
+    portrait_str = format_level1_portrait(profile, now=now)
+    portrait_part = f" | {portrait_str}" if portrait_str else ""
+    return f"{snap.primary_alias}[{snap.display_name}]{aliases} | 亲密度:{snap.intimacy:.2f}{style}{portrait_part}"
 
 
 def _resolve_unprofiled_name(ev: UnifiedEvent) -> str:
@@ -198,6 +333,7 @@ def format_subconscious_context(
     system_sense_note: str = "",
     bedtime_note: str = "",
     active_commitments: list[ScheduledCommitment] | None = None,
+    identity_profiles: dict[str, IdentityProfile] | None = None,
 ) -> str:
     """Build explicit sectioned prompt input with source-tagged unified memories and self-alias awareness."""
     latest = latest_events[-1]
@@ -230,8 +366,11 @@ def format_subconscious_context(
             p_lines.append(f"- 底色：{anchor}")
         sections.append("[自我称呼与底色]\n" + "\n".join(p_lines))
 
+    scoped_memes = [
+        m for m in memes if m.scope_channel_id in (channel_state.channel_id, "global")
+    ]
     bg_lines: list[str] = []
-    for m in memes[:5]:
+    for m in scoped_memes[:5]:
         bg_lines.append(f"- 群梗[{m.meme_id}]「{m.phrase}」：{m.meaning_and_vibe} (活力:{m.vitality:.0f})")
     for w in world_items[:4]:
         bg_lines.append(f"- 见闻「{w.topic}」：{w.subjective_take}")
@@ -250,8 +389,11 @@ def format_subconscious_context(
         if lines:
             sections.append("[短期避坑反思]\n" + "\n".join(lines))
 
+    id_map = identity_profiles or {}
     if latest.sender is not None:
-        sections.append(f"[当前发言人档案]\n- {_format_identity(latest.sender)}")
+        sections.append(
+            f"[当前发言人档案]\n- {_format_identity(latest.sender, profile=id_map.get(latest.sender.canonical_id), now=now)}"
+        )
     else:
         unprofiled_name = _resolve_unprofiled_name(latest)
         if unprofiled_name:
@@ -275,8 +417,20 @@ def format_subconscious_context(
         for ent in ev.mentioned_entities:
             mentioned[ent.canonical_id] = ent
     if mentioned:
-        lines = [f"- {_format_identity(ent)}" for ent in mentioned.values()]
+        lines = [
+            f"- {_format_identity(ent, profile=id_map.get(ent.canonical_id), now=now)}"
+            for ent in mentioned.values()
+        ]
         sections.append("[文中提及的已知人物]\n" + "\n".join(lines))
+
+    l2_evidence = extract_level2_trait_evidence(
+        latest_events=latest_events,
+        channel_id=channel_state.channel_id,
+        identity_profiles=id_map,
+        max_items=2,
+    )
+    if l2_evidence:
+        sections.append("[人物原话线索（按需展开）]\n" + "\n".join(l2_evidence))
 
     if curiosity_notes:
         sections.append(f"[静默查梗补充]\n{curiosity_notes}")
@@ -353,6 +507,7 @@ def format_main_context(
     alias_map: dict[str, str] | None = None,
     system_sense_note: str = "",
     bedtime_note: str = "",
+    identity_profiles: dict[str, IdentityProfile] | None = None,
 ) -> str:
     """Build KV-prefix-cache-friendly cumulative intra-day context for the main speaker brain.
 
@@ -408,8 +563,11 @@ def format_main_context(
     sections.append("[今日完整对话流]\n" + "\n".join(stream_lines))
 
     # 4. Background & Volatile Tail
+    scoped_memes = [
+        m for m in memes if m.scope_channel_id in (channel_state.channel_id, "global")
+    ]
     bg_lines: list[str] = []
-    for m in memes[:5]:
+    for m in scoped_memes[:5]:
         bg_lines.append(f"- 群梗[{m.meme_id}]「{m.phrase}」：{m.meaning_and_vibe} (活力:{m.vitality:.0f})")
     for w in world_items[:4]:
         bg_lines.append(f"- 见闻「{w.topic}」：{w.subjective_take}")
@@ -428,8 +586,11 @@ def format_main_context(
         if lines:
             sections.append("[短期避坑反思]\n" + "\n".join(lines))
 
+    id_map = identity_profiles or {}
     if latest.sender is not None:
-        sections.append(f"[当前发言人档案]\n- {_format_identity(latest.sender)}")
+        sections.append(
+            f"[当前发言人档案]\n- {_format_identity(latest.sender, profile=id_map.get(latest.sender.canonical_id), now=now)}"
+        )
     else:
         unprofiled_name = _resolve_unprofiled_name(latest)
         if unprofiled_name:
@@ -456,8 +617,20 @@ def format_main_context(
         for ent in ev.mentioned_entities:
             mentioned[ent.canonical_id] = ent
     if mentioned:
-        lines = [f"- {_format_identity(ent)}" for ent in mentioned.values()]
+        lines = [
+            f"- {_format_identity(ent, profile=id_map.get(ent.canonical_id), now=now)}"
+            for ent in mentioned.values()
+        ]
         sections.append("[文中提及的已知人物]\n" + "\n".join(lines))
+
+    l2_evidence = extract_level2_trait_evidence(
+        latest_events=latest_events,
+        channel_id=channel_state.channel_id,
+        identity_profiles=id_map,
+        max_items=2,
+    )
+    if l2_evidence:
+        sections.append("[人物原话线索（按需展开）]\n" + "\n".join(l2_evidence))
 
     if curiosity_notes:
         sections.append(f"[静默查梗补充]\n{curiosity_notes}")

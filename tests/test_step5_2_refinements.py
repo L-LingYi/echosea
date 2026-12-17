@@ -15,7 +15,7 @@ from echosea.cognition.sensory_buffer import SensoryBuffer
 from echosea.cognition.speaker import SpeakerEngine
 from echosea.cognition.subconscious import SubconsciousStream
 from echosea.domain.constraints import compile_constraints
-from echosea.domain.events import EventType, UnifiedEvent
+from echosea.domain.events import EventType, IdentitySnapshot, UnifiedEvent
 from echosea.domain.memory import CorePersonaProposal
 from echosea.domain.post_filter import enforce_bubble_constraints
 from echosea.domain.state import AgentState, ChannelState, GlobalState
@@ -159,6 +159,7 @@ async def test_dreamer_auto_approve_caps_at_8_and_holds_red_line():
         channel_id="group:1",
         channel_type="group",
         event_type=EventType.MESSAGE,
+        sender=IdentitySnapshot(canonical_id="u-01", display_name="01", primary_alias="01", intimacy=0.9),
         text="今天打游戏真下饭",
         timestamp=now - timedelta(hours=2),
     )

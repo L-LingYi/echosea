@@ -2124,6 +2124,12 @@ class EchoSeaRuntime:
         persona_anchors = list(getattr(self._subconscious, "_persona_anchors", []) or [])
 
         alias_map = await self._build_latest_alias_map()
+        identity_profiles: dict[str, Any] = {}
+        try:
+            for prof in await self._storage.list_identities():
+                identity_profiles[prof.canonical_id] = prof
+        except Exception:
+            pass
         bedtime_note_text = ""
         try:
             latest_mood_note = await self._storage.get_latest_daily_mood_note(channel_id=batch.channel_id)
@@ -2157,6 +2163,7 @@ class EchoSeaRuntime:
                 else ""
             ),
             bedtime_note=bedtime_note_text,
+            identity_profiles=identity_profiles,
         )
 
     async def _resolve_outbound_aliases(self) -> dict[str, set[str]]:

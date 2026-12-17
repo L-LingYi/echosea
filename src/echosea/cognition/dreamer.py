@@ -17,6 +17,9 @@ from echosea.domain.memory import (
     EpisodicMemory,
     LingeringThought,
     MemeKind,
+    compact_profile_summary,
+    merge_identity_portrait,
+    normalize_portrait,
 )
 from echosea.ports.clock import Clock
 from echosea.ports.llm import BrainChannel, BrainRouter, LLMRequest
@@ -132,6 +135,7 @@ class DreamReport:
     identity_updates_applied: list[str] = field(default_factory=list)
     decayed_memories: int = 0
     pruned_memes: int = 0
+    pruned_identities: int = 0
     proposal_added: CorePersonaProposal | None = None
     evicted_proposals: int = 0
     bedtime_note_saved: DailyMoodNote | None = None
@@ -273,10 +277,67 @@ class DreamConsolidator:
             decayed += 1
         return decayed
 
+    async def _cleanup_identities(self, now: datetime) -> int:
+        """Fade >21-day recent_focus items and prune stale (>30d) low-intimacy auto-* passerby profiles."""
+        identities = await self._storage.list_identities()
+        pruned = 0
+        for prof in identities:
+            age_days = (now - prof.updated_at).total_seconds() / 86400.0
+            if (
+                prof.canonical_id.startswith("auto-")
+                and prof.intimacy <= 0.30
+                and age_days > 30.0
+            ):
+                deleted = await self._storage.delete_identity(prof.canonical_id)
+                if deleted:
+                    pruned += 1
+                    logger.info(
+                        "[做梦清理路人档案] canonical_id=%s | alias=%s | idle_days=%.1f",
+                        prof.canonical_id,
+                        prof.primary_alias,
+                        age_days,
+                    )
+                continue
+            if prof.portrait_json:
+                normalized = normalize_portrait(prof.portrait_json, now=now)
+                if normalized != prof.portrait_json:
+                    prof.portrait_json = normalized
+                    await self._storage.upsert_identity(prof)
+        return pruned
+
+    async def _is_trusted_circle_channel(
+        self, channel_id: str, day_events: list[UnifiedEvent]
+    ) -> bool:
+        """Trusted circle gate: DM with high-intimacy peer, or group with >=0.70 acquaintance present today."""
+        for ev in day_events:
+            if str(ev.event_id or "").startswith("bot-"):
+                continue
+            if ev.sender is not None and ev.sender.canonical_id != "bot-daidai":
+                if ev.sender.intimacy >= 0.70:
+                    return True
+        if channel_id.startswith(("dm:", "private:")):
+            peer_key = channel_id.split(":", 1)[1].strip()
+            if peer_key:
+                for prof in await self._storage.list_identities():
+                    if prof.intimacy < 0.70:
+                        continue
+                    if prof.canonical_id == peer_key:
+                        return True
+                    for bkey in prof.platform_bindings:
+                        uid = bkey.split(":", 1)[1].strip() if ":" in bkey else bkey.strip()
+                        if uid == peer_key:
+                            return True
+        return False
+
     async def _apply_identity_updates(
-        self, raw_updates: list[dict], now: datetime
+        self,
+        raw_updates: list[dict],
+        now: datetime,
+        *,
+        channel_id: str = "",
+        episode_id: str = "",
     ) -> list[str]:
-        """Incrementally write verified stable facts & nicknames back into existing IdentityProfiles."""
+        """Incrementally merge structured tags, recent_focus, trait_evidence & nicknames into IdentityProfiles."""
         if not raw_updates:
             return []
         identities = await self._storage.list_identities()
@@ -288,9 +349,26 @@ class DreamConsolidator:
             if not isinstance(item, dict):
                 continue
             target = str(item.get("target_alias") or "").strip()
-            fact_note = str(item.get("fact_note") or "").strip()
+            fact_note = str(item.get("fact") or item.get("fact_note") or "").strip()
+            source_excerpt = str(item.get("source_excerpt") or "").strip()
             new_nick = str(item.get("new_nickname") or "").strip()
-            if not target or (not fact_note and not new_nick):
+            raw_tags = item.get("add_tags")
+            add_tags = (
+                [str(t).strip() for t in raw_tags if str(t).strip()]
+                if isinstance(raw_tags, list)
+                else []
+            )
+            raw_focus = item.get("recent_focus")
+            recent_focus = (
+                [
+                    str(x.get("topic") if isinstance(x, dict) else x).strip()
+                    for x in raw_focus
+                    if str(x.get("topic") if isinstance(x, dict) else x).strip()
+                ]
+                if isinstance(raw_focus, list)
+                else []
+            )
+            if not target or (not fact_note and not new_nick and not add_tags and not recent_focus):
                 continue
 
             matched = None
@@ -302,13 +380,30 @@ class DreamConsolidator:
                 continue
 
             changed = False
-            if fact_note and fact_note not in (matched.profile_summary or ""):
-                prev = (matched.profile_summary or "").strip()
-                merged = f"{prev}；{fact_note}" if prev else fact_note
-                if len(merged) > 400:
-                    merged = merged[-400:]
-                matched.profile_summary = merged
-                changed = True
+            if add_tags or recent_focus or fact_note:
+                new_portrait = merge_identity_portrait(
+                    matched.portrait_json,
+                    add_tags=add_tags,
+                    recent_focus=recent_focus,
+                    fact=fact_note,
+                    source_excerpt=source_excerpt,
+                    episode_id=episode_id,
+                    channel_id=channel_id,
+                    now=now,
+                )
+                if new_portrait != matched.portrait_json:
+                    matched.portrait_json = new_portrait
+                    changed = True
+                new_summary = compact_profile_summary(
+                    matched.profile_summary,
+                    matched.portrait_json,
+                    fact_note=fact_note,
+                    max_chars=120,
+                )
+                if new_summary and new_summary != matched.profile_summary:
+                    matched.profile_summary = new_summary
+                    changed = True
+
             if (
                 new_nick
                 and new_nick != matched.primary_alias
@@ -320,9 +415,10 @@ class DreamConsolidator:
             if changed:
                 matched.updated_at = now
                 await self._storage.upsert_identity(matched)
-                desc = f"{matched.primary_alias}: {fact_note or new_nick}"
+                summary_label = fact_note or ("/".join(add_tags[:3])) or ("/".join(recent_focus[:2])) or new_nick
+                desc = f"{matched.primary_alias}: {summary_label}"
                 applied.append(desc)
-                logger.info("[做梦回写档案] %s", desc)
+                logger.info("[做梦回写画像] %s", desc)
         return applied
 
     async def consolidate(
@@ -340,6 +436,9 @@ class DreamConsolidator:
 
         # 1b. Anthropomorphic soft decay for >14-day old un-recalled ordinary memories
         report.decayed_memories = await self._soft_decay_old_memories(channel_id, now)
+
+        # 1c. Fade stale >21d recent_focus and prune >30d low-intimacy auto-* passerby profiles
+        report.pruned_identities = await self._cleanup_identities(now)
 
         if not day_events and not day_summary.strip():
             return report
@@ -529,17 +628,28 @@ class DreamConsolidator:
                 by_phrase[key] = meme
                 report.memes_added.append(meme)
 
-        # 5. Apply incremental verified identity fact updates
+        # 5. Apply incremental verified structured identity portrait updates
         raw_id_updates = data.get("identity_updates") or []
         if isinstance(raw_id_updates, list) and raw_id_updates:
+            first_ep_id = report.episodes_added[0].memory_id if report.episodes_added else ""
             report.identity_updates_applied = await self._apply_identity_updates(
-                raw_id_updates, now
+                raw_id_updates,
+                now,
+                channel_id=channel_id,
+                episode_id=first_ep_id,
             )
 
-        # 6. Optional bounded core persona proposal (auto-approve with red-line guard by default)
+        # 6. Optional bounded core persona proposal (trusted-circle gated + red-line guard)
         raw_prop = data.get("core_proposal")
         if raw_prop is None and isinstance(data.get("core_proposals"), list) and data["core_proposals"]:
             raw_prop = data["core_proposals"][0]
+        if isinstance(raw_prop, dict) and str(raw_prop.get("proposed_change") or "").strip():
+            if not await self._is_trusted_circle_channel(channel_id, day_events):
+                logger.info(
+                    "[成长提案外群拦截] channel=%s | 非核心信任圈，跳过 core_persona_proposals",
+                    channel_id,
+                )
+                raw_prop = None
         if isinstance(raw_prop, dict) and str(raw_prop.get("proposed_change") or "").strip():
             change_text = str(raw_prop["proposed_change"]).strip()
             rationale_text = str(raw_prop.get("rationale", "")).strip()

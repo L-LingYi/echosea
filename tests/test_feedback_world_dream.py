@@ -208,7 +208,7 @@ async def test_dreamer_prunes_dead_memes_enforces_evidence_and_caps_proposals() 
         channel_id="g-1",
         channel_type="group",
         timestamp=clock.now() - timedelta(hours=5),
-        sender=IdentitySnapshot(canonical_id="u-1", display_name="01", primary_alias="01"),
+        sender=IdentitySnapshot(canonical_id="u-1", display_name="01", primary_alias="01", intimacy=0.9),
         text="这破优化帧率掉到20，最近游戏荒",
     )
 

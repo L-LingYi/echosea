@@ -64,6 +64,15 @@ class InMemoryStorage:
         for binding_key in profile.platform_bindings:
             self._binding_index[binding_key] = profile.canonical_id
 
+    async def delete_identity(self, canonical_id: str) -> bool:
+        removed = self._identities.pop(canonical_id, None)
+        if removed is None:
+            return False
+        stale_keys = [k for k, cid in self._binding_index.items() if cid == canonical_id]
+        for k in stale_keys:
+            del self._binding_index[k]
+        return True
+
     # --- Episodic Memories ---
     async def add_episodic_memory(self, memory: EpisodicMemory) -> None:
         self._episodes.append(memory)

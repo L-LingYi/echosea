@@ -102,9 +102,11 @@ class SubconsciousStream:
         episodes = await self._storage.list_recent_episodes(batch.channel_id, limit=5)
         active_commitments = await self._storage.list_commitments(channel_id=batch.channel_id, status="pending")
         alias_map: dict[str, str] = {}
+        identity_profiles: dict[str, object] = {}
         try:
             for prof in await self._storage.list_identities():
                 alias_map[prof.canonical_id] = prof.primary_alias
+                identity_profiles[prof.canonical_id] = prof
                 for bkey in prof.platform_bindings:
                     alias_map[bkey] = prof.primary_alias
         except Exception:
@@ -127,6 +129,7 @@ class SubconsciousStream:
             cross_channel_hint=cross_channel_hint,
             alias_map=alias_map,
             active_commitments=active_commitments,
+            identity_profiles=identity_profiles,  # type: ignore[arg-type]
         )
 
         thought = await self._invoke(system_prompt, ctx)
@@ -150,7 +153,8 @@ class SubconsciousStream:
                     self_aliases=self._self_aliases,
                     persona_anchors=self._persona_anchors,
                     alias_map=alias_map,
-            active_commitments=active_commitments,
+                    active_commitments=active_commitments,
+                    identity_profiles=identity_profiles,  # type: ignore[arg-type]
                 )
                 thought = await self._invoke(system_prompt, ctx)
                 thought.curiosity_notes = notes
