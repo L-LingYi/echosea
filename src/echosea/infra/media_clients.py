@@ -24,6 +24,7 @@ _UA = (
 _SENTENCE_RE = re.compile(r"(?<=[。！？!?\n])")
 _URL_RE = re.compile(r"(?:https?://\S+|www\.\S+)", re.IGNORECASE)
 _MD_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]+\)")
+_FACE_TAG_RE = re.compile(r"\[表情:[^\[\]\n]{1,16}\]")
 _MD_SYNTAX_RE = re.compile(r"[*_~`#>]+")
 _EMOJI_RE = re.compile(
     "[\U0001F300-\U0001FAFF\U00002600-\U000027BF\U0000FE0F\U0000200D\U0001F1E6-\U0001F1FF]+"
@@ -78,6 +79,7 @@ def sanitize_for_tts(text: str) -> str:
     s = (text or "").strip()
     if not s:
         return ""
+    s = _FACE_TAG_RE.sub("", s)
     s = _MD_LINK_RE.sub(r"\1", s)
     s = _URL_RE.sub("", s)
     s = _EMOJI_RE.sub("", s)

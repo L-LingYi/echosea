@@ -39,7 +39,7 @@ class HardConstraints:
         if self.vibe == StateVibe.LOW_BATTERY:
             return "社交电量偏低（懒得客套，说话偏直接或简短，熟人或有趣话题仍可自然接）"
         if self.vibe == StateVibe.CASUAL:
-            return "日常松弛（随口聊，允许轻微反驳、调侃和互损）"
+            return "日常松弛（随口聊，习惯随口拆成短气泡聊，允许轻微反驳、调侃和互损）"
         return "兴致不错（精神在线，可以顺着玩梗或拆成 2~3 条碎气泡聊）"
 
 
@@ -60,7 +60,7 @@ def _circadian_vibe_override(
         return "凌晨熬夜犯困，脑子发飘懒得打长字，熟人叫到才随口搭两句"
     if 300 <= minute_of_day <= 570 and energy < 55.0:
         return (
-            "大清早刚被吵醒，脑子还没开机，带着点起床气和慢半拍"
+            "大清早刚被吵醒，脑子还迷糊着、没缓过神，带着点起床气和慢半拍"
             "（心里犯嘀咕这人怎么起这么早，嘴上直接糊弄、轻怼或甩一两个字，"
             "绝不要自己解释“我有起床气”）"
         )

@@ -32,7 +32,7 @@ class InMemoryStorage:
         self._world_items: dict[str, WorldContextItem] = {}
         self._proposals: list[CorePersonaProposal] = []
         self._commitments: list[ScheduledCommitment] = []
-        self._daily_mood_notes: dict[str, DailyMoodNote] = {}
+        self._daily_mood_notes: dict[tuple[str, str], DailyMoodNote] = {}
         self._state: AgentState | None = None
 
     # --- Identity Graph ---
@@ -298,9 +298,12 @@ class InMemoryStorage:
 
     # --- Dreamer Bedtime Mood Notes ---
     async def upsert_daily_mood_note(self, note: DailyMoodNote) -> None:
-        self._daily_mood_notes[note.note_date] = note
+        self._daily_mood_notes[(note.note_date, note.channel_id)] = note
 
-    async def get_latest_daily_mood_note(self) -> DailyMoodNote | None:
-        if not self._daily_mood_notes:
+    async def get_latest_daily_mood_note(self, channel_id: str = "") -> DailyMoodNote | None:
+        candidates = [
+            n for n in self._daily_mood_notes.values() if n.channel_id == channel_id
+        ]
+        if not candidates:
             return None
-        return max(self._daily_mood_notes.values(), key=lambda n: n.created_at)
+        return max(candidates, key=lambda n: n.created_at)

@@ -337,7 +337,7 @@ async def test_dreamer_bedtime_note_and_kv_prefix_invariance() -> None:
     assert report.bedtime_note_saved is not None
     assert len(report.bedtime_note_saved.note_text) <= 80
     assert report.bedtime_note_saved.mood_tag == "warm"
-    loaded = await storage.get_latest_daily_mood_note()
+    loaded = await storage.get_latest_daily_mood_note("group:10001")
     assert loaded is not None
     assert loaded.note_text == report.bedtime_note_saved.note_text
 

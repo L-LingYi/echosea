@@ -1054,26 +1054,28 @@ class PostgresStorage:
         async with self._pool.connection() as conn:
             await conn.execute(
                 """
-                INSERT INTO daily_mood_notes (note_date, note_text, mood_tag, created_at)
-                VALUES (%s, %s, %s, %s)
-                ON CONFLICT (note_date) DO UPDATE SET
+                INSERT INTO daily_mood_notes (note_date, channel_id, note_text, mood_tag, created_at)
+                VALUES (%s, %s, %s, %s, %s)
+                ON CONFLICT (note_date, channel_id) DO UPDATE SET
                     note_text = EXCLUDED.note_text,
                     mood_tag = EXCLUDED.mood_tag,
                     created_at = EXCLUDED.created_at
                 """,
                 (
                     note.note_date,
+                    note.channel_id or "",
                     sanitize_credentials(note.note_text),
                     note.mood_tag,
                     note.created_at,
                 ),
             )
 
-    async def get_latest_daily_mood_note(self) -> DailyMoodNote | None:
+    async def get_latest_daily_mood_note(self, channel_id: str = "") -> DailyMoodNote | None:
         async with self._pool.connection() as conn:
             cur = await conn.execute(
-                "SELECT note_date, note_text, mood_tag, created_at "
-                "FROM daily_mood_notes ORDER BY created_at DESC LIMIT 1"
+                "SELECT note_date, note_text, mood_tag, created_at, channel_id "
+                "FROM daily_mood_notes WHERE channel_id = %s ORDER BY created_at DESC LIMIT 1",
+                (channel_id or "",),
             )
             r = await cur.fetchone()
         if r is None:
@@ -1083,4 +1085,5 @@ class PostgresStorage:
             note_text=r[1],
             mood_tag=r[2] or "",
             created_at=r[3],
+            channel_id=r[4] or "",
         )

@@ -62,6 +62,8 @@ class UnifiedEvent(BaseModel):
 
     def is_direct_to_bot(self) -> bool:
         """True when the event is a DM, explicit mention, or direct poke."""
+        if self.raw_meta.get("is_direct_to_bot") is False:
+            return False
         return self.channel_type == "dm" or self.event_type in (
             EventType.MENTION,
             EventType.POKE,

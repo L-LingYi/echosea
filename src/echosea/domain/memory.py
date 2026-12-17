@@ -179,3 +179,4 @@ class DailyMoodNote(BaseModel):
     note_text: str
     mood_tag: str = ""
     created_at: datetime
+    channel_id: str = ""

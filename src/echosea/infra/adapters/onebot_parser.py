@@ -184,6 +184,36 @@ QQ_FACE_MAP: dict[str, str] = {
     "394": "旺柴",
 }
 
+# Reverse lookup sharing the exact same canonical table (first ID wins)
+QQ_FACE_NAME_TO_ID: dict[str, str] = {}
+for _fid, _label in QQ_FACE_MAP.items():
+    QQ_FACE_NAME_TO_ID.setdefault(_label.lower(), _fid)
+
+_FACE_TAG_RE = re.compile(r"\[表情:([^\[\]\n]{1,16})\]")
+
+
+def split_text_and_face_segments(text: str) -> list[dict[str, Any]]:
+    """Convert [表情:名称] tags into OneBot face segments; strip unknown tags safely."""
+    if "[表情:" not in text:
+        return [{"type": "text", "data": {"text": text}}] if text else []
+    segments: list[dict[str, Any]] = []
+    last = 0
+    for m in _FACE_TAG_RE.finditer(text):
+        if m.start() > last:
+            chunk = text[last : m.start()]
+            if chunk:
+                segments.append({"type": "text", "data": {"text": chunk}})
+        name = m.group(1).strip().lower()
+        fid = QQ_FACE_NAME_TO_ID.get(name)
+        if fid is not None:
+            segments.append({"type": "face", "data": {"id": fid}})
+        last = m.end()
+    if last < len(text):
+        tail = text[last:]
+        if tail:
+            segments.append({"type": "text", "data": {"text": tail}})
+    return segments
+
 
 @dataclass
 class ParsedMessageBody:
@@ -497,20 +527,63 @@ def parse_onebot_payload(
         if notice_type == "notify" and sub_type == "poke":
             target_id = str(payload.get("target_id", ""))
             user_id = str(payload.get("user_id", ""))
-            if target_id != self_id or user_id == self_id:
+            if user_id and user_id == self_id:
                 return None, None
             gid = payload.get("group_id")
+            target_is_bot = bool(self_id and target_id == self_id)
+            if not target_is_bot and not gid:
+                return None, None
             channel_id = f"group:{gid}" if gid else f"dm:{user_id}"
+            short_target = target_id[-4:] if len(target_id) > 6 else target_id
+            text = "戳了戳你" if target_is_bot else f"戳了戳 {short_target}"
             return (
                 UnifiedEvent(
-                    event_id=f"poke-{user_id}-{int(now.timestamp())}",
+                    event_id=f"poke-{user_id}-{target_id}-{int(now.timestamp())}",
                     event_type=EventType.POKE,
                     platform=platform,
                     channel_id=channel_id,
                     channel_type="group" if gid else "dm",
                     timestamp=now,
-                    text="戳了戳你",
-                    raw_meta={"platform_user_id": user_id, "group_id": str(gid or "")},
+                    text=text,
+                    raw_meta={
+                        "platform_user_id": user_id,
+                        "group_id": str(gid or ""),
+                        "target_user_id": target_id,
+                        "target_is_bot": target_is_bot,
+                        "is_direct_to_bot": target_is_bot,
+                    },
+                ),
+                None,
+            )
+        if notice_type in ("group_increase", "group_decrease"):
+            gid = payload.get("group_id")
+            uid = str(payload.get("user_id", "") or "")
+            operator_id = str(payload.get("operator_id", "") or "")
+            if not gid or not uid:
+                return None, None
+            short_uid = uid[-4:] if len(uid) > 6 else uid
+            text = (
+                f"[新成员 {short_uid} 加入了群聊]"
+                if notice_type == "group_increase"
+                else f"[群成员 {short_uid} 退出了群聊]"
+            )
+            return (
+                UnifiedEvent(
+                    event_id=f"{notice_type}-{gid}-{uid}-{int(now.timestamp())}",
+                    event_type=EventType.SYSTEM,
+                    platform=platform,
+                    channel_id=f"group:{gid}",
+                    channel_type="group",
+                    timestamp=now,
+                    text=text,
+                    raw_meta={
+                        "notice_type": notice_type,
+                        "sub_type": sub_type,
+                        "platform_user_id": uid,
+                        "operator_id": operator_id,
+                        "group_id": str(gid),
+                        "is_direct_to_bot": False,
+                    },
                 ),
                 None,
             )

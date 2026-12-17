@@ -32,6 +32,39 @@ class StickerEntry(BaseModel):
     last_used_at: datetime | None = None
 
 
+STICKER_SYNONYM_GROUPS: tuple[tuple[str, ...], ...] = (
+    ("笑死", "搞笑", "大笑", "滑稽", "乐", "爆笑", "笑哭", "哈哈", "乐死"),
+    ("无语", "汗", "流汗", "尴尬", "擦汗", "翻白眼", "白眼", "黑线"),
+    ("委屈", "可怜", "哭", "大哭", "流泪", "快哭了", "难过", "泪奔", "emo"),
+    ("抱抱", "拥抱", "贴贴", "蹭蹭", "摸摸", "安慰"),
+    ("震惊", "惊讶", "惊吓", "吓", "惊恐", "瞳孔地震"),
+    ("生气", "发怒", "气死", "哼", "炸毛", "拳头", "揍"),
+    ("晚安", "睡觉", "困", "睡", "哈欠", "打瞌睡", "摸鱼"),
+    ("呆萌", "可爱", "卖萌", "萌", "比心", "害羞", "脸红"),
+    ("吃瓜", "围观", "暗中观察", "看戏"),
+    ("点赞", "赞", "牛", "牛啊", "666", "夸夸", "棒", "敬礼"),
+    ("疑问", "问号", "问号脸", "疑惑", "懵", "发呆"),
+    ("拒绝", "达咩", "不听", "no", "爬"),
+    ("再见", "拜拜", "溜了", "跑路"),
+)
+
+
+def _expand_emotion_tags(tag: str) -> list[str]:
+    lowered = tag.strip().lower()
+    if not lowered:
+        return []
+    expanded: list[str] = [lowered]
+    seen = {lowered}
+    for group in STICKER_SYNONYM_GROUPS:
+        g_lower = [g.lower() for g in group]
+        if any(lowered == g or lowered in g or g in lowered for g in g_lower):
+            for item in g_lower:
+                if item not in seen:
+                    seen.add(item)
+                    expanded.append(item)
+    return expanded
+
+
 class StickerRepo:
     """Manages stolen stickers with strict cost/disk guards (dedup before Vision, cap=300, pin lock)."""
 
@@ -170,11 +203,24 @@ class StickerRepo:
 
     def find_by_emotion(self, tag: str) -> list[StickerEntry]:
         lowered = tag.strip().lower()
+        if not lowered:
+            return []
         matches = [
             s
             for s in self._by_hash.values()
             if any(lowered in t.lower() for t in s.emotion_tags) or lowered in s.vibe_note.lower()
         ]
+        if not matches:
+            synonyms = _expand_emotion_tags(lowered)
+            if len(synonyms) > 1:
+                matches = [
+                    s
+                    for s in self._by_hash.values()
+                    if any(
+                        syn in t.lower() for syn in synonyms for t in s.emotion_tags
+                    )
+                    or any(syn in s.vibe_note.lower() for syn in synonyms)
+                ]
         matches.sort(key=lambda s: (s.pinned, s.vitality), reverse=True)
         return matches
 

@@ -11,7 +11,11 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 
 from echosea.domain.events import QuotedContext, UnifiedEvent
-from echosea.infra.adapters.onebot_parser import parse_message_content, parse_onebot_payload
+from echosea.infra.adapters.onebot_parser import (
+    parse_message_content,
+    parse_onebot_payload,
+    split_text_and_face_segments,
+)
 from echosea.infra.adapters.qq_guard import QQGuard
 from echosea.ports.clock import Clock
 from echosea.ports.gateway import OutgoingBubble, PlatformCapabilities
@@ -160,6 +164,11 @@ class OneBotV11Adapter:
         self, resolver: Callable[[], Awaitable[dict[str, set[str]]]] | None
     ) -> None:
         self._alias_resolver = resolver
+
+    def invalidate_group_member_cache(self, group_id: str) -> None:
+        gid = str(group_id or "").strip()
+        if gid:
+            self._group_member_cache.pop(gid, None)
 
     async def get_group_member_list(
         self,
@@ -453,6 +462,48 @@ class OneBotV11Adapter:
             quote = await self._resolve_quote(reply_id, raw_self_id or self._self_id)
             if quote is not None:
                 event = event.model_copy(update={"quoted": quote})
+        meta = event.raw_meta or {}
+        notice_type = str(meta.get("notice_type") or "")
+        gid = str(meta.get("group_id") or "").strip()
+        if notice_type in ("group_increase", "group_decrease") and gid:
+            uid = str(meta.get("platform_user_id") or "").strip()
+            cached = self._group_member_cache.get(gid)
+            display_label = ""
+            if cached is not None and uid:
+                for m in cached[1]:
+                    if m.get("user_id") == uid:
+                        display_label = str(m.get("card") or m.get("nickname") or "").strip()
+                        break
+            if display_label:
+                new_text = (
+                    f"[新成员 {display_label} 加入了群聊]"
+                    if notice_type == "group_increase"
+                    else f"[群成员 {display_label} 退出了群聊]"
+                )
+                event = event.model_copy(
+                    update={"text": new_text, "raw_meta": {**meta, "display_name": display_label}}
+                )
+            self.invalidate_group_member_cache(gid)
+        elif (
+            event.event_type.value == "poke"
+            and meta.get("target_is_bot") is False
+            and gid
+        ):
+            target_uid = str(meta.get("target_user_id") or "").strip()
+            if target_uid:
+                target_label = ""
+                members = await self.get_group_member_list(gid)
+                for m in members:
+                    if m.get("user_id") == target_uid:
+                        target_label = str(m.get("card") or m.get("nickname") or "").strip()
+                        break
+                if target_label:
+                    event = event.model_copy(
+                        update={
+                            "text": f"戳了戳 {target_label}",
+                            "raw_meta": {**meta, "target_display_name": target_label},
+                        }
+                    )
         self._cache_message(event)
         return event
 
@@ -477,15 +528,20 @@ class OneBotV11Adapter:
         mention_uid = str(getattr(bubble, "mention_user_id", "") or "").strip()
         if mention_uid and kind == "group" and mention_uid.isdigit() and mention_uid != self._self_id:
             segments.append({"type": "at", "data": {"qq": mention_uid}})
-            body_segs = await self._build_group_text_segments(
+            raw_body_segs = await self._build_group_text_segments(
                 target, f" {bubble.text}", exclude_user_id=mention_uid
             )
-            segments.extend(body_segs)
         elif kind == "group":
-            body_segs = await self._build_group_text_segments(target, bubble.text)
-            segments.extend(body_segs)
+            raw_body_segs = await self._build_group_text_segments(target, bubble.text)
         else:
-            segments.append({"type": "text", "data": {"text": bubble.text}})
+            raw_body_segs = [{"type": "text", "data": {"text": bubble.text}}]
+
+        for seg in raw_body_segs:
+            if seg.get("type") == "text":
+                txt = str((seg.get("data") or {}).get("text", ""))
+                segments.extend(split_text_and_face_segments(txt))
+            else:
+                segments.append(seg)
 
         action = "send_private_msg" if kind == "dm" else "send_group_msg"
         key = "user_id" if kind == "dm" else "group_id"
@@ -518,7 +574,7 @@ class OneBotV11Adapter:
         kind, target = self._parse_channel(channel_id)
         action = "send_private_msg" if kind == "dm" else "send_group_msg"
         key = "user_id" if kind == "dm" else "group_id"
-        seg = [{"type": "image", "data": {"file": f"base64://{b64}"}}]
+        seg = [{"type": "image", "data": {"file": f"base64://{b64}", "sub_type": 1, "summary": "[动画表情]"}}]
         data = await self.call_rpc(action, {key: int(target) if target.isdigit() else target, "message": seg})
         return str(data.get("message_id", ""))
 

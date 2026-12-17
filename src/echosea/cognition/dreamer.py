@@ -539,6 +539,7 @@ class DreamConsolidator:
                 note_text=note_text,
                 mood_tag=mood_tag[:32],
                 created_at=now,
+                channel_id=channel_id,
             )
             await self._storage.upsert_daily_mood_note(mood_note)
             report.bedtime_note_saved = mood_note

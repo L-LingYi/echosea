@@ -136,6 +136,30 @@ def _parse_speaker_json(raw: str, parsed: dict | None) -> tuple[list[str], list[
     return recovered, meme_ids
 
 
+def _is_json_fragment_line(line: str) -> bool:
+    """Skip pure JSON structural residue without dropping natural text containing [表情:xxx]."""
+    s = line.strip()
+    if not s:
+        return False
+    if s in ("{", "}", "[", "]", "{},", "[],", "},", "],"):
+        return True
+    if re.match(r'^"[^"]+"\s*:', s):
+        return True
+    if s.startswith("{") and (s.endswith("}") or s.endswith("},") or '"' in s):
+        return True
+    if s.startswith("[") and (s.endswith("]") or s.endswith("],")):
+        if s.startswith("[表情:"):
+            return False
+        if re.fullmatch(r"\[\s*\],?", s) or '"' in s or s.startswith("[{"):
+            return True
+        try:
+            if isinstance(json.loads(s.rstrip(",")), list):
+                return True
+        except json.JSONDecodeError:
+            return False
+    return False
+
+
 def parse_plain_text_bubbles(
     raw: str,
     parsed: dict | None = None,
@@ -167,7 +191,7 @@ def parse_plain_text_bubbles(
     bubbles: list[str] = []
     for chunk in stripped.replace("[SPLIT]", "\n").splitlines():
         raw_ln = chunk.strip()
-        if raw_ln.startswith(("{", "[")) or raw_ln.endswith(("}", "]")):
+        if _is_json_fragment_line(raw_ln):
             continue
         item = _clean_bubble_line(chunk)
         if not item:
@@ -308,7 +332,7 @@ class SpeakerEngine:
                 system_prompt=system_prompt,
                 user_prompt=user_prompt,
                 max_tokens=constraints.max_json_tokens,
-                temperature=0.85,
+                temperature=0.72,
                 expect_json=False,
             )
         )

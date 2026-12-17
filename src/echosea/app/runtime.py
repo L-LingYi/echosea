@@ -410,6 +410,30 @@ class EchoSeaRuntime:
             await self._handle_friend_request(enriched)
             return
 
+        if (
+            enriched.event_type == EventType.SYSTEM
+            and str((enriched.raw_meta or {}).get("notice_type") or "")
+            in ("group_increase", "group_decrease")
+        ):
+            self._buffer.record_bot_utterance(enriched)
+            return
+
+        if (
+            enriched.event_type == EventType.POKE
+            and not enriched.is_direct_to_bot()
+        ):
+            target_uid = str((enriched.raw_meta or {}).get("target_user_id") or "").strip()
+            if target_uid:
+                try:
+                    t_prof = await self._storage.resolve_identity(enriched.platform, target_uid)
+                    if t_prof is not None and t_prof.primary_alias:
+                        enriched = enriched.model_copy(
+                            update={"text": f"戳了戳 {t_prof.primary_alias}"}
+                        )
+                        self._day_events[enriched.channel_id][-1] = enriched
+                except Exception:
+                    pass
+
         # Lightweight async sticker ingestion for group images (non-blocking)
         if (
             self._sticker_repo is not None
@@ -1838,7 +1862,7 @@ class EchoSeaRuntime:
         alias_map = await self._build_latest_alias_map()
         bedtime_note_text = ""
         try:
-            latest_mood_note = await self._storage.get_latest_daily_mood_note()
+            latest_mood_note = await self._storage.get_latest_daily_mood_note(channel_id=batch.channel_id)
             if latest_mood_note is not None and latest_mood_note.note_text.strip():
                 age_hours = (now - latest_mood_note.created_at).total_seconds() / 3600.0
                 if -0.5 <= age_hours <= 12.0:
