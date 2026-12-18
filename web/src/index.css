@@ -60,6 +60,14 @@
   }
 }
 
+@layer components {
+  .pulse-pane {
+    @apply min-w-0 lg:min-h-0 lg:overflow-y-auto lg:overscroll-y-contain;
+    /* Keep space for card shadows and the scrollbar inside each pane. */
+    @apply lg:-mx-2 lg:-mt-1 lg:px-2 lg:pt-1 lg:pb-6;
+  }
+}
+
 @layer utilities {
   .glass-surface {
     background: rgba(255, 255, 255, 0.76);

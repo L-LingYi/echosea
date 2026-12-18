@@ -275,7 +275,11 @@ function ConsoleSession({
         />
 
         {/* Main Responsive Shell */}
-        <div className="relative z-10 flex min-h-[100dvh] flex-col lg:pl-[240px]">
+        <div
+          className={`relative z-10 flex min-h-[100dvh] flex-col lg:pl-[240px] ${
+            activeTab === "pulse" ? "lg:h-[100dvh]" : ""
+          }`}
+        >
           {/* Mobile / Tablet Compact Top Bar (< lg) */}
           <header className="relative z-20 mx-auto flex w-full max-w-5xl items-center justify-between px-4 pt-[max(14px,env(safe-area-inset-top))] pb-3 lg:hidden">
             <div className="flex items-center gap-2.5">
@@ -341,7 +345,11 @@ function ConsoleSession({
           </header>
 
           {/* Main Canvas */}
-          <main className="mx-auto w-full max-w-5xl flex-1 px-4 pb-[calc(94px+env(safe-area-inset-bottom))] lg:max-w-[1440px] lg:px-8 lg:pb-10">
+          <main
+            className={`mx-auto w-full max-w-5xl flex-1 px-4 pb-[calc(94px+env(safe-area-inset-bottom))] lg:max-w-[1440px] lg:px-8 ${
+              activeTab === "pulse" ? "lg:flex lg:min-h-0 lg:flex-col lg:pb-0" : "lg:pb-10"
+            }`}
+          >
             {runtimeFailed && activeTab === "pulse" && (
               <div
                 role="alert"

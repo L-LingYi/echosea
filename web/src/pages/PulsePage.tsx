@@ -258,16 +258,21 @@ export function PulsePage({
   }, [tokenUsage]);
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-4 lg:flex lg:min-h-0 lg:flex-1 lg:flex-col">
       {errorBanner && (
         <div className="rounded-inner bg-rose-500/12 px-4 py-2.5 text-[13px] text-rose-700 dark:text-rose-300">
           {errorBanner}
         </div>
       )}
 
-      {/* Desktop XL 2-Column Dashboard: Left Sticky Vitals + Controls | Right Live Thought Stream */}
-      <div className="grid grid-cols-1 items-start gap-5 lg:grid-cols-[minmax(320px,0.86fr)_minmax(0,1.14fr)]">
-        <div className="min-w-0 space-y-3 lg:space-y-4 lg:sticky lg:top-5">
+      {/* Desktop panes share the available height, not a scroll position. */}
+      <div className="grid grid-cols-1 gap-5 lg:min-h-0 lg:flex-1 lg:grid-rows-1 lg:grid-cols-[minmax(320px,0.86fr)_minmax(0,1.14fr)]">
+        <div
+          role="region"
+          aria-label="生命体征与快捷控制"
+          tabIndex={0}
+          className="pulse-pane space-y-3 lg:space-y-4"
+        >
           <VitalsCard
             runtime={runtime}
             energyHistory={energyHistory}
@@ -289,7 +294,7 @@ export function PulsePage({
           />
         </div>
 
-        <div className="min-w-0">
+        <div role="region" aria-label="实时思维流" tabIndex={0} className="pulse-pane">
           <ThoughtStream items={feed} streamStatus={streamStatus} />
         </div>
       </div>
