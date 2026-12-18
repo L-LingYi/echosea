@@ -1,9 +1,11 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { LoadError } from "../components/LoadError";
+import { useEffect, useMemo, useState } from "react";
 import { motion } from "framer-motion";
 import { Images, Loader2, Lock, RefreshCw, Search, X } from "lucide-react";
-import { ApiError, fetchStickers, stickerImageUrl } from "../api/client";
+import { fetchStickers, stickerImageUrl } from "../api/client";
 import { StickerLightbox } from "../components/StickerLightbox";
-import type { StickerEntry } from "../types/console";
+import type { StickerEntry, StickerListResponse } from "../types/console";
 
 interface StickersPageProps {
   token: string;
@@ -11,39 +13,14 @@ interface StickersPageProps {
 }
 
 export function StickersPage({ token, onUnauthorized }: StickersPageProps) {
-  const [stickers, setStickers] = useState<StickerEntry[]>([]);
-  const [totalCount, setTotalCount] = useState(0);
-  const [maxItems, setMaxItems] = useState(300);
-  const [loading, setLoading] = useState(true);
-  const [refreshing, setRefreshing] = useState(false);
+  const client = useQueryClient();
+  const current = useQuery({ queryKey: ["stickers"], queryFn: () => fetchStickers(token) });
+  const stickers = current.data?.items ?? [];
+  const totalCount = current.data?.count ?? 0;
+  const maxItems = current.data?.max_items ?? 300;
   const [query, setQuery] = useState("");
   const [activeTag, setActiveTag] = useState("");
   const [selected, setSelected] = useState<StickerEntry | null>(null);
-
-  const load = useCallback(
-    async (silent = false) => {
-      if (silent) setRefreshing(true);
-      else setLoading(true);
-      try {
-        const res = await fetchStickers(token);
-        setStickers(res.items || []);
-        setTotalCount(res.count ?? res.items.length);
-        setMaxItems(res.max_items || 300);
-      } catch (err) {
-        if (err instanceof ApiError && err.status === 401) {
-          onUnauthorized();
-        }
-      } finally {
-        setLoading(false);
-        setRefreshing(false);
-      }
-    },
-    [token, onUnauthorized]
-  );
-
-  useEffect(() => {
-    void load(false);
-  }, [load]);
 
   const allTags = useMemo(() => {
     const counts = new Map<string, number>();
@@ -72,16 +49,26 @@ export function StickersPage({ token, onUnauthorized }: StickersPageProps) {
 
   const capacityPct = maxItems > 0 ? Math.min(100, Math.round((totalCount / maxItems) * 100)) : 0;
 
+  useEffect(() => {
+    if (activeTag && !allTags.includes(activeTag)) setActiveTag("");
+  }, [activeTag, allTags]);
+
+  const updateList = (change: (items: StickerEntry[]) => StickerEntry[]) => {
+    void client.cancelQueries({ queryKey: ["stickers"] });
+    client.setQueryData<StickerListResponse>(["stickers"], (old) => {
+      if (!old) return old;
+      const items = change(old.items);
+      return { ...old, items, count: items.length };
+    });
+  };
+
   const handleUpdated = (updated: StickerEntry) => {
-    setStickers((prev) =>
-      prev.map((s) => (s.sticker_id === updated.sticker_id ? updated : s))
-    );
-    setSelected(updated);
+    updateList((list) => list.map((s) => s.sticker_id === updated.sticker_id ? updated : s));
+    setSelected((s) => s?.sticker_id === updated.sticker_id ? updated : s);
   };
 
   const handleDeleted = (stickerId: string) => {
-    setStickers((prev) => prev.filter((s) => s.sticker_id !== stickerId));
-    setTotalCount((c) => Math.max(0, c - 1));
+    updateList((list) => list.filter((s) => s.sticker_id !== stickerId));
   };
 
   return (
@@ -89,14 +76,14 @@ export function StickersPage({ token, onUnauthorized }: StickersPageProps) {
       {/* Top Bar: Search + Capacity + Emotion Tag Pills */}
       <div className="surface-card space-y-3 rounded-[22px] p-4">
         <div className="flex items-center gap-2">
-          <div className="relative flex min-h-[44px] flex-1 items-center rounded-full bg-black/[0.04] px-3.5 dark:bg-white/[0.06]">
+          <div className="relative flex min-w-0 min-h-[44px] flex-1 items-center rounded-full bg-black/[0.04] px-3.5 dark:bg-white/[0.06]">
             <Search className="mr-2 h-4 w-4 shrink-0 text-zinc-400" />
             <input
               type="search"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               placeholder="搜表情包语境备注…"
-              className="w-full bg-transparent text-[16px] text-zinc-900 outline-none placeholder:text-zinc-400 dark:text-zinc-50 dark:placeholder:text-zinc-500"
+              className="min-w-0 w-full bg-transparent text-[16px] text-zinc-900 outline-none placeholder:text-zinc-400 dark:text-zinc-50 dark:placeholder:text-zinc-500"
             />
             {query && (
               <button
@@ -111,11 +98,12 @@ export function StickersPage({ token, onUnauthorized }: StickersPageProps) {
           </div>
           <button
             type="button"
-            onClick={() => load(true)}
+            disabled={current.isFetching}
+            onClick={() => void current.refetch()}
             aria-label="刷新图库"
             className="flex h-[44px] w-[44px] shrink-0 items-center justify-center rounded-full bg-black/[0.04] text-zinc-600 transition active:scale-95 dark:bg-white/[0.06] dark:text-zinc-300"
           >
-            <RefreshCw className={`h-4 w-4 ${refreshing ? "animate-spin" : ""}`} />
+            <RefreshCw className={`h-4 w-4 ${current.isFetching ? "animate-spin" : ""}`} />
           </button>
         </div>
 
@@ -168,7 +156,8 @@ export function StickersPage({ token, onUnauthorized }: StickersPageProps) {
       </div>
 
       {/* Apple Photos Borderless Masonry */}
-      {loading ? (
+      {current.isError && <LoadError retry={() => void current.refetch()} stale={!!current.data} />}
+      {current.isError && !current.data ? null : current.isPending ? (
         <div className="surface-card flex items-center justify-center rounded-[24px] py-16 text-[14px] text-zinc-400">
           <Loader2 className="mr-2 h-4 w-4 animate-spin" />
           正在加载表情包图库…
@@ -188,7 +177,7 @@ export function StickersPage({ token, onUnauthorized }: StickersPageProps) {
           </p>
         </div>
       ) : (
-        <div className="columns-2 gap-3 space-y-3 sm:columns-3 md:columns-4 xl:columns-5 2xl:columns-6">
+        <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-5 2xl:grid-cols-6">
           {filtered.map((sticker) => (
             <motion.button
               key={sticker.sticker_id}
@@ -196,13 +185,14 @@ export function StickersPage({ token, onUnauthorized }: StickersPageProps) {
               whileTap={{ scale: 0.97 }}
               transition={{ type: "spring", stiffness: 360, damping: 32 }}
               onClick={() => setSelected(sticker)}
-              className="group relative block w-full break-inside-avoid overflow-hidden rounded-[18px] bg-black/[0.04] text-left ring-1 ring-black/[0.04] transition hover:shadow-md focus:outline-none dark:bg-white/[0.05] dark:ring-white/[0.06]"
+              className="group relative block aspect-square w-full overflow-hidden rounded-[18px] bg-black/[0.04] text-left ring-1 ring-black/[0.04] transition hover:shadow-md focus:outline-none dark:bg-white/[0.05] dark:ring-white/[0.06]"
             >
               <img
                 src={stickerImageUrl(sticker.sticker_id, token)}
                 alt={sticker.vibe_note || "表情包"}
                 loading="lazy"
-                className="block w-full object-cover transition duration-300 group-hover:scale-[1.03]"
+                decoding="async"
+                className="block h-full w-full object-contain transition duration-300 group-hover:scale-[1.03]"
               />
               {/* Desktop Hover Vibe Note Overlay */}
               {sticker.vibe_note && (

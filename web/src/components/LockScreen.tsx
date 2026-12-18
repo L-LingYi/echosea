@@ -34,7 +34,7 @@ export function LockScreen({ initialError, onAuthenticated }: LockScreenProps) {
       }
     } catch (err) {
       if (err instanceof ApiError) {
-        if (err.status === 503) {
+        if (err.code === "ui_token_not_configured") {
           setIsServerUnconfigured(true);
           setError(
             "服务端尚未配置 ECHOSEA_UI_TOKEN，请先在服务器 .env 中设置后重启服务"

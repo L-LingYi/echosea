@@ -4,6 +4,7 @@ export default {
   content: ["./index.html", "./src/**/*.{ts,tsx}"],
   theme: {
     extend: {
+      opacity: { 12: ".12", 14: ".14", 18: ".18" },
       fontFamily: {
         sans: [
           '"MiSans"',
@@ -12,6 +13,7 @@ export default {
           "BlinkMacSystemFont",
           '"SF Pro Text"',
           '"Helvetica Neue"',
+          '"Microsoft YaHei UI"',
           "sans-serif",
         ],
       },

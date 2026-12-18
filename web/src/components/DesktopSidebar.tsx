@@ -66,12 +66,12 @@ export function DesktopSidebar({
   return (
     <aside
       aria-label="桌面端侧边导航"
-      className="glass-sidebar fixed inset-y-0 left-0 z-30 hidden w-[260px] flex-col border-r border-black/[0.06] px-4 py-5 dark:border-white/[0.08] lg:flex"
+      className="glass-sidebar fixed inset-y-0 left-0 z-30 hidden w-[240px] flex-col overflow-y-auto border-r border-black/[0.06] px-4 py-5 dark:border-white/[0.08] lg:flex"
     >
       {/* Brand Header */}
       <div className="flex items-center justify-between gap-2.5 px-1.5">
         <div className="flex items-center gap-3">
-          <div className="flex h-10 w-10 items-center justify-center rounded-[14px] bg-zinc-900 text-white shadow-sm dark:bg-zinc-100 dark:text-zinc-950">
+          <div className="flex h-10 w-10 items-center justify-center rounded-[14px] ocean-day text-white shadow-sm">
             <Waves className="h-[19px] w-[19px]" strokeWidth={2.1} />
           </div>
           <div className="min-w-0">
@@ -79,7 +79,7 @@ export function DesktopSidebar({
               EchoSea
             </h1>
             <p className="mt-0.5 text-[11px] text-zinc-500 dark:text-zinc-400">
-              生命体征与思维观察仪
+              回声海 · 控制台
             </p>
           </div>
         </div>
@@ -90,12 +90,12 @@ export function DesktopSidebar({
         <span className="inline-flex items-center gap-1.5 font-medium text-zinc-700 dark:text-zinc-200">
           <span
             className={`h-2 w-2 rounded-full ${
-              wsConnected ? "bg-emerald-500" : "bg-rose-500"
+              !runtime ? "bg-zinc-400" : wsConnected ? "bg-emerald-500" : "bg-rose-500"
             }`}
           />
-          {wsConnected ? "SnowLuma 在线" : "SnowLuma 离线"}
+          {!runtime ? "同步中" : wsConnected ? "网关在线" : "网关离线"}
         </span>
-        <span className="inline-flex items-center gap-1 text-[11px] text-zinc-400 dark:text-zinc-500">
+        <span className="inline-flex items-center gap-1 text-[11px] text-zinc-500 dark:text-zinc-400">
           <span
             className={`h-1.5 w-1.5 rounded-full ${
               streamStatus === "live"
@@ -105,12 +105,12 @@ export function DesktopSidebar({
                 : "bg-amber-400 animate-pulse"
             }`}
           />
-          {streamStatus === "live" ? "SSE" : streamStatus === "offline" ? "断开" : "重连"}
+          {streamStatus === "live" ? "SSE" : streamStatus === "connecting" ? "连接中" : streamStatus === "offline" ? "断开" : "重连"}
         </span>
       </div>
 
       {/* Primary Navigation */}
-      <nav aria-label="主导航" className="mt-5 flex-1 space-y-1">
+      <nav aria-label="主导航" className="mt-5 flex-1 shrink-0 space-y-1">
         {NAV_ITEMS.map(({ id, label, desc, shortcut, icon: Icon }) => {
           const active = activeTab === id;
           const showBadge = id === "evolution" && pendingProposals > 0;
@@ -118,6 +118,7 @@ export function DesktopSidebar({
             <button
               key={id}
               type="button"
+              aria-current={active ? "page" : undefined}
               onClick={() => onSelect(id)}
               className="group relative flex w-full items-center gap-3 rounded-[16px] px-3 py-2.5 text-left transition-colors"
             >
@@ -125,13 +126,13 @@ export function DesktopSidebar({
                 <motion.span
                   layoutId="sidebar-active-pill"
                   transition={{ type: "spring", stiffness: 380, damping: 34 }}
-                  className="absolute inset-0 rounded-[16px] bg-zinc-900 shadow-sm dark:bg-zinc-100"
+                  className="absolute inset-0 rounded-[16px] bg-blue-600 shadow-sm dark:bg-blue-600"
                 />
               )}
               <span
                 className={`relative z-10 flex h-8 w-8 shrink-0 items-center justify-center rounded-[11px] transition ${
                   active
-                    ? "bg-white/15 text-white dark:bg-black/10 dark:text-zinc-950"
+                    ? "bg-white/15 text-white"
                     : "bg-black/[0.04] text-zinc-500 group-hover:bg-black/[0.07] group-hover:text-zinc-800 dark:bg-white/[0.06] dark:text-zinc-400 dark:group-hover:bg-white/[0.1] dark:group-hover:text-zinc-100"
                 }`}
               >
@@ -143,7 +144,7 @@ export function DesktopSidebar({
                   <span
                     className={`text-[14px] font-semibold tracking-tight ${
                       active
-                        ? "text-white dark:text-zinc-950"
+                        ? "text-white"
                         : "text-zinc-800 group-hover:text-zinc-950 dark:text-zinc-200 dark:group-hover:text-white"
                     }`}
                   >
@@ -157,7 +158,7 @@ export function DesktopSidebar({
                     <kbd
                       className={`hidden rounded px-1.5 py-0.5 font-sans text-[10px] font-medium xl:inline-block ${
                         active
-                          ? "bg-white/15 text-white/75 dark:bg-black/10 dark:text-zinc-900/70"
+                          ? "bg-white/15 text-white/90"
                           : "bg-black/[0.04] text-zinc-400 opacity-0 transition group-hover:opacity-100 dark:bg-white/[0.06] dark:text-zinc-500"
                       }`}
                     >
@@ -168,8 +169,8 @@ export function DesktopSidebar({
                 <p
                   className={`mt-0.5 truncate text-[11px] ${
                     active
-                      ? "text-white/70 dark:text-zinc-950/65"
-                      : "text-zinc-400 dark:text-zinc-500"
+                      ? "text-white/85"
+                      : "text-zinc-500 dark:text-zinc-400"
                   }`}
                 >
                   {desc}
@@ -197,7 +198,7 @@ export function DesktopSidebar({
               className="h-full rounded-full bg-gradient-to-r from-sky-400 via-indigo-400 to-violet-400 transition-all duration-500"
             />
           </div>
-          <div className="mt-2 flex items-center justify-between tabular-nums text-[11px] text-zinc-400 dark:text-zinc-500">
+          <div className="mt-2 flex items-center justify-between tabular-nums text-[11px] text-zinc-500 dark:text-zinc-400">
             <span>今日 Token</span>
             <span className="font-medium text-zinc-600 dark:text-zinc-300">
               {formatCompactTokens(totalTokens)}

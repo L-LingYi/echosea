@@ -69,6 +69,23 @@ async function requestJson<T>(
     headers.set("Content-Type", "application/json");
   }
 
+  if (init.method && init.method !== "GET") return sendJson<T>(path, init, headers);
+
+  // Bound reads (including response bodies) without cancelling slow dream / surf jobs.
+  const controller = new AbortController();
+  const cancel = () => controller.abort();
+  if (init.signal?.aborted) cancel();
+  else init.signal?.addEventListener("abort", cancel, { once: true });
+  const timer = window.setTimeout(() => controller.abort(), 15_000);
+  try {
+    return await sendJson<T>(path, { ...init, signal: controller.signal }, headers);
+  } finally {
+    window.clearTimeout(timer);
+    init.signal?.removeEventListener("abort", cancel);
+  }
+}
+
+async function sendJson<T>(path: string, init: RequestInit, headers: Headers): Promise<T> {
   const res = await fetch(path, {
     ...init,
     headers,
@@ -173,11 +190,13 @@ export async function patchIdentity(
 
 export async function fetchIdentityMemories(
   token: string,
-  canonicalId: string
+  canonicalId: string,
+  signal?: AbortSignal
 ): Promise<EpisodicMemory[]> {
   const res = await requestJson<{ items: EpisodicMemory[] }>(
     `/api/identities/${encodeURIComponent(canonicalId)}/memories`,
-    token
+    token,
+    { signal }
   );
   return res.items || [];
 }

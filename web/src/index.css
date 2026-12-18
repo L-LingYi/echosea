@@ -125,3 +125,33 @@
     padding-bottom: env(safe-area-inset-bottom, 0px);
   }
 }
+
+.ocean-day {
+  background: linear-gradient(115deg, #0749bc, #0a71dc 60%, #058aaf);
+}
+.ocean-night {
+  background: linear-gradient(115deg, #292769, #4849af 65%, #426ec7);
+}
+
+:focus-visible {
+  outline: 3px solid #3988fa;
+  outline-offset: 2px;
+}
+
+main, [role="dialog"] {
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 1023px) {
+  input:not([type="range"]), textarea, select {
+    font-size: 16px !important;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

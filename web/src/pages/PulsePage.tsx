@@ -1,3 +1,4 @@
+import { useQueryClient } from "@tanstack/react-query";
 import { useMemo, useState } from "react";
 import { motion } from "framer-motion";
 import { Loader2, MessageSquareHeart, Shield, Sparkles } from "lucide-react";
@@ -37,6 +38,7 @@ interface SwitchRowProps {
   description: string;
   checked: boolean;
   busy: boolean;
+  disabled: boolean;
   accentClass: string;
   onToggle: () => void;
 }
@@ -87,6 +89,7 @@ function SwitchRow({
   description,
   checked,
   busy,
+  disabled,
   accentClass,
   onToggle,
 }: SwitchRowProps) {
@@ -95,7 +98,7 @@ function SwitchRow({
       type="button"
       role="switch"
       aria-checked={checked}
-      disabled={busy}
+      disabled={disabled}
       onClick={onToggle}
       className="flex min-h-[64px] w-full items-center justify-between gap-3 rounded-[16px] bg-black/[0.03] px-4 py-3 text-left transition hover:bg-black/[0.05] disabled:opacity-60 dark:bg-white/[0.045] dark:hover:bg-white/[0.07]"
     >
@@ -150,6 +153,7 @@ export function PulsePage({
   onRuntimeUpdated,
   onUnauthorized,
 }: PulsePageProps) {
+  const client = useQueryClient();
   const [sheetOpen, setSheetOpen] = useState(false);
   const [tokenSheetOpen, setTokenSheetOpen] = useState(false);
   const [busyKey, setBusyKey] = useState<string | null>(null);
@@ -187,6 +191,7 @@ export function PulsePage({
     setErrorBanner(null);
     try {
       const res = await triggerManualSurf(token, selectedChannelId || undefined);
+      void client.invalidateQueries({ queryKey: ["evolution", "world"] });
       setSurfFeedback(
         res.count > 0 ? `已消化 ${res.count} 条新见闻` : "刚逛了一圈，暂无新梗"
       );
@@ -209,6 +214,7 @@ export function PulsePage({
       if (res.error) {
         setDreamFeedback("做梦引擎暂不可用");
       } else {
+        void client.invalidateQueries();
         const ep = Number(res.episodes_created ?? 0);
         const prop = Number(res.proposals_created ?? 0);
         const ch = Number(res.channels_processed ?? 0);
@@ -260,8 +266,8 @@ export function PulsePage({
       )}
 
       {/* Desktop XL 2-Column Dashboard: Left Sticky Vitals + Controls | Right Live Thought Stream */}
-      <div className="grid grid-cols-1 items-start gap-5 xl:grid-cols-12">
-        <div className="space-y-4 xl:sticky xl:top-6 xl:col-span-5">
+      <div className="grid grid-cols-1 items-start gap-5 lg:grid-cols-[minmax(320px,0.86fr)_minmax(0,1.14fr)]">
+        <div className="min-w-0 space-y-3 lg:space-y-4 lg:sticky lg:top-5">
           <VitalsCard
             runtime={runtime}
             energyHistory={energyHistory}
@@ -283,7 +289,7 @@ export function PulsePage({
           />
         </div>
 
-        <div className="min-w-0 xl:col-span-7">
+        <div className="min-w-0">
           <ThoughtStream items={feed} streamStatus={streamStatus} />
         </div>
       </div>
@@ -301,6 +307,7 @@ export function PulsePage({
             title="防刷屏宽松保险丝"
             description="qq_guard · 仅拦异常死循环，不影响正常连续互动"
             checked={runtime?.qq_guard_enabled ?? true}
+            disabled={busyKey !== null}
             busy={busyKey === "qq_guard_enabled"}
             accentClass="bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
             onToggle={() =>
@@ -316,6 +323,7 @@ export function PulsePage({
             title="QQ 空间动态互动"
             description="qzone · 允许浏览熟人空间并按心情点赞或发说说"
             checked={runtime?.qzone_enabled ?? false}
+            disabled={busyKey !== null}
             busy={busyKey === "qzone_enabled"}
             accentClass="bg-sky-500/15 text-sky-600 dark:text-sky-400"
             onToggle={() =>
@@ -331,6 +339,7 @@ export function PulsePage({
             title="克制主动冒泡"
             description="proactive_bubble · 仅高精力且有余韵/熟人见闻时冒泡，冷场自动退潮 12h"
             checked={runtime?.proactive_bubble_enabled ?? false}
+            disabled={busyKey !== null}
             busy={busyKey === "proactive_bubble_enabled"}
             accentClass="bg-orange-500/15 text-orange-600 dark:text-orange-400"
             onToggle={() =>

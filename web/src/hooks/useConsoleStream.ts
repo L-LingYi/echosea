@@ -28,7 +28,14 @@ export function useConsoleStream({
   token,
   onUnauthorized,
 }: UseConsoleStreamOptions) {
-  const [runtime, setRuntime] = useState<RuntimeStatus | null>(null);
+  const [runtime, setSnapshot] = useState<RuntimeStatus | null>(null);
+  const [runtimeFailed, setRuntimeFailed] = useState(false);
+  const pendingRead = useRef<Promise<RuntimeStatus> | null>(null);
+  const setRuntime = useCallback((snapshot: RuntimeStatus) => {
+    pendingRead.current = null;
+    setRuntimeFailed(false);
+    setSnapshot(snapshot);
+  }, []);
   const [feed, setFeed] = useState<StreamFeedItem[]>([]);
   const [energyHistory, setEnergyHistory] = useState<EnergyPoint[]>([]);
   const [streamStatus, setStreamStatus] = useState<StreamStatus>("connecting");
@@ -49,18 +56,24 @@ export function useConsoleStream({
   }, []);
 
   const refreshRuntime = useCallback(async () => {
-    if (!token) return;
+    if (!token || pendingRead.current) return;
+    const read = fetchRuntime(token);
+    pendingRead.current = read;
     try {
-      const data = await fetchRuntime(token);
+      const data = await read;
+      if (pendingRead.current !== read || disposedRef.current) return;
       setRuntime(data);
       setLastSyncAt(Date.now());
       pushEnergySample(data.global_energy);
     } catch (err) {
+      if (pendingRead.current !== read || disposedRef.current) return;
+      pendingRead.current = null;
+      setRuntimeFailed(true);
       if (err instanceof ApiError && err.status === 401) {
         onUnauthorized();
       }
     }
-  }, [token, onUnauthorized, pushEnergySample]);
+  }, [token, onUnauthorized, pushEnergySample, setRuntime]);
 
   const handleIncomingEvent = useCallback(
     (ev: ConsoleEvent) => {
@@ -89,7 +102,7 @@ export function useConsoleStream({
         const snap = (turnEv.payload as TurnPayload | undefined)?.state_snapshot;
         if (snap && typeof snap.energy === "number") {
           pushEnergySample(snap.energy, Date.parse(turnEv.timestamp) || Date.now());
-          setRuntime((prev) => {
+          setSnapshot((prev) => {
             if (!prev) return prev;
             const channels = { ...(prev.channels || prev.active_channels) };
             if (turnEv.channel_id) {
@@ -151,7 +164,7 @@ export function useConsoleStream({
 
       if (ev.kind === "state") {
         const p = ev.payload;
-        setRuntime((prev) => {
+        setSnapshot((prev) => {
           if (!prev) return prev;
           let channels = prev.channels || prev.active_channels;
           if (p.channel_names && typeof p.channel_names === "object") {
@@ -205,7 +218,7 @@ export function useConsoleStream({
       if (ev.kind === "sticker") {
         const count = ev.payload.sticker_count;
         if (typeof count === "number") {
-          setRuntime((prev) => (prev ? { ...prev, sticker_count: count } : prev));
+          setSnapshot((prev) => (prev ? { ...prev, sticker_count: count } : prev));
         }
       }
     },
@@ -257,7 +270,9 @@ export function useConsoleStream({
     es.addEventListener("sticker", parseAndDispatch as EventListener);
     es.addEventListener("error", parseAndDispatch as EventListener);
 
-    es.onerror = () => {
+    es.onerror = (event) => {
+      // A named SSE "error" frame carries application data, not a broken connection.
+      if (event instanceof MessageEvent || esRef.current !== es) return;
       es.close();
       esRef.current = null;
       if (disposedRef.current) return;
@@ -339,6 +354,7 @@ export function useConsoleStream({
 
   return {
     runtime,
+    runtimeFailed,
     setRuntime,
     feed,
     energyHistory,

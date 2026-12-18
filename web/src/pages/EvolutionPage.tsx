@@ -1,4 +1,6 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { LoadError } from "../components/LoadError";
+import { useEffect, useMemo, useState } from "react";
 import { motion } from "framer-motion";
 import {
   Check,
@@ -27,7 +29,6 @@ import {
 import type {
   CorePersonaProposal,
   DynamicMeme,
-  WorldSnapshotResponse,
 } from "../types/console";
 
 type EvolutionSegment = "proposals" | "memes" | "world";
@@ -76,14 +77,21 @@ export function EvolutionPage({
 }: EvolutionPageProps) {
   const [segment, setSegment] = useState<EvolutionSegment>("proposals");
   const [proposalFilter, setProposalFilter] = useState<ProposalFilter>("all");
-  const [proposals, setProposals] = useState<CorePersonaProposal[]>([]);
-  const [memes, setMemes] = useState<DynamicMeme[]>([]);
-  const [world, setWorld] = useState<WorldSnapshotResponse>({
-    world_items: [],
-    lingering_thoughts: [],
+  const client = useQueryClient();
+  const proposalQuery = useQuery({
+    queryKey: ["evolution", "proposals"], queryFn: () => fetchProposals(token), enabled: segment === "proposals",
   });
-  const [loading, setLoading] = useState(true);
-  const [refreshing, setRefreshing] = useState(false);
+  const memeQuery = useQuery({
+    queryKey: ["evolution", "memes"], queryFn: () => fetchMemes(token), enabled: segment === "memes",
+  });
+  const worldQuery = useQuery({
+    queryKey: ["evolution", "world"], queryFn: () => fetchWorld(token), enabled: segment === "world",
+  });
+  const current = { proposals: proposalQuery, memes: memeQuery, world: worldQuery }[segment];
+  const proposals = proposalQuery.data ?? [];
+  const memes = memeQuery.data ?? [];
+  const world = worldQuery.data ?? { world_items: [], lingering_thoughts: [] };
+  const [actionError, setActionError] = useState("");
   const [dreaming, setDreaming] = useState(false);
   const [dreamToast, setDreamToast] = useState<string | null>(null);
 
@@ -98,35 +106,6 @@ export function EvolutionPage({
   // Meme delete confirm
   const [confirmMemeId, setConfirmMemeId] = useState<string | null>(null);
   const [deletingMemeId, setDeletingMemeId] = useState<string | null>(null);
-
-  const loadAll = useCallback(
-    async (silent = false) => {
-      if (silent) setRefreshing(true);
-      else setLoading(true);
-      try {
-        const [pList, mList, wData] = await Promise.all([
-          fetchProposals(token, "all"),
-          fetchMemes(token),
-          fetchWorld(token),
-        ]);
-        setProposals(pList);
-        setMemes(mList);
-        setWorld(wData);
-      } catch (err) {
-        if (err instanceof ApiError && err.status === 401) {
-          onUnauthorized();
-        }
-      } finally {
-        setLoading(false);
-        setRefreshing(false);
-      }
-    },
-    [token, onUnauthorized]
-  );
-
-  useEffect(() => {
-    void loadAll(false);
-  }, [loadAll]);
 
   const proposalCounts = useMemo(() => {
     let pending = 0;
@@ -152,8 +131,8 @@ export function EvolutionPage({
   }, [proposals, proposalFilter]);
 
   useEffect(() => {
-    onPendingCountChange?.(proposalCounts.pending);
-  }, [proposalCounts.pending, onPendingCountChange]);
+    if (proposalQuery.data) onPendingCountChange?.(proposalCounts.pending);
+  }, [proposalQuery.data, proposalCounts.pending, onPendingCountChange]);
 
   const handleTriggerDream = async () => {
     if (dreaming) return;
@@ -165,7 +144,7 @@ export function EvolutionPage({
         setDreamToast("做梦引擎暂不可用");
       } else {
         setDreamToast("梦境沉淀已完成，正在刷新记录…");
-        await loadAll(true);
+        await client.invalidateQueries();
         window.setTimeout(() => setDreamToast(null), 2600);
       }
     } catch (err) {
@@ -185,6 +164,7 @@ export function EvolutionPage({
     editedChange?: string
   ) => {
     if (decidingId) return;
+    setActionError("");
     setDecidingId(proposalId);
     try {
       const updated = await decideProposal(
@@ -193,8 +173,9 @@ export function EvolutionPage({
         decision,
         editedChange
       );
-      setProposals((prev) =>
-        prev.map((p) => (p.proposal_id === updated.proposal_id ? updated : p))
+      await client.cancelQueries({ queryKey: ["evolution", "proposals"] });
+      client.setQueryData<CorePersonaProposal[]>(["evolution", "proposals"], (prev) =>
+        prev?.map((p) => (p.proposal_id === updated.proposal_id ? updated : p))
       );
       if (editingId === proposalId) {
         setEditingId(null);
@@ -203,6 +184,8 @@ export function EvolutionPage({
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
         onUnauthorized();
+      } else {
+        setActionError("操作未完成，请稍后重试");
       }
     } finally {
       setDecidingId(null);
@@ -211,14 +194,20 @@ export function EvolutionPage({
 
   const handleDeleteMeme = async (memeId: string) => {
     if (deletingMemeId) return;
+    setActionError("");
     setDeletingMemeId(memeId);
     try {
       await deleteMeme(token, memeId);
-      setMemes((prev) => prev.filter((m) => m.meme_id !== memeId));
+      await client.cancelQueries({ queryKey: ["evolution", "memes"] });
+      client.setQueryData<DynamicMeme[]>(["evolution", "memes"], (prev) =>
+        prev?.filter((m) => m.meme_id !== memeId)
+      );
       setConfirmMemeId(null);
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
         onUnauthorized();
+      } else {
+        setActionError("操作未完成，请稍后重试");
       }
     } finally {
       setDeletingMemeId(null);
@@ -254,7 +243,7 @@ export function EvolutionPage({
                 key={seg.id}
                 type="button"
                 onClick={() => setSegment(seg.id)}
-                className="relative flex min-h-[40px] items-center justify-center gap-1.5 rounded-full px-2 text-[13px] font-medium transition-colors"
+                className="relative flex min-w-0 min-h-[40px] items-center justify-center gap-1.5 rounded-full px-2 text-[13px] font-medium transition-colors"
               >
                 {active && (
                   <motion.span
@@ -299,22 +288,25 @@ export function EvolutionPage({
 
           <button
             type="button"
-            onClick={() => loadAll(true)}
+            disabled={current.isFetching}
+            onClick={() => { setActionError(""); void current.refetch(); }}
             aria-label="刷新蜕变数据"
             className="surface-card flex h-[46px] w-[46px] shrink-0 items-center justify-center rounded-full text-zinc-600 transition hover:border-black/[0.1] active:scale-95 dark:text-zinc-300 dark:hover:border-white/[0.14]"
           >
-            <RefreshCw className={`h-4 w-4 ${refreshing ? "animate-spin" : ""}`} />
+            <RefreshCw className={`h-4 w-4 ${current.isFetching ? "animate-spin" : ""}`} />
           </button>
         </div>
       </div>
 
+      {actionError && <p role="alert" className="text-sm text-rose-500">{actionError}</p>}
       {dreamToast && (
         <div className="rounded-[14px] bg-indigo-500/10 px-4 py-2.5 text-[13px] text-indigo-700 dark:bg-indigo-400/15 dark:text-indigo-200">
           {dreamToast}
         </div>
       )}
 
-      {loading ? (
+      {current.isError && <LoadError retry={() => void current.refetch()} stale={!!current.data} />}
+      {current.isError && !current.data ? null : current.isPending ? (
         <div className="surface-card flex items-center justify-center rounded-[24px] py-16 text-[14px] text-zinc-400">
           <Loader2 className="mr-2 h-4 w-4 animate-spin" />
           正在拉取蜕变记录…
@@ -334,7 +326,7 @@ export function EvolutionPage({
                     onClick={() => setProposalFilter(opt.id)}
                     className={`flex min-h-[36px] shrink-0 items-center gap-1.5 rounded-full px-3.5 text-[12.5px] font-medium transition ${
                       active
-                        ? "bg-zinc-900 text-white shadow-sm dark:bg-zinc-100 dark:text-zinc-950"
+                        ? "bg-blue-600 text-white shadow-sm"
                         : "surface-card text-zinc-600 hover:text-zinc-900 dark:text-zinc-300 dark:hover:text-zinc-50"
                     }`}
                   >
@@ -342,7 +334,7 @@ export function EvolutionPage({
                     <span
                       className={`tabular-nums text-[11px] ${
                         active
-                          ? "text-white/75 dark:text-zinc-950/70"
+                          ? "text-white/90"
                           : "text-zinc-400 dark:text-zinc-500"
                       }`}
                     >

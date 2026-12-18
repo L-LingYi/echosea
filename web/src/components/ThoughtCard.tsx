@@ -1,3 +1,4 @@
+import { memo } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import {
   AlertTriangle,
@@ -133,7 +134,6 @@ export function ErrorThoughtCard({ event }: ErrorThoughtCardProps) {
   const channel = formatChannelLabel(event.channel_id || "", event.channel_name);
   return (
     <motion.article
-      layout
       initial={{ opacity: 0, y: 12, scale: 0.985 }}
       animate={{ opacity: 1, y: 0, scale: 1 }}
       transition={{ type: "spring", stiffness: 360, damping: 32 }}
@@ -175,7 +175,7 @@ export function ErrorThoughtCard({ event }: ErrorThoughtCardProps) {
   );
 }
 
-export function ThoughtCard({ event }: ThoughtCardProps) {
+export const ThoughtCard = memo(function ThoughtCard({ event }: ThoughtCardProps) {
   const p = event.payload;
   const badge = resolveIntentBadge(event);
   const BadgeIcon = badge.icon;
@@ -185,11 +185,10 @@ export function ThoughtCard({ event }: ThoughtCardProps) {
 
   return (
     <motion.article
-      layout
       initial={{ opacity: 0, y: 12, scale: 0.985 }}
       animate={{ opacity: 1, y: 0, scale: 1 }}
       transition={{ type: "spring", stiffness: 360, damping: 32 }}
-      className="card-surface rounded-card p-4"
+      className="card-surface rounded-card p-4 sm:p-5"
     >
       {/* Header: Channel / Sender / Time + Intent Badge */}
       <div className="flex items-center justify-between gap-2">
@@ -197,11 +196,11 @@ export function ThoughtCard({ event }: ThoughtCardProps) {
           {event.channel_id && (
             <span
               title={event.channel_id}
-              className="inline-flex max-w-[180px] shrink-0 items-center gap-1 rounded-full bg-black/[0.045] px-2 py-0.5 font-medium text-zinc-700 dark:bg-white/[0.08] dark:text-zinc-200"
+              className="inline-flex min-w-0 max-w-[48%] sm:max-w-[180px] items-center gap-1 rounded-full bg-black/[0.045] px-2 py-0.5 font-medium text-zinc-700 dark:bg-white/[0.08] dark:text-zinc-200"
             >
               <span className="truncate">{channel.primary}</span>
               {channel.hasCustomName && channel.shortId && (
-                <span className="shrink-0 tabular-nums text-[10px] text-zinc-400 dark:text-zinc-500">
+                <span className="hidden shrink-0 tabular-nums text-[10px] text-zinc-500 dark:text-zinc-400 sm:inline">
                   {channel.shortId.length > 6
                     ? `…${channel.shortId.slice(-4)}`
                     : channel.shortId}
@@ -214,7 +213,7 @@ export function ThoughtCard({ event }: ThoughtCardProps) {
               {p.sender}
             </span>
           )}
-          <span className="shrink-0 tabular-nums text-[11px] text-zinc-400 dark:text-zinc-500">
+          <span className="shrink-0 tabular-nums text-[11px] text-zinc-500 dark:text-zinc-400">
             · {formatTime(event.timestamp)}
           </span>
         </div>
@@ -229,7 +228,7 @@ export function ThoughtCard({ event }: ThoughtCardProps) {
 
       {/* Muted Trigger Input */}
       {p.input_text && (
-        <p className="mt-2.5 line-clamp-2 text-[13px] leading-relaxed text-zinc-500 dark:text-zinc-400">
+        <p className="mt-2.5 line-clamp-2 text-[14px] leading-relaxed text-zinc-600 dark:text-zinc-300">
           “{p.input_text}”
         </p>
       )}
@@ -267,7 +266,7 @@ export function ThoughtCard({ event }: ThoughtCardProps) {
 
       {/* Output: iMessage Stacked Bubbles / Silent Single-Line Reason / Light Action */}
       {isSilent ? (
-        <div className="mt-2.5 flex items-center gap-1.5 text-[12px] text-zinc-400 dark:text-zinc-500">
+        <div className="mt-2.5 flex items-center gap-1.5 text-[12px] text-zinc-500 dark:text-zinc-400">
           <VolumeX className="h-3.5 w-3.5 shrink-0" />
           <span className="truncate">
             保持沉默{p.reason ? ` · ${p.reason}` : ""}
@@ -278,7 +277,7 @@ export function ThoughtCard({ event }: ThoughtCardProps) {
           {p.bubbles.map((bubble, idx) => (
             <div
               key={`${event.event_id}-b-${idx}`}
-              className={`max-w-[88%] rounded-[18px] bg-sky-500 px-3.5 py-2 text-[14px] leading-snug text-white shadow-sm shadow-sky-500/15 dark:bg-sky-600 ${
+              className={`max-w-[88%] rounded-[18px] bg-blue-600 px-3.5 py-2 text-[14px] leading-snug text-white shadow-sm shadow-sky-500/15 dark:bg-blue-600 ${
                 idx === p.bubbles.length - 1 ? "rounded-br-[6px]" : ""
               }`}
             >
@@ -359,4 +358,4 @@ export function ThoughtCard({ event }: ThoughtCardProps) {
       </AnimatePresence>
     </motion.article>
   );
-}
+});

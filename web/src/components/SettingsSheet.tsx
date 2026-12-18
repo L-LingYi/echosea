@@ -136,7 +136,8 @@ export function SettingsSheet({
   onSaved,
   onUnauthorized,
 }: SettingsSheetProps) {
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [reload, setReload] = useState(0);
   const [saving, setSaving] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
@@ -210,7 +211,7 @@ export function SettingsSheet({
     return () => {
       cancelled = true;
     };
-  }, [open, token, onUnauthorized]);
+  }, [open, token, onUnauthorized, reload]);
 
   const isDirty = useMemo(() => {
     if (!initial || !draft) return false;
@@ -579,7 +580,7 @@ export function SettingsSheet({
                 详细配置中心
               </h2>
               <p className="mt-0.5 truncate text-[12px] text-zinc-500 dark:text-zinc-400">
-                仅读写 models.yaml · 密钥严格留存服务器环境变量
+                编辑 models.yaml · 密钥由服务端环境变量提供
               </p>
             </div>
             <button
@@ -619,7 +620,7 @@ export function SettingsSheet({
           {/* macOS Settings Left Navigation (>= md) */}
           <nav
             aria-label="配置分类"
-            className="hidden w-[216px] shrink-0 flex-col gap-1 border-r border-black/[0.06] bg-white/45 p-3 dark:border-white/[0.07] dark:bg-zinc-950/35 md:flex"
+            className="hidden w-[216px] overflow-y-auto shrink-0 flex-col gap-1 border-r border-black/[0.06] bg-white/45 p-3 dark:border-white/[0.07] dark:bg-zinc-950/35 md:flex"
           >
             {SETTINGS_TABS.map((t) => {
               const active = activeTab === t.key;
@@ -631,14 +632,14 @@ export function SettingsSheet({
                   onClick={() => setActiveTab(t.key)}
                   className={`flex items-center gap-2.5 rounded-[14px] px-3 py-2.5 text-left transition ${
                     active
-                      ? "bg-zinc-900 text-white shadow-sm dark:bg-zinc-100 dark:text-zinc-950"
+                      ? "bg-blue-600 text-white shadow-sm"
                       : "text-zinc-700 hover:bg-black/[0.04] dark:text-zinc-300 dark:hover:bg-white/[0.06]"
                   }`}
                 >
                   <span
                     className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-[9px] ${
                       active
-                        ? "bg-white/15 text-white dark:bg-black/10 dark:text-zinc-950"
+                        ? "bg-white/15 text-white"
                         : "bg-black/[0.045] text-zinc-500 dark:bg-white/[0.07] dark:text-zinc-400"
                     }`}
                   >
@@ -651,7 +652,7 @@ export function SettingsSheet({
                     <div
                       className={`mt-0.5 truncate text-[11px] ${
                         active
-                          ? "text-white/70 dark:text-zinc-950/65"
+                          ? "text-white/85"
                           : "text-zinc-400 dark:text-zinc-500"
                       }`}
                     >
@@ -664,7 +665,7 @@ export function SettingsSheet({
           </nav>
 
           {/* Scrollable Content */}
-          <div className="min-h-0 flex-1 overflow-y-auto px-4 py-4 pb-6 space-y-4 md:px-6 md:py-5">
+          <div key={activeTab} className="min-h-0 min-w-0 flex-1 overflow-y-auto px-4 py-4 pb-6 space-y-4 md:px-6 md:py-5">
           {loading ? (
             <div className="flex flex-col items-center justify-center py-20 text-zinc-500 dark:text-zinc-400">
               <Loader2 className="h-6 w-6 animate-spin text-blue-500" />
@@ -673,6 +674,7 @@ export function SettingsSheet({
           ) : loadError ? (
             <div className="rounded-[18px] border border-rose-500/20 bg-rose-50 p-4 text-[13px] text-rose-600 dark:bg-rose-500/10 dark:text-rose-400">
               {loadError}
+              <button type="button" onClick={() => setReload((n) => n + 1)} className="ml-3 font-medium underline">重试</button>
             </div>
           ) : draft ? (
             <>

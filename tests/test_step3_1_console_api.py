@@ -700,3 +700,30 @@ async def test_channel_display_names_for_groups_and_dms(tmp_path: Path) -> None:
     assert status["channels"]["group:88888"]["channel_name"] == "City of the sky"
     assert status["active_channels"]["group:88888"]["display_name"] == "City of the sky"
     await runtime.stop()
+
+
+@pytest.mark.asyncio
+async def test_sse_receives_turn_published_during_replay(tmp_path: Path) -> None:
+    from starlette.requests import Request
+
+    runtime, _, _ = _build_runtime(tmp_path)
+    bus = runtime.event_bus
+    bus.publish(kind="turn", payload={"monologue": "initial"})
+    app = create_console_app(runtime, ui_token=TEST_TOKEN, sse_keepalive_seconds=0.1)
+    route = next(route for route in app.routes if route.path == "/api/stream")
+
+    async def receive():
+        return {"type": "http.request", "body": b""}
+
+    request = Request({
+        "type": "http", "headers": [], "query_string": f"token={TEST_TOKEN}".encode(),
+    }, receive)
+    response = await route.endpoint(request)
+    stream = response.body_iterator
+    try:
+        assert "initial" in await anext(stream)
+        bus.publish(kind="turn", payload={"monologue": "during replay"})
+        assert "during replay" in await anext(stream)
+    finally:
+        await stream.aclose()
+    assert bus.subscriber_count == 0

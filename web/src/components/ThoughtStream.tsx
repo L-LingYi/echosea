@@ -14,7 +14,7 @@ const FILTERS: Array<{ id: ThoughtFilter; label: string }> = [
   { id: "speak", label: "发言" },
   { id: "silent", label: "沉默" },
   { id: "light", label: "轻互动" },
-  { id: "feedback", label: "复盘教训" },
+  { id: "feedback", label: "复盘" },
   { id: "error", label: "异常" },
 ];
 
@@ -54,15 +54,15 @@ export function ThoughtStream({ items, streamStatus }: ThoughtStreamProps) {
       }
       if (item.payload.intent === "speak") map.speak += 1;
       else if (item.payload.intent === "silent") map.silent += 1;
-      else map.light += 1;
+      else if (matchesFilter(item, "light")) map.light += 1;
       if (item.payload.feedback) map.feedback += 1;
     }
     return map;
   }, [items]);
 
   const visibleFilters = useMemo(
-    () => FILTERS.filter((f) => f.id !== "error" || counts.error > 0),
-    [counts.error]
+    () => FILTERS.filter((f) => f.id !== "error" || counts.error > 0 || filter === "error"),
+    [counts.error, filter]
   );
 
   const filtered = useMemo(
@@ -74,7 +74,7 @@ export function ThoughtStream({ items, streamStatus }: ThoughtStreamProps) {
     <section aria-label="实时脑内独白流" className="space-y-3">
       <div className="flex items-center justify-between px-1">
         <div className="flex items-center gap-2">
-          <h2 className="text-[15px] font-semibold tracking-tight text-zinc-900 dark:text-zinc-50">
+          <h2 className="text-[16px] font-semibold tracking-tight text-zinc-900 dark:text-zinc-50">
             实时思维流
           </h2>
           <span className="tabular-nums rounded-full bg-black/[0.05] px-2 py-0.5 text-[11px] font-medium text-zinc-500 dark:bg-white/[0.08] dark:text-zinc-400">
@@ -93,15 +93,15 @@ export function ThoughtStream({ items, streamStatus }: ThoughtStreamProps) {
             }`}
           />
           {streamStatus === "live"
-            ? "SSE 实时监听"
+            ? "实时连接"
             : streamStatus === "offline"
             ? "网络已断开"
-            : "正在重连…"}
+            : streamStatus === "connecting" ? "连接中…" : "正在重连…"}
         </span>
       </div>
 
       {/* Horizontal Filter Pills */}
-      <div className="no-scrollbar -mx-1 flex items-center gap-2 overflow-x-auto px-1 pb-0.5">
+      <div className="flex flex-wrap items-center gap-1 rounded-[16px] bg-zinc-500/10 p-1">
         {visibleFilters.map((item) => {
           const active = filter === item.id;
           const isErrorPill = item.id === "error";
@@ -109,29 +109,16 @@ export function ThoughtStream({ items, streamStatus }: ThoughtStreamProps) {
             <button
               key={item.id}
               type="button"
+              aria-pressed={active}
               onClick={() => setFilter(item.id)}
-              className={`flex min-h-[38px] shrink-0 items-center gap-1.5 rounded-full px-3.5 text-[13px] font-medium transition ${
-                active
-                  ? isErrorPill
-                    ? "bg-rose-600 text-white shadow-sm dark:bg-rose-500"
-                    : "bg-zinc-900 text-white shadow-sm dark:bg-zinc-100 dark:text-zinc-950"
-                  : isErrorPill
-                  ? "border border-rose-500/25 bg-rose-500/[0.08] text-rose-700 hover:bg-rose-500/[0.14] dark:text-rose-300"
-                  : "card-surface text-zinc-600 hover:text-zinc-900 dark:text-zinc-300 dark:hover:text-zinc-50"
+              className={`flex min-h-9 flex-1 items-center justify-center gap-1 whitespace-nowrap rounded-xl px-1 text-[13px] font-medium transition sm:gap-1.5 ${
+                active ? "bg-white text-blue-600 shadow-sm dark:bg-zinc-700 dark:text-blue-300"
+                  : isErrorPill ? "text-rose-600 dark:text-rose-300"
+                  : "text-zinc-600 hover:bg-white/50 dark:text-zinc-300 dark:hover:bg-white/5"
               }`}
             >
               <span>{item.label}</span>
-              <span
-                className={`tabular-nums text-[11px] ${
-                  active
-                    ? "text-white/75 dark:text-zinc-950/70"
-                    : isErrorPill
-                    ? "text-rose-600/80 dark:text-rose-300/80"
-                    : "text-zinc-400 dark:text-zinc-500"
-                }`}
-              >
-                {counts[item.id]}
-              </span>
+              <span className="hidden text-[11px] tabular-nums opacity-80 xl:inline">{counts[item.id]}</span>
             </button>
           );
         })}
@@ -155,7 +142,7 @@ export function ThoughtStream({ items, streamStatus }: ThoughtStreamProps) {
           <p className="mt-1 text-[12px] text-zinc-400 dark:text-zinc-500">
             {items.length === 0
               ? "群里或私聊有新消息时，独白、气泡与延迟复盘会实时浮现"
-              : "切换上方筛选胶囊可查看其他类型的思维事件"}
+              : "切换上方分类查看其他记录"}
           </p>
         </div>
       ) : (

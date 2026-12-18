@@ -1,3 +1,5 @@
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { LoadError } from "../components/LoadError";
 import { useEffect, useState } from "react";
 import {
   Bookmark,
@@ -101,8 +103,12 @@ export function PersonDetailPanel({
   const [savedFlash, setSavedFlash] = useState(false);
   const [errorMsg, setErrorMsg] = useState("");
 
-  const [memories, setMemories] = useState<EpisodicMemory[]>([]);
-  const [loadingMemories, setLoadingMemories] = useState(false);
+  const client = useQueryClient();
+  const memoryQuery = useQuery({
+    queryKey: ["memories", person.canonical_id],
+    queryFn: ({ signal }) => fetchIdentityMemories(token, person.canonical_id, signal),
+  });
+  const memories = memoryQuery.data ?? [];
   const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
   const [expandedEvidenceIds, setExpandedEvidenceIds] = useState<
     Record<number, boolean>
@@ -125,29 +131,7 @@ export function PersonDetailPanel({
     setExpandedEvidenceIds({});
     setShowAllEvidence(false);
     setConfirmDeleteId(null);
-
-    let cancelled = false;
-    setLoadingMemories(true);
-    fetchIdentityMemories(token, person.canonical_id)
-      .then((list) => {
-        if (!cancelled) setMemories(list);
-      })
-      .catch((err) => {
-        if (cancelled) return;
-        if (err instanceof ApiError && err.status === 401) {
-          onUnauthorized();
-        } else {
-          setMemories([]);
-        }
-      })
-      .finally(() => {
-        if (!cancelled) setLoadingMemories(false);
-      });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [person.canonical_id, person.updated_at, token, onUnauthorized]);
+  }, [person.canonical_id, person.updated_at]);
 
   const portrait = person.portrait_json || {};
   const portraitTags = portrait.tags || [];
@@ -203,7 +187,10 @@ export function PersonDetailPanel({
     setDeletingId(memoryId);
     try {
       await deleteMemory(token, memoryId);
-      setMemories((prev) => prev.filter((m) => m.memory_id !== memoryId));
+      await client.cancelQueries({ queryKey: ["memories"] });
+      client.setQueriesData<EpisodicMemory[]>({ queryKey: ["memories"] }, (prev) =>
+        prev?.filter((m) => m.memory_id !== memoryId)
+      );
       setConfirmDeleteId(null);
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
@@ -532,7 +519,8 @@ export function PersonDetailPanel({
           </span>
         </div>
 
-        {loadingMemories ? (
+        {memoryQuery.isError && <LoadError retry={() => void memoryQuery.refetch()} stale={!!memoryQuery.data} />}
+        {memoryQuery.isError && !memoryQuery.data ? null : memoryQuery.isPending ? (
           <div className="flex items-center justify-center py-6 text-[13px] text-zinc-400">
             <Loader2 className="mr-2 h-4 w-4 animate-spin" />
             正在拉取记忆…

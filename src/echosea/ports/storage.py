@@ -45,6 +45,7 @@ class StoragePort(Protocol):
         canonical_id: str,
         *,
         limit: int = 50,
+        profile: IdentityProfile | None = None,
         exclude_aliases: list[str] | None = None,
     ) -> list[EpisodicMemory]: ...
 

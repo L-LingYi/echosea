@@ -80,14 +80,14 @@ def create_console_app(
         replay_only = request.query_params.get("replay_only", "").lower() in {"1", "true", "yes"}
 
         async def _gen() -> AsyncIterator[str]:
-            # Replay buffered history first so newly opened tabs immediately see recent thought cards
-            for ev in runtime.event_bus.history(since_event_id=last_id):
-                yield _format_sse(ev.event_id, ev.kind, ev.model_dump(mode="json"))
-            if replay_only:
-                return
-
-            queue = runtime.event_bus.register_queue()
+            # Subscribe before yielding history. New turns may arrive while the client
+            # is still downloading the replay, especially on a slow connection.
+            queue = None if replay_only else runtime.event_bus.register_queue()
             try:
+                for ev in runtime.event_bus.history(since_event_id=last_id):
+                    yield _format_sse(ev.event_id, ev.kind, ev.model_dump(mode="json"))
+                if queue is None:
+                    return
                 while True:
                     if await request.is_disconnected():
                         break
@@ -99,7 +99,8 @@ def create_console_app(
             except asyncio.CancelledError:
                 return
             finally:
-                runtime.event_bus.unregister_queue(queue)
+                if queue is not None:
+                    runtime.event_bus.unregister_queue(queue)
 
         return StreamingResponse(
             _gen(),
@@ -259,6 +260,7 @@ def create_console_app(
         episodes = await runtime.storage.list_episodes_for_identity(
             canonical_id,
             limit=50,
+            profile=profile,
             exclude_aliases=runtime.bot_self_aliases() if hasattr(runtime, 'bot_self_aliases') else None,
         )
         return JSONResponse({"items": [ep.model_dump(mode="json") for ep in episodes]})
@@ -402,8 +404,10 @@ def create_console_app(
         if (err := _guard(request)) is not None:
             return err
         now = runtime.clock.now()
-        world_items = await runtime.storage.list_valid_world_context(now, limit=20)
-        thoughts = await runtime.storage.list_all_active_thoughts(now, limit=30)
+        world_items, thoughts = await asyncio.gather(
+            runtime.storage.list_valid_world_context(now, limit=20),
+            runtime.storage.list_all_active_thoughts(now, limit=30),
+        )
         return JSONResponse(
             {
                 "world_items": [w.model_dump(mode="json") for w in world_items],

@@ -381,11 +381,13 @@ class PostgresStorage:
         canonical_id: str,
         *,
         limit: int = 50,
+        profile: IdentityProfile | None = None,
         exclude_aliases: list[str] | None = None,
     ) -> list[EpisodicMemory]:
         from echosea.cognition.identity_resolver import filter_non_bot_aliases
 
-        profile = await self.get_identity(canonical_id)
+        if profile is None or profile.canonical_id != canonical_id:
+            profile = await self.get_identity(canonical_id)
         raw_aliases = (
             [a.strip() for a in [profile.primary_alias, *profile.nicknames] if a.strip()]
             if profile is not None

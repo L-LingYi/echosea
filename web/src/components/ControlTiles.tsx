@@ -1,4 +1,4 @@
-import { motion } from "framer-motion";
+import { useState } from "react";
 import {
   ChevronRight,
   Compass,
@@ -8,7 +8,7 @@ import {
   Loader2,
   Mic,
   MoonStar,
-  Radio,
+  ChevronDown,
   SlidersHorizontal,
   Volume2,
 } from "lucide-react";
@@ -63,248 +63,121 @@ export function ControlTiles({
     runtime?.proactive_bubble_enabled,
   ].filter(Boolean).length;
 
-  const tokenTotal = runtime?.token_usage?.total;
-  const totalTokens = tokenTotal?.total_tokens ?? 0;
-  const promptTokens = tokenTotal?.prompt_tokens ?? 0;
-  const completionTokens = tokenTotal?.completion_tokens ?? 0;
-  const cachedTokens = tokenTotal?.cached_tokens ?? 0;
-  const requests = tokenTotal?.requests ?? 0;
-  const cacheRate =
-    promptTokens > 0 ? Math.round((cachedTokens / promptTokens) * 100) : 0;
-
+  const [expanded, setExpanded] = useState(false);
+  const usage = runtime?.token_usage?.total;
+  const blocked = !runtime || busyKey !== null;
+  const row =
+    "flex min-h-[60px] w-full items-center gap-3 py-2.5 text-left text-sm font-medium transition hover:text-blue-600 dark:hover:text-blue-400 disabled:opacity-60";
+  const secondary = "ml-auto text-xs font-normal text-zinc-500 dark:text-zinc-400";
+  const tile =
+    "flex min-w-0 flex-col items-start gap-2 rounded-[16px] bg-zinc-500/[0.07] p-3.5 text-left text-sm font-medium transition hover:bg-blue-500/10 disabled:opacity-60";
+  const SoundIcon = shadowMode ? EyeOff : Volume2;
   return (
-    <section aria-label="快捷控制中心" className="grid grid-cols-2 gap-3">
-      {/* Tile 1: SnowLuma Gateway Status & Uptime */}
-      <div className="card-surface flex min-h-[108px] flex-col justify-between rounded-card p-4">
-        <div className="flex items-center justify-between">
-          <div
-            className={`flex h-9 w-9 items-center justify-center rounded-full ${
-              wsConnected
-                ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
-                : "bg-rose-500/15 text-rose-600 dark:text-rose-400"
-            }`}
-          >
-            <Radio className="h-[18px] w-[18px]" />
-          </div>
+    <section aria-label="快捷控制中心" className="card-surface rounded-card px-4 sm:px-5">
+      <button
+        type="button"
+        aria-expanded={expanded}
+        aria-controls="quick-controls"
+        onClick={() => setExpanded(!expanded)}
+        className="flex min-h-14 w-full items-center justify-between gap-2 lg:hidden"
+      >
+        <span className="flex items-center gap-2 text-sm font-semibold">
+          <SlidersHorizontal size={17} className="text-blue-500" />
+          快捷控制
+        </span>
+        <span className="ml-auto flex items-center gap-1.5 text-xs text-zinc-500 dark:text-zinc-400">
           <span
-            className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-medium ${
-              wsConnected
-                ? "bg-emerald-500/12 text-emerald-700 dark:text-emerald-300"
-                : "bg-rose-500/12 text-rose-700 dark:text-rose-300"
-            }`}
-          >
-            <span
-              className={`h-1.5 w-1.5 rounded-full ${
-                wsConnected ? "bg-emerald-500 animate-pulse" : "bg-rose-500"
-              }`}
-            />
-            {wsConnected ? "在线" : "离线"}
+            className={`h-2 w-2 rounded-full ${!runtime ? "bg-zinc-400" : wsConnected ? "bg-emerald-500" : "bg-rose-500"}`}
+          />
+          {!runtime ? "同步中" : !wsConnected ? "网关离线" : shadowMode ? "静音观察" : "网关在线"}
+        </span>
+        <ChevronDown size={17} className={`text-zinc-500 transition ${expanded ? "rotate-180" : ""}`} />
+      </button>
+      <div id="quick-controls" className={expanded ? "block" : "hidden lg:block"}>
+        <div className="flex min-h-14 items-center gap-2">
+          <h2 className="hidden text-[16px] font-semibold lg:block">快捷控制</h2>
+          <span className={secondary}>
+            {runtime ? `已运行 ${formatUptime(runtime.uptime_seconds)}` : "正在同步"}
           </span>
         </div>
-        <div className="mt-3">
-          <div className="text-[14px] font-semibold text-zinc-900 dark:text-zinc-50">
-            SnowLuma
-          </div>
-          <div className="mt-0.5 tabular-nums text-[12px] text-zinc-500 dark:text-zinc-400">
-            已运行 {runtime ? formatUptime(runtime.uptime_seconds) : "--"}
+        <div className="grid grid-cols-2 gap-3 pb-2">
+          <button type="button" className={tile} disabled={blocked} onClick={onTriggerSurf}>
+            <span className="flex items-center gap-2">
+              {busyKey === "surf" ? (
+                <Loader2 size={18} className="animate-spin" />
+              ) : (
+                <Compass size={18} className="text-blue-500" />
+              )}
+              {busyKey === "surf" ? "正在冲浪…" : "手动冲浪"}
+            </span>
+            <span className="text-xs font-normal text-zinc-500 dark:text-zinc-400">
+              {surfFeedback || "获取最新见闻"}
+            </span>
+          </button>
+          <button type="button" className={tile} disabled={blocked} onClick={onTriggerDream}>
+            <span className="flex items-center gap-2">
+              {busyKey === "dream" ? (
+                <Loader2 size={18} className="animate-spin" />
+              ) : (
+                <MoonStar size={18} className="text-indigo-500" />
+              )}
+              {busyKey === "dream" ? "正在做梦…" : "手动做梦"}
+            </span>
+            <span className="text-xs font-normal text-zinc-500 dark:text-zinc-400">
+              {dreamFeedback || "整理记忆与群梗"}
+            </span>
+          </button>
+        </div>
+        <div className="divide-y divide-zinc-500/15">
+          <button
+            className={row}
+            type="button"
+            role="switch"
+            aria-checked={shadowMode}
+            disabled={blocked}
+            onClick={onToggleShadow}
+          >
+            <SoundIcon size={19} className="shrink-0 text-blue-500" />
+            <span>Shadow 静音</span>
+            <span className={secondary}>{!runtime ? "—" : shadowMode ? "仅观察" : "允许发言"}</span>
+            <span
+              className={`flex h-7 w-12 shrink-0 items-center rounded-full px-[3px] transition ${shadowMode ? "bg-emerald-500" : "bg-zinc-300 dark:bg-zinc-600"}`}
+            >
+              <span
+                className={`flex h-[22px] w-[22px] items-center justify-center rounded-full bg-white shadow transition-transform ${shadowMode ? "translate-x-5" : ""}`}
+              >
+                {busyKey === "shadow_mode" && (
+                  <Loader2 size={14} className="animate-spin text-blue-500" />
+                )}
+              </span>
+            </span>
+          </button>
+          <button className={row} type="button" disabled={!runtime} onClick={onOpenMoreSwitches}>
+            <SlidersHorizontal size={19} className="text-orange-500" />
+            <span>运行策略</span>
+            <span className={secondary}>已开启 {activeExtraCount} / 3</span>
+            <ChevronRight size={16} className="text-zinc-400" />
+          </button>
+          <button className={row} type="button" disabled={!runtime} onClick={onOpenTokenDetails}>
+            <Cpu size={19} className="text-violet-500" />
+            <span>今日 Token</span>
+            <span className={secondary}>
+              {usage ? `${formatCompactTokens(usage.total_tokens)} · ${usage.requests} 次` : "—"}
+            </span>
+            <ChevronRight size={16} className="text-zinc-400" />
+          </button>
+          <div className="flex flex-wrap items-center justify-between gap-2 py-4 text-xs tabular-nums text-zinc-500 dark:text-zinc-400">
+            <span className="flex items-center gap-1.5">
+              <Mic size={14} />
+              今日语音 {runtime?.tts_chars ?? "—"} 字
+            </span>
+            <span className="flex items-center gap-1.5">
+              <Images size={14} />
+              表情包 {runtime?.sticker_count ?? "—"} 张
+            </span>
           </div>
         </div>
       </div>
-
-      {/* Tile 2: Shadow Mode One-Tap Hot Toggle */}
-      <motion.button
-        type="button"
-        whileTap={{ scale: 0.97 }}
-        transition={{ type: "spring", stiffness: 360, damping: 32 }}
-        disabled={!runtime || busyKey === "shadow_mode"}
-        onClick={onToggleShadow}
-        className={`flex min-h-[108px] flex-col justify-between rounded-card p-4 text-left transition ${
-          shadowMode
-            ? "bg-indigo-600 text-white shadow-md shadow-indigo-500/20 dark:bg-indigo-500"
-            : "card-surface text-zinc-900 hover:border-black/[0.1] dark:text-zinc-50 dark:hover:border-white/[0.12]"
-        }`}
-      >
-        <div className="flex w-full items-center justify-between">
-          <div
-            className={`flex h-9 w-9 items-center justify-center rounded-full ${
-              shadowMode
-                ? "bg-white/20 text-white"
-                : "bg-zinc-900/[0.06] text-zinc-700 dark:bg-white/[0.09] dark:text-zinc-200"
-            }`}
-          >
-            {busyKey === "shadow_mode" ? (
-              <Loader2 className="h-[18px] w-[18px] animate-spin" />
-            ) : shadowMode ? (
-              <EyeOff className="h-[18px] w-[18px]" />
-            ) : (
-              <Volume2 className="h-[18px] w-[18px]" />
-            )}
-          </div>
-          <span
-            className={`rounded-full px-2.5 py-0.5 text-[11px] font-medium ${
-              shadowMode
-                ? "bg-white/20 text-white"
-                : "bg-black/[0.05] text-zinc-500 dark:bg-white/[0.08] dark:text-zinc-400"
-            }`}
-          >
-            {shadowMode ? "已开启" : "已关闭"}
-          </span>
-        </div>
-        <div className="mt-3">
-          <div className="text-[14px] font-semibold">Shadow 静音</div>
-          <div
-            className={`mt-0.5 text-[12px] ${
-              shadowMode
-                ? "text-indigo-100"
-                : "text-zinc-500 dark:text-zinc-400"
-            }`}
-          >
-            {shadowMode ? "仅思考不发言" : "正常对外发声"}
-          </div>
-        </div>
-      </motion.button>
-
-      {/* Tile 3: Manual Surf */}
-      <motion.button
-        type="button"
-        whileTap={{ scale: 0.97 }}
-        transition={{ type: "spring", stiffness: 360, damping: 32 }}
-        disabled={!runtime || busyKey === "surf"}
-        onClick={onTriggerSurf}
-        className="card-surface flex min-h-[108px] flex-col justify-between rounded-card p-4 text-left transition hover:border-black/[0.1] disabled:opacity-70 dark:hover:border-white/[0.12]"
-      >
-        <div className="flex w-full items-center justify-between gap-1">
-          <div className="flex h-9 w-9 items-center justify-center rounded-full bg-sky-500/15 text-sky-600 dark:text-sky-400">
-            {busyKey === "surf" ? (
-              <Loader2 className="h-[18px] w-[18px] animate-spin" />
-            ) : (
-              <Compass className="h-[18px] w-[18px]" />
-            )}
-          </div>
-          <div className="flex items-center gap-1 text-[11px] text-zinc-500 dark:text-zinc-400">
-            <span
-              title="今日语音字数"
-              className="inline-flex items-center gap-0.5 tabular-nums rounded-full bg-black/[0.04] px-2 py-0.5 dark:bg-white/[0.07]"
-            >
-              <Mic className="h-3 w-3" />
-              {runtime?.tts_chars ?? 0}
-            </span>
-            <span
-              title="表情包库存"
-              className="inline-flex items-center gap-0.5 tabular-nums rounded-full bg-black/[0.04] px-2 py-0.5 dark:bg-white/[0.07]"
-            >
-              <Images className="h-3 w-3" />
-              {runtime?.sticker_count ?? 0}
-            </span>
-          </div>
-        </div>
-        <div className="mt-3">
-          <div className="text-[14px] font-semibold text-zinc-900 dark:text-zinc-50">
-            {busyKey === "surf" ? "正在冲浪…" : "手动冲浪"}
-          </div>
-          <div className="mt-0.5 truncate text-[12px] text-zinc-500 dark:text-zinc-400">
-            {surfFeedback || "点击消化最新见闻"}
-          </div>
-        </div>
-      </motion.button>
-
-      {/* Tile 4: Manual Dream Consolidation */}
-      <motion.button
-        type="button"
-        whileTap={{ scale: 0.97 }}
-        transition={{ type: "spring", stiffness: 360, damping: 32 }}
-        disabled={!runtime || busyKey === "dream"}
-        onClick={onTriggerDream}
-        className="card-surface flex min-h-[108px] flex-col justify-between rounded-card p-4 text-left transition hover:border-black/[0.1] disabled:opacity-70 dark:hover:border-white/[0.12]"
-      >
-        <div className="flex w-full items-center justify-between gap-1">
-          <div className="flex h-9 w-9 items-center justify-center rounded-full bg-indigo-500/15 text-indigo-600 dark:text-indigo-400">
-            {busyKey === "dream" ? (
-              <Loader2 className="h-[18px] w-[18px] animate-spin" />
-            ) : (
-              <MoonStar className="h-[18px] w-[18px]" />
-            )}
-          </div>
-          <span className="rounded-full bg-black/[0.045] px-2 py-0.5 text-[10.5px] font-medium text-zinc-500 dark:bg-white/[0.07] dark:text-zinc-400">
-            记忆沉淀
-          </span>
-        </div>
-        <div className="mt-3">
-          <div className="text-[14px] font-semibold text-zinc-900 dark:text-zinc-50">
-            {busyKey === "dream" ? "正在做梦…" : "手动做梦"}
-          </div>
-          <div className="mt-0.5 truncate text-[12px] text-zinc-500 dark:text-zinc-400">
-            {dreamFeedback || "立刻归档画像与群梗"}
-          </div>
-        </div>
-      </motion.button>
-
-      {/* Tile 5: More Switches Strip */}
-      <motion.button
-        type="button"
-        whileTap={{ scale: 0.985 }}
-        transition={{ type: "spring", stiffness: 360, damping: 32 }}
-        onClick={onOpenMoreSwitches}
-        className="card-surface col-span-2 flex items-center justify-between gap-3 rounded-card px-4 py-3 text-left transition hover:border-black/[0.1] dark:hover:border-white/[0.12]"
-      >
-        <div className="flex min-w-0 items-center gap-3">
-          <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-amber-500/15 text-amber-600 dark:text-amber-400">
-            <SlidersHorizontal className="h-[18px] w-[18px]" />
-          </div>
-          <div className="min-w-0">
-            <div className="flex items-center gap-2">
-              <span className="text-[13.5px] font-semibold text-zinc-900 dark:text-zinc-50">
-                运行策略开关
-              </span>
-              <span className="tabular-nums rounded-full bg-black/[0.05] px-2 py-0.5 text-[11px] font-medium text-zinc-600 dark:bg-white/[0.08] dark:text-zinc-300">
-                {activeExtraCount} / 3 开启
-              </span>
-            </div>
-            <div className="mt-0.5 truncate text-[11.5px] text-zinc-500 dark:text-zinc-400">
-              防刷屏保险丝 · QQ 空间 · 克制主动冒泡
-            </div>
-          </div>
-        </div>
-        <ChevronRight className="h-4 w-4 shrink-0 text-zinc-400 dark:text-zinc-500" />
-      </motion.button>
-
-      {/* Tile 6: Today's Token Usage -> Tap to Expand Brain Breakdown Sheet */}
-      <motion.button
-        type="button"
-        whileTap={{ scale: 0.985 }}
-        transition={{ type: "spring", stiffness: 360, damping: 32 }}
-        onClick={onOpenTokenDetails}
-        className="card-surface col-span-2 flex items-center justify-between gap-3 rounded-card px-4 py-3.5 text-left transition hover:border-black/[0.1] dark:hover:border-white/[0.12]"
-      >
-        <div className="flex min-w-0 items-center gap-3">
-          <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-violet-500/14 text-violet-600 dark:text-violet-400">
-            <Cpu className="h-[18px] w-[18px]" />
-          </div>
-          <div className="min-w-0">
-            <div className="flex items-baseline gap-2">
-              <span className="text-[13px] font-semibold text-zinc-900 dark:text-zinc-50">
-                今日 Token
-              </span>
-              <span className="tabular-nums text-[16px] font-semibold tracking-tight text-zinc-900 dark:text-zinc-50">
-                {formatCompactTokens(totalTokens)}
-              </span>
-              <span className="tabular-nums text-[11px] text-zinc-400 dark:text-zinc-500">
-                {requests} 次请求
-              </span>
-            </div>
-            <div className="mt-0.5 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 tabular-nums text-[11px] text-zinc-500 dark:text-zinc-400">
-              <span>入 {formatCompactTokens(promptTokens)}</span>
-              <span>出 {formatCompactTokens(completionTokens)}</span>
-              <span className="text-emerald-600 dark:text-emerald-400">
-                缓存 {formatCompactTokens(cachedTokens)}
-                {promptTokens > 0 ? ` (${cacheRate}%)` : ""}
-              </span>
-            </div>
-          </div>
-        </div>
-
-        <ChevronRight className="h-4 w-4 shrink-0 text-zinc-400 dark:text-zinc-500" />
-      </motion.button>
     </section>
   );
 }
