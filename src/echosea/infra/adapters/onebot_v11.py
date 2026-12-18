@@ -622,8 +622,8 @@ class OneBotV11Adapter:
         data = await self.call_rpc(action, {key: int(target) if target.isdigit() else target, "message": segments})
         return str(data.get("message_id", ""))
 
-    async def send_reaction(self, channel_id: str, target_event_id: str, emoji: str) -> None:
-        return None  # Implemented in SnowLumaAdapter subclass
+    async def send_reaction(self, channel_id: str, target_event_id: str, emoji: str) -> bool:
+        return False  # Implemented in SnowLumaAdapter subclass
 
     async def send_sticker(self, channel_id: str, sticker_path: str) -> str:
         if self.shadow_mode:

@@ -261,3 +261,133 @@ async def test_web_image_send_subtype_0_and_anti_loop_and_dedup() -> None:
         assert params["message"][0]["data"]["sub_type"] == 0
     day_evs = list(rt._day_events.get("group:1", ()))
     assert any("我顺手网上找了张图发出去：q1" in e.text for e in day_evs)
+
+
+@pytest.mark.asyncio
+async def test_send_reaction_chinese_word_and_negative_message_id() -> None:
+    now = datetime(2026, 12, 17, 19, 0, tzinfo=TZ_SH)
+    clock = VirtualClock(now)
+    guard = QQGuard(clock=clock)
+    calls: list[tuple[str, dict[str, Any]]] = []
+
+    async def _rpc(action: str, params: dict[str, Any]) -> dict[str, Any]:
+        calls.append((action, params))
+        return {"status": "ok"}
+
+    adapter = SnowLumaAdapter(
+        http_base_url="http://127.0.0.1:3000",
+        clock=clock,
+        guard=guard,
+        rpc_transport=_rpc,
+    )
+
+    ok1 = await adapter.send_reaction("group:123", "-233111505", "笑死")
+    assert ok1 is True
+    assert calls[-1] == ("set_msg_emoji_like", {"message_id": -233111505, "emoji_id": "182"})
+    assert isinstance(calls[-1][1]["message_id"], int)
+
+    ok2 = await adapter.send_reaction("group:123", "-233111506", "[吃瓜]")
+    assert ok2 is True
+    assert calls[-1] == ("set_msg_emoji_like", {"message_id": -233111506, "emoji_id": "277"})
+
+    ok3 = await adapter.send_reaction("group:123", "10086", "😅")
+    assert ok3 is True
+    assert calls[-1] == ("set_msg_emoji_like", {"message_id": 10086, "emoji_id": "27"})
+
+    ok4 = await adapter.send_reaction("group:123", "10087", "76")
+    assert ok4 is True
+    assert calls[-1] == ("set_msg_emoji_like", {"message_id": 10087, "emoji_id": "76"})
+
+    ok5 = await adapter.send_reaction("group:123", "10088", "[表情:流汗]")
+    assert ok5 is True
+    assert calls[-1] == ("set_msg_emoji_like", {"message_id": 10088, "emoji_id": "27"})
+
+    ok_empty = await adapter.send_reaction("group:123", "10089", "   ")
+    assert ok_empty is False
+    assert len(calls) == 5
+
+
+@pytest.mark.asyncio
+async def test_send_reaction_failure_returns_false_and_runtime_no_false_success_log(caplog: pytest.LogCaptureFixture) -> None:
+    now = datetime(2026, 12, 17, 19, 10, tzinfo=TZ_SH)
+    clock = VirtualClock(now)
+
+    # 1. RPC error returns False
+    async def _fail_rpc(action: str, params: dict[str, Any]) -> dict[str, Any]:
+        raise RuntimeError("OneBot RPC error: retcode=100 message not found")
+
+    adapter_err = SnowLumaAdapter(
+        http_base_url="http://127.0.0.1:3000",
+        clock=clock,
+        guard=QQGuard(clock=clock),
+        rpc_transport=_fail_rpc,
+    )
+    assert await adapter_err.send_reaction("group:123", "-12345", "笑死") is False
+    assert adapter_err.capabilities.can_react_emoji is True
+
+    # 2. Rate-limited guard returns False
+    class _DenyGuard(QQGuard):
+        async def acquire(self, action: str, target: str = "") -> bool:
+            return False
+
+    adapter_rl = SnowLumaAdapter(
+        http_base_url="http://127.0.0.1:3000",
+        clock=clock,
+        guard=_DenyGuard(clock=clock),
+        rpc_transport=lambda a, p: None,
+    )
+    assert await adapter_rl.send_reaction("group:123", "-12345", "😂") is False
+
+    # 3. Runtime checks bool return and does not fake success log/event on False
+    storage = InMemoryStorage()
+    prompts = PromptLoader(PROMPTS_DIR)
+    buf = SensoryBuffer()
+
+    class _Router:
+        async def complete(self, req: LLMRequest) -> LLMResponse:
+            return LLMResponse(
+                text="{}",
+                parsed_json={
+                    "monologue": "好笑，贴个表情",
+                    "intent": "react_emoji",
+                    "emoji": "笑死",
+                },
+            )
+
+    published: list[dict[str, Any]] = []
+    rt = EchoSeaRuntime(
+        clock=clock,
+        storage=storage,
+        gateway=adapter_err,
+        identity_resolver=IdentityResolver(storage),
+        sensory_buffer=buf,
+        subconscious=SubconsciousStream(router=_Router(), storage=storage, clock=clock, prompts=prompts),
+        speaker=SpeakerEngine(
+            router=_Router(), storage=storage, gateway=adapter_err, sensory_buffer=buf, clock=clock, prompts=prompts
+        ),
+        feedback_observer=FeedbackObserver(router=_Router(), storage=storage, clock=clock, prompts=prompts),
+        router=_Router(),
+        state=AgentState(global_state=GlobalState(last_updated_at=now)),
+        debounce_override=0.0,
+    )
+    orig_pub = rt.event_bus.publish
+    rt.event_bus.publish = lambda **kw: (published.append(kw), orig_pub(**kw))  # type: ignore[assignment]
+
+    ev = UnifiedEvent(
+        event_id="-233111505",
+        event_type=EventType.MESSAGE,
+        platform="snowluma",
+        channel_id="group:888",
+        channel_type="group",
+        timestamp=now,
+        text="哈哈哈笑死",
+        sender=IdentitySnapshot(canonical_id="u-01", primary_alias="01", display_name="01", intimacy=0.9),
+    )
+    buf.push(ev)
+    caplog.clear()
+    with caplog.at_level("INFO"):
+        res = await rt.process_channel_now("group:888")
+    assert res == "react_emoji"
+    assert not any("[轻互动] 频道=group:888 | 贴表情=" in rec.message for rec in caplog.records)
+    assert any("[轻互动跳过]" in rec.message for rec in caplog.records)
+    assert not any(p.get("kind") == "turn" and p.get("payload", {}).get("reaction") for p in published)

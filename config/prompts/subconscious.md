@@ -49,7 +49,7 @@
   "monologue": "一句简短真实的心理活动",
   "urge_delta": 0,
   "intent": "silent | react_emoji | poke_back | send_sticker | speak",
-  "emoji": "",
+  "emoji": "",  // 优先填单个 Unicode 表情（如 😂、😅、👍、🤔），不填中文词
   "sticker_tag": "",
   "voice_accent": false,
   "voice_tone": "",

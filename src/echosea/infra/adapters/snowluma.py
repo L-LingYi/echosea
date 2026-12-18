@@ -55,6 +55,99 @@ UNICODE_TO_QQ_EMOJI_ID: dict[str, str] = {
     "☕": "60",
 }
 
+# Common Chinese emotion words / QQ face names -> official QQ emoji_like numeric IDs
+CHINESE_TO_QQ_EMOJI_ID: dict[str, str] = {
+    "笑死": "182",
+    "爆笑": "182",
+    "大笑": "182",
+    "哈哈": "182",
+    "笑哭": "182",
+    "流汗": "27",
+    "汗": "27",
+    "尴尬": "27",
+    "无语": "22",
+    "白眼": "22",
+    "翻白眼": "22",
+    "赞": "76",
+    "点赞": "76",
+    "牛": "76",
+    "强": "76",
+    "吃瓜": "277",
+    "狗头": "277",
+    "贴贴": "66",
+    "比心": "66",
+    "爱心": "66",
+    "抱抱": "66",
+    "哭": "5",
+    "大哭": "5",
+    "呜呜": "5",
+    "流泪": "5",
+    "惊讶": "0",
+    "震惊": "0",
+    "离谱": "0",
+    "问号": "32",
+    "疑惑": "32",
+    "思考": "32",
+    "疑问": "32",
+    "捂脸": "264",
+    "斜眼": "21",
+    "滑稽": "21",
+    "偷笑": "21",
+    "鼓掌": "99",
+    "火": "137",
+    "牛逼": "137",
+    "ok": "124",
+    "好的": "124",
+    "困": "8",
+    "睡觉": "8",
+    "睡": "8",
+}
+
+_CHINESE_EMOJI_KEYWORDS: tuple[tuple[str, str], ...] = tuple(
+    sorted(CHINESE_TO_QQ_EMOJI_ID.items(), key=lambda kv: len(kv[0]), reverse=True)
+)
+
+
+def _resolve_qq_emoji_id(emoji: str) -> str | None:
+    """Resolve numeric ID, Unicode emoji, or Chinese emotion/face label to QQ emoji_id."""
+    raw = str(emoji or "").strip()
+    if not raw:
+        return None
+    if raw.isdigit():
+        return raw
+    normalized = raw.replace("️", "")
+    hit = UNICODE_TO_QQ_EMOJI_ID.get(raw) or UNICODE_TO_QQ_EMOJI_ID.get(normalized)
+    if hit:
+        return hit
+
+    # Strip outer brackets ([...], 【...】) and optional 表情: prefix
+    cleaned = normalized
+    if (cleaned.startswith("[") and cleaned.endswith("]")) or (
+        cleaned.startswith("【") and cleaned.endswith("】")
+    ):
+        cleaned = cleaned[1:-1].strip()
+    for prefix in ("表情:", "表情：", "qq表情:", "qq表情："):
+        if cleaned.lower().startswith(prefix):
+            cleaned = cleaned[len(prefix) :].strip()
+            break
+    if not cleaned:
+        return None
+    if cleaned.isdigit():
+        return cleaned
+    hit = UNICODE_TO_QQ_EMOJI_ID.get(cleaned)
+    if hit:
+        return hit
+
+    low = cleaned.lower()
+    if low in CHINESE_TO_QQ_EMOJI_ID:
+        return CHINESE_TO_QQ_EMOJI_ID[low]
+    for kw, eid in _CHINESE_EMOJI_KEYWORDS:
+        if kw in low:
+            return eid
+
+    # Non-empty unmapped text falls back to default QQ reaction ID instead of silent drop
+    return "128"
+
 
 class SnowLumaAdapter(OneBotV11Adapter):
     """Production QQ adapter reusing running SnowLuma container without touching login state."""
@@ -132,25 +225,28 @@ class SnowLumaAdapter(OneBotV11Adapter):
         )
         return any(m in msg for m in markers)
 
-    async def send_reaction(self, channel_id: str, target_event_id: str, emoji: str) -> None:
+    async def send_reaction(self, channel_id: str, target_event_id: str, emoji: str) -> bool:
         if self.shadow_mode or not self._capabilities.can_react_emoji:
-            return
-        raw_emoji = str(emoji or "").strip()
-        normalized = raw_emoji.replace("\ufe0f", "")
-        emoji_str = UNICODE_TO_QQ_EMOJI_ID.get(raw_emoji) or UNICODE_TO_QQ_EMOJI_ID.get(normalized) or normalized
-        if not emoji_str.isdigit():
-            logger.warning("SnowLuma send_reaction skipped: unmapped non-numeric emoji_id=%r", emoji)
-            return
+            return False
+        emoji_str = _resolve_qq_emoji_id(emoji)
+        if not emoji_str:
+            logger.warning("SnowLuma send_reaction skipped: empty emoji_id=%r", emoji)
+            return False
         if not await self._guard.acquire("react_emoji", target=channel_id):
-            return
+            return False
+        try:
+            msg_id: int | str = int(str(target_event_id).strip())
+        except (TypeError, ValueError):
+            msg_id = target_event_id
         try:
             await self.call_rpc(
                 "set_msg_emoji_like",
                 {
-                    "message_id": int(target_event_id) if target_event_id.isdigit() else target_event_id,
+                    "message_id": msg_id,
                     "emoji_id": emoji_str,
                 },
             )
+            return True
         except Exception as exc:
             if self._is_unsupported_api_error(exc):
                 logger.warning(
@@ -164,6 +260,7 @@ class SnowLumaAdapter(OneBotV11Adapter):
                     emoji_str,
                     exc,
                 )
+            return False
 
     async def send_poke(self, channel_id: str, target_user_id: str) -> None:
         if self.shadow_mode or not self._capabilities.can_poke:

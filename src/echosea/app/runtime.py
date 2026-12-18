@@ -1283,12 +1283,15 @@ class EchoSeaRuntime:
             if thought.intent == "react_emoji":
                 target_id = self._resolve_valid_reply_target_id(channel_id, batch, thought.reply_target_id) or latest.event_id
                 emoji = thought.emoji or "128"
-                await self._gateway.send_reaction(channel_id, target_id, emoji)
-                logger.info("[轻互动] 频道=%s | 贴表情=%s -> msg=%s", channel_id, emoji, target_id)
-                turn_payload["reaction"] = {"target_id": target_id, "emoji": emoji}
-                self.event_bus.publish(
-                    kind="turn", payload=turn_payload, channel_id=channel_id, channel_name=self.get_channel_name(channel_id), turn_id=turn_id, timestamp=now
-                )
+                ok = await self._gateway.send_reaction(channel_id, target_id, emoji)
+                if ok:
+                    logger.info("[轻互动] 频道=%s | 贴表情=%s -> msg=%s", channel_id, emoji, target_id)
+                    turn_payload["reaction"] = {"target_id": target_id, "emoji": emoji}
+                    self.event_bus.publish(
+                        kind="turn", payload=turn_payload, channel_id=channel_id, channel_name=self.get_channel_name(channel_id), turn_id=turn_id, timestamp=now
+                    )
+                else:
+                    logger.warning("[轻互动跳过] 频道=%s | 贴表情=%s -> msg=%s 未实际发出", channel_id, emoji, target_id)
                 await self._storage.save_state(self.state)
                 return "react_emoji"
 
@@ -1319,20 +1322,29 @@ class EchoSeaRuntime:
                 if self._gateway.capabilities.can_react_emoji:
                     target_id = self._resolve_valid_reply_target_id(channel_id, batch, thought.reply_target_id) or latest.event_id
                     fallback_emoji = thought.emoji or _semantic_emoji_for_sticker(query_tag, thought.monologue)
-                    await self._gateway.send_reaction(channel_id, target_id, fallback_emoji)
-                    logger.info(
-                        "[轻互动降级] 频道=%s | 表情包库未命中(tag=%r) -> 降级贴表情=%s -> msg=%s",
-                        channel_id,
-                        query_tag,
-                        fallback_emoji,
-                        target_id,
-                    )
-                    turn_payload["intent"] = "react_emoji"
-                    turn_payload["degraded_from"] = "send_sticker"
-                    turn_payload["reaction"] = {"target_id": target_id, "emoji": fallback_emoji}
-                    self.event_bus.publish(
-                        kind="turn", payload=turn_payload, channel_id=channel_id, channel_name=self.get_channel_name(channel_id), turn_id=turn_id, timestamp=now
-                    )
+                    ok = await self._gateway.send_reaction(channel_id, target_id, fallback_emoji)
+                    if ok:
+                        logger.info(
+                            "[轻互动降级] 频道=%s | 表情包库未命中(tag=%r) -> 降级贴表情=%s -> msg=%s",
+                            channel_id,
+                            query_tag,
+                            fallback_emoji,
+                            target_id,
+                        )
+                        turn_payload["intent"] = "react_emoji"
+                        turn_payload["degraded_from"] = "send_sticker"
+                        turn_payload["reaction"] = {"target_id": target_id, "emoji": fallback_emoji}
+                        self.event_bus.publish(
+                            kind="turn", payload=turn_payload, channel_id=channel_id, channel_name=self.get_channel_name(channel_id), turn_id=turn_id, timestamp=now
+                        )
+                    else:
+                        logger.warning(
+                            "[轻互动降级跳过] 频道=%s | 表情包库未命中(tag=%r) -> 降级贴表情=%s -> msg=%s 未实际发出",
+                            channel_id,
+                            query_tag,
+                            fallback_emoji,
+                            target_id,
+                        )
                     await self._storage.save_state(self.state)
                     return "react_emoji"
 
