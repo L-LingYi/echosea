@@ -1,106 +1,62 @@
-# 回声海 EchoSea v3
+# 回声海 EchoSea
 
-> 一个有主体性、生理节律、社交边界与夜间做梦记忆演化的数字伴生体  
-> Continuous cognitive AI companion with circadian rhythms, social boundaries, and Dreamer memory evolution.
+**一个会决定什么时候接话、什么时候安静的开源 QQ 群聊机器人。** 支持 OneBot v11、长期记忆、人物画像和可自托管的 Web 控制台。
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB.svg)](pyproject.toml)
+[English](README.en.md) · [本地演示](#先看演示) · [连接真实网关](deploy/CUTOVER.md) · [控制台指南](docs/console.md) · [MIT](LICENSE)
 
-EchoSea v3 是一套面向即时通讯场景（默认通过 OneBot v11 / SnowLuma 接入 QQ）的持续认知型伴生体引擎。它不是问答客服，也不是逢句必回的群聊主持人，而是通过**潜意识直觉流、生理节律状态机、跨频道身份图谱与夜间做梦巩固**，在真实群聊与私聊中保持克制、自然、有边界感的长期陪伴。
+![EchoSea 控制台展示频道状态、社交电量和群聊回复决策](docs/images/pulse.png)
 
----
+群友在商量谁带咖啡，EchoSea 可以保持沉默。有人晒出洗好的胶片，它可以贴一个表情。直到有人问「回声，猜猜我们这次拍到了什么？」，它才接上之前聊过的海上月亮。
 
-## 核心特性
+打开「实时脉搏」，可以按发言、沉默、轻互动和复盘筛选这些记录。图中人物、频道、消息和指标均为虚构的演示数据。
 
-- **四脑区模型路由（`config/models.yaml`）**
-  - **潜意识（`subconscious`）**：快速默读上下文、判断话语指向、更新内心独白，并决定 `silent` / `react_emoji` / `poke_back` / `send_sticker` / `speak` 或后台静默查梗（`curiosity_query`）。
-  - **主表达（`main`）**：自然大白话短气泡输出，支持打字停顿与 Barge-in 打断、防短时复读与高光语感召回。
-  - **夜间做梦（`dream`）**：离线巩固当日对话为带原文证据锚点的情景记忆（`episodic_memories`）、延续念头（`lingering_thoughts`）并衰减清理过时群梗。
-  - **多模态与检索（`vision` / `embedding` / `media`）**：按需看图与表情包入库、1024 维向量记忆检索（`pgvector`）、情感语音点缀（Volcengine `seed-icl-2.0`）、双路静默查梗（Tavily + DeepSeek Search）与空闲看世界冲浪。
-- **具身生理节律与社交节奏**
-  - 全局精力随本地生物钟自然波动，涵盖凌晨熬夜犯困（`01:00–04:59`）、大清早低精力起床气（`05:00–09:30`）与隔夜熬夜慢恢复（`09:30–11:30`）。
-  - 区分“被直接叫到”与“主动旁观插嘴”的热聊窗口，保留群内 `@他人` 语义，避免双人互聊时高频插嘴抢答。
-- **跨频道记忆与社交边界**
-  - PostgreSQL + `pgvector` 支持跨群/私聊统一记忆召回，并强制标注来源（`[来源：本群]` / `[来源：私聊]`），严守私聊保密边界；对未建档陌生人的免费打工请求保持拒绝边界。
-  - 入库前自动对凭据、密钥、手机号等敏感信息做正则脱敏。
-- **移动端优先 Web 控制台（`web/`）**
-  - 内置只读观测与配置中心（状态总览、记忆与身份图谱、模型与行为热重载、安全凭据掩码）。
+## 先看演示
 
----
-
-## 仓库结构
-
-```text
-├── config/
-│   ├── models.yaml         # 四脑区路由、多供应商、Embedding、看世界源与风控配置
-│   ├── persona.yaml        # 默认人格、生物钟与性格基线
-│   ├── identities.yaml     # 熟人档案预导入模板（部署前请替换为真实配置）
-│   └── prompts/            # subconscious / speaker / dreamer / feedback 等核心提示词
-├── src/echosea/
-│   ├── app/                # Runtime 调度、控制台 API、热重载配置存储
-│   ├── cognition/          # 潜意识、主表达、做梦巩固、反馈观察、身份解析、世界感知
-│   ├── domain/             # 事件、状态机、弹性约束、记忆模型与后置过滤器
-│   ├── infra/              # PostgreSQL/pgvector、Redis、Router、Embedding、Web/Media 客户端、OneBot v11 / SnowLuma 适配器
-│   └── cli/                # 交互式与回放调试入口
-├── web/                    # React + Vite + Tailwind CSS 控制台前端
-├── deploy/
-│   ├── docker-compose.yml  # 生产容器编排模板（默认仅绑定 127.0.0.1:8093）
-│   ├── echosea-v3.service  # Linux systemd 服务模板
-│   ├── migrations/         # PostgreSQL 幂等建表迁移（启动自动执行）
-│   └── CUTOVER.md          # 独立库切换与运维清单
-├── tests/                  # Pytest 异步单测套件
-└── .env.example            # 环境变量模板
-```
-
----
-
-## 快速开始
-
-### 1. 环境准备
-
-- Python 3.11+
-- PostgreSQL 17（启用 `vector` 扩展，用于 1024 维 `pgvector` 检索）
-- Redis 7（用于感官缓冲、频道状态热缓存与 Barge-in 打断锁）
-- 任意兼容 OneBot v11 的协议端（如 SnowLuma / NapCat）
-
-### 2. 配置环境变量与熟人模板
+有 Node.js 20+ 和 npm 就能试。无需 QQ、Python、数据库或模型密钥。
 
 ```bash
-cp .env.example .env
-# 编辑 .env，填入模型 API Key、PostgreSQL DSN、Redis URL、OneBot WS/HTTP 地址及控制台 UI Token
+git clone https://github.com/L-LingYi/echosea.git
+cd echosea/web
+npm ci
+npm run demo
 ```
 
-按需编辑 `config/identities.yaml`（替换 `REPLACE_WITH_QQ_*` 占位符）与 `config/models.yaml`。
+打开 [本地演示](http://127.0.0.1:4178)，输入 `demo` 解锁。试着切换频道、只看沉默记录，再到「羁绊」打开小满的档案。演示固定使用本机样例，配置和写入已禁用。按 Ctrl+C 退出。
 
-### 3. 本地安装与测试
+## 从一段群聊到一条记忆
+
+| 你想了解的事 | 在哪里看 |
+| --- | --- |
+| 为什么这句没回复？ | **脉搏**记录触发消息、决策和输出。作息、频道情绪、社交电量、禁言状态都会影响行为。 |
+| 还记得谁说过什么吗？ | **羁绊**按人物查看别名、近期关注、画像证据和带来源的记忆，可以修改档案或删除记忆。 |
+| 表情包怎么选？ | **图库**支持按情绪标签和语境找图、置顶和移除。识图需要相应的模型能力。 |
+| 一段时间后有什么变化？ | **蜕变**展示人设提案、群梗和见闻。可以查看提案依据，选择批准、修改或驳回。 |
+| 想换模型或调整主动发言？ | **配置**管理人设、供应商、模型分工、语音、搜索和主动冒泡。 |
+
+![EchoSea 羁绊图谱，左侧选择熟人，右侧查看画像和编辑资料](docs/images/people.png)
+
+## 接入自己的 QQ
+
+1. 准备兼容 OneBot v11 的 HTTP 和正向 WebSocket 服务、模型接口以及独立的数据存储。持久化部署参考 PostgreSQL 17 + pgvector、Redis 7。
+2. 在项目根目录复制 `.env.example` 为 `.env`，替换占位符。首次接入建议设置 `ECHOSEA_SHADOW_MODE=true` 观察消息，手动审核人设提案可设置 `ECHOSEA_AUTO_APPROVE_PROPOSALS=false`。
+3. 按[部署指南](deploy/CUTOVER.md)选择 Docker Compose 或 Python 3.11+。仓库的 Compose 模板依赖已有外部网络，启动前需要调整。
+4. 在 [本机控制台](http://127.0.0.1:8093) 输入自己的 `ECHOSEA_UI_TOKEN`。确认网关在线、思维流收到测试消息，再决定是否关闭静音。
+
+**数据边界**　记忆可以跨频道检索，来源标签和表达提示会影响回复，但不提供群与私聊之间的硬隔离。启用模型、搜索或语音服务前，请确认参与者知情，核对发送给供应商的内容。不要公开控制台、真实档案、日志或密钥。
+
+## 开发与贡献
+
+后端使用 Python、Starlette 和 SSE，控制台使用 React、TypeScript、Vite 和 Tailwind CSS。
 
 ```bash
-# 安装运行与开发依赖
-pip install -e ".[runtime,dev]"
-
-# 运行单元测试
-pytest -q
+# 在仓库根目录、已激活的 Python 虚拟环境中运行
+python -m pip install -e ".[runtime,dev]"
+python -m pytest -q
+cd web
+npm ci
+npm run build
 ```
 
-### 4. 启动服务
-
-**方式 A：Docker Compose（推荐）**
-
-```bash
-docker compose -f deploy/docker-compose.yml up -d --build
-curl -s http://127.0.0.1:8093/health
-```
-
-**方式 B：直接本地运行或 systemd**
-
-```bash
-python -m echosea.app.main
-```
-
-详细生产部署与独立库迁移步骤参见 [`deploy/CUTOVER.md`](deploy/CUTOVER.md)。
-
----
-
-## 开源协议
-
-本项目基于 [MIT License](LICENSE) 开源。
+- [控制台与排障](docs/console.md) · [部署与回退](deploy/CUTOVER.md) · [提示词说明](config/prompts/README.md)
+- [认知与对话](src/echosea/cognition) · [运行时与 API](src/echosea/app) · [存储与协议适配](src/echosea/infra) · [历史设计决议](docs/stage2_decisions.md)
+- [提交问题](https://github.com/L-LingYi/echosea/issues)时请附上复现步骤、浏览器和版本。慢请求只需提供接口路径、状态码和耗时，去掉查询参数、密钥及真实聊天内容。
