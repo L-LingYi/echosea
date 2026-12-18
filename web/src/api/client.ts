@@ -1,5 +1,6 @@
 import type {
   CorePersonaProposal,
+  DreamTriggerResponse,
   DynamicMeme,
   EditableConfig,
   EditableConfigPatch,
@@ -126,6 +127,16 @@ export async function triggerManualSurf(
   });
 }
 
+export async function triggerManualDream(
+  token: string,
+  channelId?: string
+): Promise<DreamTriggerResponse> {
+  return requestJson<DreamTriggerResponse>("/api/runtime/dream", token, {
+    method: "POST",
+    body: JSON.stringify(channelId ? { channel_id: channelId } : {}),
+  });
+}
+
 // --- Identities & Cross-Channel Memories ---
 
 export async function fetchIdentities(token: string): Promise<IdentityProfile[]> {
@@ -142,6 +153,7 @@ export interface IdentityPatch {
   intimacy?: number;
   interaction_style?: string;
   profile_summary?: string;
+  confirm_zero_intimacy?: boolean;
 }
 
 export async function patchIdentity(

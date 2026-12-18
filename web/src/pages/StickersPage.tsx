@@ -188,7 +188,7 @@ export function StickersPage({ token, onUnauthorized }: StickersPageProps) {
           </p>
         </div>
       ) : (
-        <div className="columns-2 gap-2.5 space-y-2.5 sm:columns-3 lg:columns-4">
+        <div className="columns-2 gap-3 space-y-3 sm:columns-3 md:columns-4 xl:columns-5 2xl:columns-6">
           {filtered.map((sticker) => (
             <motion.button
               key={sticker.sticker_id}
@@ -196,14 +196,20 @@ export function StickersPage({ token, onUnauthorized }: StickersPageProps) {
               whileTap={{ scale: 0.97 }}
               transition={{ type: "spring", stiffness: 360, damping: 32 }}
               onClick={() => setSelected(sticker)}
-              className="group relative block w-full break-inside-avoid overflow-hidden rounded-[18px] bg-black/[0.04] text-left focus:outline-none dark:bg-white/[0.05]"
+              className="group relative block w-full break-inside-avoid overflow-hidden rounded-[18px] bg-black/[0.04] text-left ring-1 ring-black/[0.04] transition hover:shadow-md focus:outline-none dark:bg-white/[0.05] dark:ring-white/[0.06]"
             >
               <img
                 src={stickerImageUrl(sticker.sticker_id, token)}
                 alt={sticker.vibe_note || "表情包"}
                 loading="lazy"
-                className="block w-full object-cover transition duration-300 group-hover:scale-[1.02]"
+                className="block w-full object-cover transition duration-300 group-hover:scale-[1.03]"
               />
+              {/* Desktop Hover Vibe Note Overlay */}
+              {sticker.vibe_note && (
+                <div className="pointer-events-none absolute inset-x-0 bottom-0 hidden bg-gradient-to-t from-black/70 via-black/30 to-transparent px-2.5 pt-7 pb-2 text-[11px] leading-snug text-white opacity-0 transition-opacity duration-200 group-hover:opacity-100 lg:block">
+                  <p className="line-clamp-2 pr-10">{sticker.vibe_note}</p>
+                </div>
+              )}
               {/* Bottom-Right Vitality & Pin Micro-Pill */}
               <div className="pointer-events-none absolute right-2 bottom-2 flex items-center gap-1 rounded-full bg-black/55 px-2 py-0.5 text-[11px] font-medium text-white backdrop-blur-md">
                 {sticker.pinned && (

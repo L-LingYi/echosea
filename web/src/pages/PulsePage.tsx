@@ -1,7 +1,12 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { motion } from "framer-motion";
 import { Loader2, MessageSquareHeart, Shield, Sparkles } from "lucide-react";
-import { ApiError, patchRuntime, triggerManualSurf } from "../api/client";
+import {
+  ApiError,
+  patchRuntime,
+  triggerManualDream,
+  triggerManualSurf,
+} from "../api/client";
 import { BottomSheet } from "../components/BottomSheet";
 import { ControlTiles, formatCompactTokens } from "../components/ControlTiles";
 import { ThoughtStream } from "../components/ThoughtStream";
@@ -36,7 +41,7 @@ interface SwitchRowProps {
   onToggle: () => void;
 }
 
-const BRAIN_META: Array<{
+const KNOWN_BRAIN_META: Array<{
   key: string;
   label: string;
   sublabel: string;
@@ -59,6 +64,12 @@ const BRAIN_META: Array<{
     label: "做梦",
     sublabel: "dream · 夜间记忆沉淀",
     barClass: "bg-indigo-500",
+  },
+  {
+    key: "vision",
+    label: "视觉",
+    sublabel: "vision · 按需看图与表情包标签",
+    barClass: "bg-amber-500",
   },
 ];
 
@@ -143,6 +154,7 @@ export function PulsePage({
   const [tokenSheetOpen, setTokenSheetOpen] = useState(false);
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [surfFeedback, setSurfFeedback] = useState<string | null>(null);
+  const [dreamFeedback, setDreamFeedback] = useState<string | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
 
   const handlePatch = async (
@@ -189,12 +201,55 @@ export function PulsePage({
     }
   };
 
+  const handleDream = async () => {
+    setBusyKey("dream");
+    setErrorBanner(null);
+    try {
+      const res = await triggerManualDream(token, selectedChannelId || undefined);
+      if (res.error) {
+        setDreamFeedback("做梦引擎暂不可用");
+      } else {
+        const ep = Number(res.episodes_created ?? 0);
+        const prop = Number(res.proposals_created ?? 0);
+        const ch = Number(res.channels_processed ?? 0);
+        if (ep > 0 || prop > 0) {
+          setDreamFeedback(`沉淀 ${ep} 记忆 · ${prop} 提案`);
+        } else if (ch > 0) {
+          setDreamFeedback(`已整理 ${ch} 个频道归档`);
+        } else {
+          setDreamFeedback("已完成一次梦境巡检");
+        }
+      }
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        onUnauthorized();
+        return;
+      }
+      setDreamFeedback("做梦触发失败");
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
   const tokenUsage = runtime?.token_usage;
   const totalBucket = tokenUsage?.total ?? EMPTY_BUCKET;
   const totalCachePct =
     totalBucket.prompt_tokens > 0
       ? Math.round((totalBucket.cached_tokens / totalBucket.prompt_tokens) * 100)
       : 0;
+
+  const brainRows = useMemo(() => {
+    const knownKeys = new Set(KNOWN_BRAIN_META.map((b) => b.key));
+    const extras = Object.keys(tokenUsage?.by_brain || {})
+      .filter((k) => !knownKeys.has(k))
+      .map((k) => ({
+        key: k,
+        label: k,
+        sublabel: `${k} · 其他脑区调用`,
+        barClass: "bg-teal-500",
+      }));
+    return [...KNOWN_BRAIN_META, ...extras];
+  }, [tokenUsage]);
 
   return (
     <div className="space-y-4">
@@ -204,33 +259,34 @@ export function PulsePage({
         </div>
       )}
 
-      {/* Top Bento Status Zone */}
-      <div className="grid grid-cols-1 gap-3.5 lg:grid-cols-12">
-        <div className="lg:col-span-7">
+      {/* Desktop XL 2-Column Dashboard: Left Sticky Vitals + Controls | Right Live Thought Stream */}
+      <div className="grid grid-cols-1 items-start gap-5 xl:grid-cols-12">
+        <div className="space-y-4 xl:sticky xl:top-6 xl:col-span-5">
           <VitalsCard
             runtime={runtime}
             energyHistory={energyHistory}
             selectedChannelId={selectedChannelId}
             onSelectChannel={onSelectChannel}
           />
-        </div>
-        <div className="lg:col-span-5">
           <ControlTiles
             runtime={runtime}
             busyKey={busyKey}
             surfFeedback={surfFeedback}
+            dreamFeedback={dreamFeedback}
             onToggleShadow={() =>
               void handlePatch("shadow_mode", !(runtime?.shadow_mode ?? false))
             }
             onOpenMoreSwitches={() => setSheetOpen(true)}
             onOpenTokenDetails={() => setTokenSheetOpen(true)}
             onTriggerSurf={() => void handleSurf()}
+            onTriggerDream={() => void handleDream()}
           />
         </div>
-      </div>
 
-      {/* Bottom Real-Time SSE Thought Stream */}
-      <ThoughtStream items={feed} streamStatus={streamStatus} />
+        <div className="min-w-0 xl:col-span-7">
+          <ThoughtStream items={feed} streamStatus={streamStatus} />
+        </div>
+      </div>
 
       {/* More Switches Bottom Sheet */}
       <BottomSheet
@@ -343,7 +399,7 @@ export function PulsePage({
 
           {/* Per-Brain Breakdown */}
           <div className="space-y-2.5">
-            {BRAIN_META.map((brain) => {
+            {brainRows.map((brain) => {
               const row = tokenUsage?.by_brain?.[brain.key] ?? EMPTY_BUCKET;
               const share =
                 totalBucket.total_tokens > 0
@@ -376,7 +432,9 @@ export function PulsePage({
                   <div className="mt-2.5 h-1.5 w-full overflow-hidden rounded-full bg-black/[0.06] dark:bg-white/[0.08]">
                     <div
                       className={`h-full rounded-full transition-all ${brain.barClass}`}
-                      style={{ width: `${Math.max(row.total_tokens > 0 ? 4 : 0, share)}%` }}
+                      style={{
+                        width: `${Math.max(row.total_tokens > 0 ? 4 : 0, share)}%`,
+                      }}
                     />
                   </div>
 

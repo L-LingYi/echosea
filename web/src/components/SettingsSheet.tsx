@@ -47,11 +47,16 @@ interface SettingsSheetProps {
 
 type SettingsTab = "persona" | "models" | "senses" | "behavior";
 
-const SETTINGS_TABS: Array<{ key: SettingsTab; label: string }> = [
-  { key: "persona", label: "人设" },
-  { key: "models", label: "模型" },
-  { key: "senses", label: "感官" },
-  { key: "behavior", label: "行为" },
+const SETTINGS_TABS: Array<{
+  key: SettingsTab;
+  label: string;
+  desc: string;
+  icon: typeof Sparkles;
+}> = [
+  { key: "persona", label: "人设", desc: "称呼、外号与底色锚点", icon: Sparkles },
+  { key: "models", label: "模型", desc: "供应商池与四脑区路由", icon: Brain },
+  { key: "senses", label: "感官", desc: "语音音色与联网搜索", icon: Eye },
+  { key: "behavior", label: "行为", desc: "主动冒泡与冲浪订阅源", icon: Compass },
 ];
 
 const BRAIN_META: Array<{
@@ -562,15 +567,15 @@ export function SettingsSheet({
         onClick={onClose}
       />
 
-      {/* Apple iOS / Xiaomi HyperOS Sheet Container */}
-      <div className="relative z-10 flex h-[92dvh] w-full max-w-[600px] flex-col overflow-hidden rounded-t-[28px] border-t border-black/[0.08] bg-[#F5F5F7] shadow-2xl dark:border-white/[0.1] dark:bg-[#09090B] sm:h-[88dvh] sm:rounded-[26px] sm:border">
+      {/* Apple macOS System Settings / Xiaomi HyperOS Sheet Container */}
+      <div className="relative z-10 flex h-[92dvh] w-full max-w-[600px] flex-col overflow-hidden rounded-t-[28px] border-t border-black/[0.08] bg-[#F5F5F7] shadow-2xl dark:border-white/[0.1] dark:bg-[#09090B] sm:h-[88dvh] sm:rounded-[26px] sm:border md:h-[84dvh] md:max-w-[920px]">
         {/* Top Frosted Header */}
-        <div className="glass-surface shrink-0 border-b border-black/[0.06] px-5 pt-2.5 pb-3 dark:border-white/[0.08]">
+        <div className="glass-surface shrink-0 border-b border-black/[0.06] px-5 pt-2.5 pb-3 dark:border-white/[0.08] md:px-6 md:py-4">
           <div className="mx-auto mb-2.5 h-1 w-10 rounded-full bg-zinc-300 dark:bg-zinc-700 sm:hidden" />
 
           <div className="flex items-center justify-between gap-3">
             <div className="min-w-0">
-              <h2 className="truncate text-[17px] font-semibold tracking-tight text-zinc-900 dark:text-zinc-50">
+              <h2 className="truncate text-[17px] font-semibold tracking-tight text-zinc-900 dark:text-zinc-50 md:text-[18px]">
                 详细配置中心
               </h2>
               <p className="mt-0.5 truncate text-[12px] text-zinc-500 dark:text-zinc-400">
@@ -587,8 +592,8 @@ export function SettingsSheet({
             </button>
           </div>
 
-          {/* iOS / HyperOS Segmented 4-Tab Bar */}
-          <div className="mt-3 grid grid-cols-4 gap-1 rounded-[14px] bg-black/[0.05] p-1 dark:bg-white/[0.07]">
+          {/* Mobile Segmented 4-Tab Bar (< md) */}
+          <div className="mt-3 grid grid-cols-4 gap-1 rounded-[14px] bg-black/[0.05] p-1 dark:bg-white/[0.07] md:hidden">
             {SETTINGS_TABS.map((t) => {
               const active = activeTab === t.key;
               return (
@@ -609,8 +614,57 @@ export function SettingsSheet({
           </div>
         </div>
 
-        {/* Scrollable Content */}
-        <div className="min-h-0 flex-1 overflow-y-auto px-4 py-4 pb-6 space-y-4">
+        {/* Responsive Body: Desktop Left Sidebar + Right Scrollable Pane */}
+        <div className="flex min-h-0 flex-1 overflow-hidden">
+          {/* macOS Settings Left Navigation (>= md) */}
+          <nav
+            aria-label="配置分类"
+            className="hidden w-[216px] shrink-0 flex-col gap-1 border-r border-black/[0.06] bg-white/45 p-3 dark:border-white/[0.07] dark:bg-zinc-950/35 md:flex"
+          >
+            {SETTINGS_TABS.map((t) => {
+              const active = activeTab === t.key;
+              const TabIcon = t.icon;
+              return (
+                <button
+                  key={t.key}
+                  type="button"
+                  onClick={() => setActiveTab(t.key)}
+                  className={`flex items-center gap-2.5 rounded-[14px] px-3 py-2.5 text-left transition ${
+                    active
+                      ? "bg-zinc-900 text-white shadow-sm dark:bg-zinc-100 dark:text-zinc-950"
+                      : "text-zinc-700 hover:bg-black/[0.04] dark:text-zinc-300 dark:hover:bg-white/[0.06]"
+                  }`}
+                >
+                  <span
+                    className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-[9px] ${
+                      active
+                        ? "bg-white/15 text-white dark:bg-black/10 dark:text-zinc-950"
+                        : "bg-black/[0.045] text-zinc-500 dark:bg-white/[0.07] dark:text-zinc-400"
+                    }`}
+                  >
+                    <TabIcon className="h-3.5 w-3.5" />
+                  </span>
+                  <div className="min-w-0">
+                    <div className="text-[13.5px] font-semibold leading-tight">
+                      {t.label}
+                    </div>
+                    <div
+                      className={`mt-0.5 truncate text-[11px] ${
+                        active
+                          ? "text-white/70 dark:text-zinc-950/65"
+                          : "text-zinc-400 dark:text-zinc-500"
+                      }`}
+                    >
+                      {t.desc}
+                    </div>
+                  </div>
+                </button>
+              );
+            })}
+          </nav>
+
+          {/* Scrollable Content */}
+          <div className="min-h-0 flex-1 overflow-y-auto px-4 py-4 pb-6 space-y-4 md:px-6 md:py-5">
           {loading ? (
             <div className="flex flex-col items-center justify-center py-20 text-zinc-500 dark:text-zinc-400">
               <Loader2 className="h-6 w-6 animate-spin text-blue-500" />
@@ -1753,6 +1807,7 @@ export function SettingsSheet({
               )}
             </>
           ) : null}
+          </div>
         </div>
 
         {/* Sticky Bottom Frosted Action Bar */}

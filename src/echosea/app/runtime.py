@@ -2998,6 +2998,7 @@ class EchoSeaRuntime:
                 "wake_hour": self._circadian.wake_hour,
                 "wake_minute": self._circadian.wake_minute,
                 "sleep_start_hour": self._circadian.sleep_start_hour,
+                "sleep_start_minute": self._circadian.sleep_start_minute,
                 "current_hour": now.hour,
                 "sleep_state": self.state.global_state.sleep_state,
                 "nap_until": self.state.global_state.nap_until.isoformat()
@@ -3026,6 +3027,12 @@ class EchoSeaRuntime:
                     "active_thread_until": ch.active_thread_until.isoformat()
                     if ch.active_thread_until
                     else None,
+                    "muted_until": (
+                        muted_until.isoformat()
+                        if (muted_until := self._channel_muted_until.get(cid)) is not None
+                        and muted_until > now
+                        else None
+                    ),
                     "last_updated_at": ch.last_updated_at.isoformat() if ch.last_updated_at else None,
                 }
                 for cid, ch in self.state.channels.items()

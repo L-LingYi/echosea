@@ -139,15 +139,15 @@ export function StickerLightbox({
           />
 
           <motion.div
-            initial={{ y: "100%", opacity: 0.92 }}
-            animate={{ y: 0, opacity: 1 }}
-            exit={{ y: "100%", opacity: 0.92 }}
+            initial={{ y: 24, opacity: 0, scale: 0.98 }}
+            animate={{ y: 0, opacity: 1, scale: 1 }}
+            exit={{ y: 24, opacity: 0, scale: 0.98 }}
             transition={{ type: "spring", stiffness: 360, damping: 32 }}
-            className="glass-surface relative z-10 flex max-h-[90dvh] w-full max-w-[480px] flex-col rounded-t-[28px] border-t border-black/[0.08] px-5 pt-3 pb-[max(24px,env(safe-area-inset-bottom))] shadow-2xl dark:border-white/[0.12] sm:rounded-[26px] sm:border sm:pb-6"
+            className="glass-surface relative z-10 flex max-h-[90dvh] w-full max-w-[480px] flex-col rounded-t-[28px] border-t border-black/[0.08] px-5 pt-3 pb-[max(24px,env(safe-area-inset-bottom))] shadow-2xl dark:border-white/[0.12] sm:rounded-[26px] sm:border sm:pb-6 md:max-w-[820px] md:px-6 md:pt-5"
           >
             <div className="mx-auto mb-3 h-1 w-10 shrink-0 rounded-full bg-zinc-300 dark:bg-zinc-700 sm:hidden" />
 
-            <div className="mb-3 flex shrink-0 items-center justify-between gap-2">
+            <div className="mb-3.5 flex shrink-0 items-center justify-between gap-2">
               <div>
                 <h2 className="text-[16px] font-semibold text-zinc-900 dark:text-zinc-50">
                   表情包检视
@@ -161,22 +161,24 @@ export function StickerLightbox({
                 type="button"
                 onClick={onClose}
                 aria-label="关闭灯箱"
-                className="flex h-11 w-11 items-center justify-center rounded-full bg-black/[0.05] text-zinc-600 transition hover:bg-black/[0.09] dark:bg-white/[0.08] dark:text-zinc-300"
+                className="flex h-10 w-10 items-center justify-center rounded-full bg-black/[0.05] text-zinc-600 transition hover:bg-black/[0.09] dark:bg-white/[0.08] dark:text-zinc-300"
               >
                 <X className="h-5 w-5" />
               </button>
             </div>
 
-            <div className="min-h-0 flex-1 space-y-4 overflow-y-auto pr-0.5">
-              {/* Image Preview */}
-              <div className="flex max-h-[260px] items-center justify-center overflow-hidden rounded-[20px] bg-black/[0.04] p-3 dark:bg-white/[0.04]">
+            <div className="min-h-0 flex-1 overflow-y-auto pr-0.5 md:grid md:grid-cols-12 md:gap-6 md:overflow-hidden">
+              {/* Image Preview (Left column on Desktop) */}
+              <div className="mb-4 flex max-h-[260px] items-center justify-center overflow-hidden rounded-[20px] bg-black/[0.04] p-3 dark:bg-white/[0.04] md:col-span-6 md:mb-0 md:max-h-none md:min-h-[380px] md:p-5">
                 <img
                   src={stickerImageUrl(sticker.sticker_id, token)}
                   alt={sticker.vibe_note || "表情包"}
-                  className="max-h-[236px] max-w-full rounded-[14px] object-contain"
+                  className="max-h-[236px] max-w-full rounded-[14px] object-contain md:max-h-[420px]"
                 />
               </div>
 
+              {/* Metadata Editor (Right column on Desktop) */}
+              <div className="space-y-4 md:col-span-6 md:overflow-y-auto md:pr-1">
               {/* Vibe Note */}
               <div className="space-y-1.5">
                 <label className="text-[12px] font-medium text-zinc-500 dark:text-zinc-400">
@@ -327,6 +329,7 @@ export function StickerLightbox({
                     <span>移出图库</span>
                   </button>
                 )}
+              </div>
               </div>
             </div>
           </motion.div>

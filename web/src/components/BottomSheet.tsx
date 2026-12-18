@@ -53,11 +53,11 @@ export function BottomSheet({
           />
 
           <motion.div
-            initial={{ y: "100%", opacity: 0.9 }}
-            animate={{ y: 0, opacity: 1 }}
-            exit={{ y: "100%", opacity: 0.9 }}
+            initial={{ y: 24, opacity: 0, scale: 0.98 }}
+            animate={{ y: 0, opacity: 1, scale: 1 }}
+            exit={{ y: 24, opacity: 0, scale: 0.98 }}
             transition={{ type: "spring", stiffness: 360, damping: 32 }}
-            className="glass-surface relative z-10 flex max-h-[86dvh] w-full max-w-[500px] flex-col rounded-t-[28px] border-t border-black/[0.07] px-5 pt-3 pb-[max(24px,env(safe-area-inset-bottom))] shadow-2xl dark:border-white/[0.1] sm:rounded-[26px] sm:border sm:pb-6"
+            className="glass-surface relative z-10 flex max-h-[86dvh] w-full max-w-[540px] flex-col rounded-t-[28px] border-t border-black/[0.07] px-5 pt-3 pb-[max(24px,env(safe-area-inset-bottom))] shadow-2xl dark:border-white/[0.1] sm:rounded-[26px] sm:border sm:pb-6"
           >
             <div className="mx-auto mb-3.5 h-1 w-10 shrink-0 rounded-full bg-zinc-300 dark:bg-zinc-700 sm:hidden" />
 

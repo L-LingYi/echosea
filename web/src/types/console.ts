@@ -25,8 +25,13 @@ export type ThoughtFilter =
 
 export interface CircadianInfo {
   wake_hour: number;
+  wake_minute?: number;
   sleep_start_hour: number;
+  sleep_start_minute?: number;
   current_hour: number;
+  sleep_state?: "awake" | "sleeping" | "napping" | string;
+  nap_until?: string | null;
+  sleep_unread_channels?: number;
   is_awake: boolean;
 }
 
@@ -38,6 +43,7 @@ export interface ChannelSnapshot {
   urge: number;
   in_active_thread?: boolean;
   active_thread_until?: string | null;
+  muted_until?: string | null;
   last_updated_at?: string | null;
 }
 
@@ -144,9 +150,39 @@ export interface SurfResponse {
   }>;
 }
 
+export interface DreamTriggerResponse {
+  ok?: boolean;
+  error?: string;
+  channels_processed?: number;
+  episodes_created?: number;
+  memes_updated?: number;
+  proposals_created?: number;
+  thoughts_created?: number;
+  [key: string]: unknown;
+}
+
 export interface EnergyPoint {
   ts: number;
   energy: number;
+}
+
+export interface PortraitFocusItem {
+  topic: string;
+  updated_at?: string;
+}
+
+export interface PortraitTraitEvidence {
+  fact: string;
+  source_excerpt?: string;
+  episode_id?: string;
+  channel_id?: string;
+  recorded_at?: string;
+}
+
+export interface IdentityPortrait {
+  tags?: string[];
+  recent_focus?: PortraitFocusItem[];
+  trait_evidence?: PortraitTraitEvidence[];
 }
 
 export interface IdentityProfile {
@@ -157,6 +193,7 @@ export interface IdentityProfile {
   intimacy: number;
   interaction_style: string;
   profile_summary: string;
+  portrait_json?: IdentityPortrait;
   updated_at: string;
 }
 

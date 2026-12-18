@@ -27,7 +27,7 @@ export function BottomDock({
   return (
     <nav
       aria-label="主导航"
-      className="pointer-events-none fixed inset-x-0 bottom-0 z-30 flex justify-center px-4 pb-[max(14px,env(safe-area-inset-bottom))]"
+      className="pointer-events-none fixed inset-x-0 bottom-0 z-30 flex justify-center px-4 pb-[max(14px,env(safe-area-inset-bottom))] lg:hidden"
     >
       <div className="glass-pill pointer-events-auto flex items-center gap-1 rounded-full border border-black/[0.06] p-1.5 shadow-lg shadow-black/[0.07] dark:border-white/[0.09] dark:shadow-black/45">
         {NAV_ITEMS.map(({ id, label, icon: Icon }) => {

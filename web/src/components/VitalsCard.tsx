@@ -1,6 +1,15 @@
 import { useMemo } from "react";
 import { motion } from "framer-motion";
-import { BatteryCharging, Moon, Sparkles, Sun, Users, User } from "lucide-react";
+import {
+  BatteryCharging,
+  BellOff,
+  Coffee,
+  Moon,
+  Sparkles,
+  Sun,
+  User,
+  Users,
+} from "lucide-react";
 import type {
   ChannelSnapshot,
   EnergyPoint,
@@ -65,6 +74,25 @@ export function formatChannelLabel(
 function abbreviateId(rawId: string): string {
   if (!rawId) return "";
   return rawId.length > 6 ? `…${rawId.slice(-4)}` : rawId;
+}
+
+function formatClockTime(hour: number, minute = 0): string {
+  return `${String(hour).padStart(2, "0")}:${String(minute).padStart(2, "0")}`;
+}
+
+function formatRemainingTime(iso?: string | null): string | null {
+  if (!iso) return null;
+  const target = new Date(iso).getTime();
+  if (Number.isNaN(target)) return null;
+  const diffSec = Math.ceil((target - Date.now()) / 1000);
+  if (diffSec <= 0) return null;
+  const mins = Math.ceil(diffSec / 60);
+  if (mins >= 60) {
+    const h = Math.floor(mins / 60);
+    const m = mins % 60;
+    return m > 0 ? `${h}小时${m}分` : `${h}小时`;
+  }
+  return `${mins} 分钟`;
 }
 
 function buildSparklinePath(points: EnergyPoint[], w: number, h: number): {
@@ -132,7 +160,12 @@ export function VitalsCard({
 }: VitalsCardProps) {
   const energy = runtime?.global_energy ?? 0;
   const circadian = runtime?.circadian;
-  const isAwake = circadian?.is_awake ?? true;
+  const sleepState = circadian?.sleep_state || (circadian?.is_awake === false ? "sleeping" : "awake");
+  const isNapping = sleepState === "napping";
+  const isSleeping = sleepState === "sleeping" || circadian?.is_awake === false;
+  const isAwake = !isNapping && !isSleeping;
+  const napRemaining = formatRemainingTime(circadian?.nap_until);
+  const unreadChannels = circadian?.sleep_unread_channels ?? 0;
 
   const channelEntries = useMemo(() => {
     const map: Record<string, ChannelSnapshot> =
@@ -153,15 +186,19 @@ export function VitalsCard({
     [energyHistory]
   );
 
-  const energyTone =
-    !isAwake || energy < 35
-      ? { stroke: "#6366F1", fill: "#6366F1", label: isAwake ? "有点犯困" : "深夜休眠" }
-      : energy >= 70
-      ? { stroke: "#0EA5E9", fill: "#38BDF8", label: "精力充沛" }
-      : { stroke: "#F59E0B", fill: "#FB923C", label: "状态松弛" };
+  const energyTone = isNapping
+    ? { stroke: "#8B5CF6", fill: "#A78BFA", label: napRemaining ? `小憩中 · 剩${napRemaining}` : "小憩中" }
+    : !isAwake || energy < 35
+    ? { stroke: "#6366F1", fill: "#6366F1", label: isAwake ? "有点犯困" : "深夜休眠" }
+    : energy >= 70
+    ? { stroke: "#0EA5E9", fill: "#38BDF8", label: "精力充沛" }
+    : { stroke: "#F59E0B", fill: "#FB923C", label: "状态松弛" };
 
   const currentMood = activeChannel ? activeChannel[1].mood : 0;
   const currentBattery = activeChannel ? activeChannel[1].social_battery : 100;
+  const activeMuteRemaining = activeChannel
+    ? formatRemainingTime(activeChannel[1].muted_until)
+    : null;
   const moodMeta = moodDescription(currentMood);
   const clampedMood = Math.max(-1, Math.min(1, currentMood));
   const moodPercent = Math.abs(clampedMood) * 50;
@@ -181,7 +218,9 @@ export function VitalsCard({
               全局精力
             </span>
             <span className="inline-flex items-center gap-1 rounded-full bg-black/[0.045] px-2.5 py-0.5 text-[11px] font-medium text-zinc-700 dark:bg-white/[0.08] dark:text-zinc-200">
-              {isAwake ? (
+              {isNapping ? (
+                <Coffee className="h-3 w-3 text-violet-500" />
+              ) : isAwake ? (
                 <Sun className="h-3 w-3 text-amber-500" />
               ) : (
                 <Moon className="h-3 w-3 text-indigo-400" />
@@ -193,6 +232,11 @@ export function VitalsCard({
                 </span>
               )}
             </span>
+            {!isAwake && unreadChannels > 0 && (
+              <span className="tabular-nums inline-flex items-center rounded-full bg-indigo-500/12 px-2 py-0.5 text-[10.5px] font-medium text-indigo-700 dark:bg-indigo-400/18 dark:text-indigo-200">
+                休眠未读 {unreadChannels} 频道
+              </span>
+            )}
           </div>
 
           <div className="mt-2 flex items-baseline gap-1.5">
@@ -238,8 +282,8 @@ export function VitalsCard({
           </svg>
           {circadian && (
             <span className="mt-1 tabular-nums text-[11px] text-zinc-400 dark:text-zinc-500">
-              作息 {String(circadian.wake_hour).padStart(2, "0")}:00–
-              {String(circadian.sleep_start_hour).padStart(2, "0")}:00
+              作息 {formatClockTime(circadian.wake_hour, circadian.wake_minute ?? 0)}–
+              {formatClockTime(circadian.sleep_start_hour, circadian.sleep_start_minute ?? 0)}
             </span>
           )}
         </div>
@@ -255,6 +299,7 @@ export function VitalsCard({
           ) : (
             channelEntries.map(([chId, ch]) => {
               const selected = activeChannel?.[0] === chId;
+              const isMuted = Boolean(formatRemainingTime(ch.muted_until));
               const label = formatChannelLabel(
                 chId,
                 ch.channel_name || ch.display_name
@@ -288,14 +333,26 @@ export function VitalsCard({
                       {abbreviateId(label.shortId)}
                     </span>
                   )}
-                  {ch.in_active_thread && (
+                  {isMuted ? (
+                    <BellOff className="h-3 w-3 shrink-0 text-rose-400" />
+                  ) : ch.in_active_thread ? (
                     <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-400" />
-                  )}
+                  ) : null}
                 </button>
               );
             })
           )}
         </div>
+
+        {/* Active Channel Mute Notice */}
+        {activeMuteRemaining && (
+          <div className="mt-2.5 flex items-center gap-2 rounded-[13px] bg-rose-500/[0.09] px-3 py-2 text-[12px] text-rose-700 dark:bg-rose-400/[0.14] dark:text-rose-200">
+            <BellOff className="h-3.5 w-3.5 shrink-0" />
+            <span>
+              该频道当前处于禁言静默期（剩余约 {activeMuteRemaining}），仅记录对话不调用大模型
+            </span>
+          </div>
+        )}
 
         {/* Channel Mood Bidirectional Bar & Social Battery Capsule */}
         <div className="mt-3.5 grid gap-3 rounded-inner bg-black/[0.025] p-3.5 dark:bg-white/[0.035] sm:grid-cols-2">
@@ -323,7 +380,7 @@ export function VitalsCard({
                 className={`absolute inset-y-0 rounded-full ${
                   clampedMood >= 0
                     ? "bg-gradient-to-r from-sky-400 to-amber-400"
-                    : "bg-gradient-to-l from-rose-400 to-coral-500 bg-rose-500"
+                    : "bg-gradient-to-l from-rose-400 to-rose-500"
                 }`}
               />
             </div>

@@ -7,6 +7,7 @@ import {
   Images,
   Loader2,
   Mic,
+  MoonStar,
   Radio,
   SlidersHorizontal,
   Volume2,
@@ -17,10 +18,12 @@ interface ControlTilesProps {
   runtime: RuntimeStatus | null;
   busyKey: string | null;
   surfFeedback: string | null;
+  dreamFeedback: string | null;
   onToggleShadow: () => void;
   onOpenMoreSwitches: () => void;
   onOpenTokenDetails: () => void;
   onTriggerSurf: () => void;
+  onTriggerDream: () => void;
 }
 
 function formatUptime(seconds: number): string {
@@ -45,10 +48,12 @@ export function ControlTiles({
   runtime,
   busyKey,
   surfFeedback,
+  dreamFeedback,
   onToggleShadow,
   onOpenMoreSwitches,
   onOpenTokenDetails,
   onTriggerSurf,
+  onTriggerDream,
 }: ControlTilesProps) {
   const wsConnected = runtime?.ws_connected ?? false;
   const shadowMode = runtime?.shadow_mode ?? false;
@@ -70,7 +75,7 @@ export function ControlTiles({
   return (
     <section aria-label="快捷控制中心" className="grid grid-cols-2 gap-3">
       {/* Tile 1: SnowLuma Gateway Status & Uptime */}
-      <div className="card-surface flex min-h-[112px] flex-col justify-between rounded-card p-4">
+      <div className="card-surface flex min-h-[108px] flex-col justify-between rounded-card p-4">
         <div className="flex items-center justify-between">
           <div
             className={`flex h-9 w-9 items-center justify-center rounded-full ${
@@ -113,10 +118,10 @@ export function ControlTiles({
         transition={{ type: "spring", stiffness: 360, damping: 32 }}
         disabled={!runtime || busyKey === "shadow_mode"}
         onClick={onToggleShadow}
-        className={`flex min-h-[112px] flex-col justify-between rounded-card p-4 text-left transition ${
+        className={`flex min-h-[108px] flex-col justify-between rounded-card p-4 text-left transition ${
           shadowMode
             ? "bg-indigo-600 text-white shadow-md shadow-indigo-500/20 dark:bg-indigo-500"
-            : "card-surface text-zinc-900 dark:text-zinc-50"
+            : "card-surface text-zinc-900 hover:border-black/[0.1] dark:text-zinc-50 dark:hover:border-white/[0.12]"
         }`}
       >
         <div className="flex w-full items-center justify-between">
@@ -159,40 +164,14 @@ export function ControlTiles({
         </div>
       </motion.button>
 
-      {/* Tile 3: More Switches Bottom Sheet Trigger */}
-      <motion.button
-        type="button"
-        whileTap={{ scale: 0.97 }}
-        transition={{ type: "spring", stiffness: 360, damping: 32 }}
-        onClick={onOpenMoreSwitches}
-        className="card-surface flex min-h-[112px] flex-col justify-between rounded-card p-4 text-left transition hover:border-black/[0.1] dark:hover:border-white/[0.12]"
-      >
-        <div className="flex w-full items-center justify-between">
-          <div className="flex h-9 w-9 items-center justify-center rounded-full bg-amber-500/15 text-amber-600 dark:text-amber-400">
-            <SlidersHorizontal className="h-[18px] w-[18px]" />
-          </div>
-          <span className="tabular-nums rounded-full bg-black/[0.05] px-2.5 py-0.5 text-[11px] font-medium text-zinc-600 dark:bg-white/[0.08] dark:text-zinc-300">
-            {activeExtraCount} / 3 开启
-          </span>
-        </div>
-        <div className="mt-3">
-          <div className="text-[14px] font-semibold text-zinc-900 dark:text-zinc-50">
-            更多开关
-          </div>
-          <div className="mt-0.5 text-[12px] text-zinc-500 dark:text-zinc-400">
-            防刷屏 · 空间 · 主动冒泡
-          </div>
-        </div>
-      </motion.button>
-
-      {/* Tile 4: Manual Surf + TTS / Sticker Counters */}
+      {/* Tile 3: Manual Surf */}
       <motion.button
         type="button"
         whileTap={{ scale: 0.97 }}
         transition={{ type: "spring", stiffness: 360, damping: 32 }}
         disabled={!runtime || busyKey === "surf"}
         onClick={onTriggerSurf}
-        className="card-surface flex min-h-[112px] flex-col justify-between rounded-card p-4 text-left transition hover:border-black/[0.1] disabled:opacity-70 dark:hover:border-white/[0.12]"
+        className="card-surface flex min-h-[108px] flex-col justify-between rounded-card p-4 text-left transition hover:border-black/[0.1] disabled:opacity-70 dark:hover:border-white/[0.12]"
       >
         <div className="flex w-full items-center justify-between gap-1">
           <div className="flex h-9 w-9 items-center justify-center rounded-full bg-sky-500/15 text-sky-600 dark:text-sky-400">
@@ -202,7 +181,7 @@ export function ControlTiles({
               <Compass className="h-[18px] w-[18px]" />
             )}
           </div>
-          <div className="flex items-center gap-1.5 text-[11px] text-zinc-500 dark:text-zinc-400">
+          <div className="flex items-center gap-1 text-[11px] text-zinc-500 dark:text-zinc-400">
             <span
               title="今日语音字数"
               className="inline-flex items-center gap-0.5 tabular-nums rounded-full bg-black/[0.04] px-2 py-0.5 dark:bg-white/[0.07]"
@@ -229,7 +208,67 @@ export function ControlTiles({
         </div>
       </motion.button>
 
-      {/* Tile 5 (Full-Width Bento Strip): Today's Token Usage -> Tap to Expand Brain Breakdown Sheet */}
+      {/* Tile 4: Manual Dream Consolidation */}
+      <motion.button
+        type="button"
+        whileTap={{ scale: 0.97 }}
+        transition={{ type: "spring", stiffness: 360, damping: 32 }}
+        disabled={!runtime || busyKey === "dream"}
+        onClick={onTriggerDream}
+        className="card-surface flex min-h-[108px] flex-col justify-between rounded-card p-4 text-left transition hover:border-black/[0.1] disabled:opacity-70 dark:hover:border-white/[0.12]"
+      >
+        <div className="flex w-full items-center justify-between gap-1">
+          <div className="flex h-9 w-9 items-center justify-center rounded-full bg-indigo-500/15 text-indigo-600 dark:text-indigo-400">
+            {busyKey === "dream" ? (
+              <Loader2 className="h-[18px] w-[18px] animate-spin" />
+            ) : (
+              <MoonStar className="h-[18px] w-[18px]" />
+            )}
+          </div>
+          <span className="rounded-full bg-black/[0.045] px-2 py-0.5 text-[10.5px] font-medium text-zinc-500 dark:bg-white/[0.07] dark:text-zinc-400">
+            记忆沉淀
+          </span>
+        </div>
+        <div className="mt-3">
+          <div className="text-[14px] font-semibold text-zinc-900 dark:text-zinc-50">
+            {busyKey === "dream" ? "正在做梦…" : "手动做梦"}
+          </div>
+          <div className="mt-0.5 truncate text-[12px] text-zinc-500 dark:text-zinc-400">
+            {dreamFeedback || "立刻归档画像与群梗"}
+          </div>
+        </div>
+      </motion.button>
+
+      {/* Tile 5: More Switches Strip */}
+      <motion.button
+        type="button"
+        whileTap={{ scale: 0.985 }}
+        transition={{ type: "spring", stiffness: 360, damping: 32 }}
+        onClick={onOpenMoreSwitches}
+        className="card-surface col-span-2 flex items-center justify-between gap-3 rounded-card px-4 py-3 text-left transition hover:border-black/[0.1] dark:hover:border-white/[0.12]"
+      >
+        <div className="flex min-w-0 items-center gap-3">
+          <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-amber-500/15 text-amber-600 dark:text-amber-400">
+            <SlidersHorizontal className="h-[18px] w-[18px]" />
+          </div>
+          <div className="min-w-0">
+            <div className="flex items-center gap-2">
+              <span className="text-[13.5px] font-semibold text-zinc-900 dark:text-zinc-50">
+                运行策略开关
+              </span>
+              <span className="tabular-nums rounded-full bg-black/[0.05] px-2 py-0.5 text-[11px] font-medium text-zinc-600 dark:bg-white/[0.08] dark:text-zinc-300">
+                {activeExtraCount} / 3 开启
+              </span>
+            </div>
+            <div className="mt-0.5 truncate text-[11.5px] text-zinc-500 dark:text-zinc-400">
+              防刷屏保险丝 · QQ 空间 · 克制主动冒泡
+            </div>
+          </div>
+        </div>
+        <ChevronRight className="h-4 w-4 shrink-0 text-zinc-400 dark:text-zinc-500" />
+      </motion.button>
+
+      {/* Tile 6: Today's Token Usage -> Tap to Expand Brain Breakdown Sheet */}
       <motion.button
         type="button"
         whileTap={{ scale: 0.985 }}

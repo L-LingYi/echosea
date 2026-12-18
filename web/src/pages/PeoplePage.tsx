@@ -2,7 +2,10 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { motion } from "framer-motion";
 import { HeartHandshake, Loader2, RefreshCw, Search, X } from "lucide-react";
 import { ApiError, fetchIdentities } from "../api/client";
-import { PersonInspectorSheet } from "../components/PersonInspectorSheet";
+import {
+  PersonDetailPanel,
+  PersonInspectorSheet,
+} from "../components/PersonInspectorSheet";
 import type { IdentityProfile } from "../types/console";
 
 interface PeoplePageProps {
@@ -20,10 +23,23 @@ function extractQqNumber(person: IdentityProfile): string | null {
   return idMatch ? idMatch[1] : null;
 }
 
-function PersonAvatar({ person }: { person: IdentityProfile }) {
+function PersonAvatar({
+  person,
+  size = "md",
+}: {
+  person: IdentityProfile;
+  size?: "sm" | "md" | "lg";
+}) {
   const qq = useMemo(() => extractQqNumber(person), [person]);
   const [imgFailed, setImgFailed] = useState(false);
   const initial = (person.primary_alias || "?").trim().slice(0, 1);
+
+  const dimClass =
+    size === "lg"
+      ? "h-14 w-14 text-[20px]"
+      : size === "sm"
+      ? "h-10 w-10 text-[15px]"
+      : "h-12 w-12 text-[17px]";
 
   if (qq && !imgFailed) {
     return (
@@ -32,13 +48,15 @@ function PersonAvatar({ person }: { person: IdentityProfile }) {
         alt={person.primary_alias}
         loading="lazy"
         onError={() => setImgFailed(true)}
-        className="h-12 w-12 shrink-0 rounded-full object-cover ring-1 ring-black/[0.06] dark:ring-white/[0.1]"
+        className={`${dimClass} shrink-0 rounded-full object-cover ring-1 ring-black/[0.06] dark:ring-white/[0.1]`}
       />
     );
   }
 
   return (
-    <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-sky-400/25 via-indigo-400/20 to-amber-300/25 text-[17px] font-semibold text-zinc-800 ring-1 ring-black/[0.06] dark:text-zinc-100 dark:ring-white/[0.1]">
+    <div
+      className={`${dimClass} flex shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-sky-400/25 via-indigo-400/20 to-amber-300/25 font-semibold text-zinc-800 ring-1 ring-black/[0.06] dark:text-zinc-100 dark:ring-white/[0.1]`}
+    >
       {initial}
     </div>
   );
@@ -49,7 +67,10 @@ export function PeoplePage({ token, onUnauthorized }: PeoplePageProps) {
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [query, setQuery] = useState("");
-  const [selected, setSelected] = useState<IdentityProfile | null>(null);
+  const [mobileSelected, setMobileSelected] = useState<IdentityProfile | null>(
+    null
+  );
+  const [desktopSelectedId, setDesktopSelectedId] = useState<string>("");
 
   const load = useCallback(
     async (silent = false) => {
@@ -82,7 +103,9 @@ export function PeoplePage({ token, onUnauthorized }: PeoplePageProps) {
       const hay = [
         p.primary_alias,
         ...(p.nicknames || []),
+        ...(p.portrait_json?.tags || []),
         p.interaction_style || "",
+        p.profile_summary || "",
         p.canonical_id,
       ]
         .join(" ")
@@ -91,11 +114,21 @@ export function PeoplePage({ token, onUnauthorized }: PeoplePageProps) {
     });
   }, [people, query]);
 
+  const desktopSelected = useMemo(() => {
+    if (!filtered.length) return null;
+    return (
+      filtered.find((p) => p.canonical_id === desktopSelectedId) || filtered[0]
+    );
+  }, [filtered, desktopSelectedId]);
+
   const handleUpdated = (updated: IdentityProfile) => {
     setPeople((prev) =>
       prev.map((p) => (p.canonical_id === updated.canonical_id ? updated : p))
     );
-    setSelected(updated);
+    setMobileSelected((prev) =>
+      prev?.canonical_id === updated.canonical_id ? updated : prev
+    );
+    setDesktopSelectedId(updated.canonical_id);
   };
 
   return (
@@ -108,8 +141,8 @@ export function PeoplePage({ token, onUnauthorized }: PeoplePageProps) {
             type="search"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="搜称呼、外号或相处基调…"
-            className="w-full bg-transparent text-[16px] text-zinc-900 outline-none placeholder:text-zinc-400 dark:text-zinc-50 dark:placeholder:text-zinc-500"
+            placeholder="搜称呼、外号、画像标签或相处基调…"
+            className="w-full bg-transparent text-zinc-900 outline-none placeholder:text-zinc-400 dark:text-zinc-50 dark:placeholder:text-zinc-500"
           />
           {query && (
             <button
@@ -127,13 +160,12 @@ export function PeoplePage({ token, onUnauthorized }: PeoplePageProps) {
           type="button"
           onClick={() => load(true)}
           aria-label="刷新熟人列表"
-          className="surface-card flex h-[46px] w-[46px] shrink-0 items-center justify-center rounded-full text-zinc-600 transition active:scale-95 dark:text-zinc-300"
+          className="surface-card flex h-[46px] w-[46px] shrink-0 items-center justify-center rounded-full text-zinc-600 transition hover:border-black/[0.1] active:scale-95 dark:text-zinc-300 dark:hover:border-white/[0.14]"
         >
           <RefreshCw className={`h-4 w-4 ${refreshing ? "animate-spin" : ""}`} />
         </button>
       </div>
 
-      {/* People Card Grid */}
       {loading ? (
         <div className="surface-card flex items-center justify-center rounded-[24px] py-16 text-[14px] text-zinc-400">
           <Loader2 className="mr-2 h-4 w-4 animate-spin" />
@@ -149,76 +181,193 @@ export function PeoplePage({ token, onUnauthorized }: PeoplePageProps) {
           </p>
           <p className="mt-1 text-[13px] text-zinc-500 dark:text-zinc-400">
             {query
-              ? "换个称呼或外号试试"
+              ? "换个称呼、外号或画像标签试试"
               : "在群聊或私聊互动后，EchoSea 会自动建立人物印象"}
           </p>
         </div>
       ) : (
-        <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2 lg:grid-cols-3">
-          {filtered.map((person) => {
-            const pct = Math.round(person.intimacy * 100);
-            return (
-              <motion.button
-                key={person.canonical_id}
-                type="button"
-                whileTap={{ scale: 0.985 }}
-                transition={{ type: "spring", stiffness: 360, damping: 32 }}
-                onClick={() => setSelected(person)}
-                className="surface-card group flex w-full flex-col gap-3 rounded-[22px] p-4 text-left transition hover:shadow-md"
-              >
-                <div className="flex items-center gap-3">
-                  <PersonAvatar person={person} />
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center justify-between gap-2">
-                      <h3 className="truncate text-[16px] font-semibold tracking-tight text-zinc-900 dark:text-zinc-50">
-                        {person.primary_alias}
-                      </h3>
-                      <span className="tabular-nums shrink-0 text-[12px] font-medium text-zinc-500 dark:text-zinc-400">
-                        亲密 {pct}%
-                      </span>
-                    </div>
+        <>
+          {/* Mobile / Tablet Card Grid (< lg) */}
+          <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2 lg:hidden">
+            {filtered.map((person) => {
+              const pct = Math.round(person.intimacy * 100);
+              const tags = person.portrait_json?.tags || [];
+              return (
+                <motion.button
+                  key={person.canonical_id}
+                  type="button"
+                  whileTap={{ scale: 0.985 }}
+                  transition={{ type: "spring", stiffness: 360, damping: 32 }}
+                  onClick={() => setMobileSelected(person)}
+                  className="surface-card group flex w-full flex-col gap-3 rounded-[22px] p-4 text-left transition hover:shadow-md"
+                >
+                  <div className="flex items-center gap-3">
+                    <PersonAvatar person={person} />
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <h3 className="truncate text-[16px] font-semibold tracking-tight text-zinc-900 dark:text-zinc-50">
+                          {person.primary_alias}
+                        </h3>
+                        <span className="tabular-nums shrink-0 text-[12px] font-medium text-zinc-500 dark:text-zinc-400">
+                          亲密 {pct}%
+                        </span>
+                      </div>
 
-                    {/* Slim Intimacy Bar */}
-                    <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-black/[0.06] dark:bg-white/[0.08]">
-                      <div
-                        style={{ width: `${Math.max(4, pct)}%` }}
-                        className="h-full rounded-full bg-gradient-to-r from-amber-400 via-orange-400 to-rose-400 transition-all duration-300"
-                      />
+                      <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-black/[0.06] dark:bg-white/[0.08]">
+                        <div
+                          style={{ width: `${Math.max(4, pct)}%` }}
+                          className="h-full rounded-full bg-gradient-to-r from-amber-400 via-orange-400 to-rose-400 transition-all duration-300"
+                        />
+                      </div>
                     </div>
                   </div>
+
+                  {(person.nicknames?.length > 0 || tags.length > 0) && (
+                    <div className="flex flex-wrap gap-1.5">
+                      {(person.nicknames || []).slice(0, 3).map((alias) => (
+                        <span
+                          key={alias}
+                          className="rounded-full bg-black/[0.045] px-2.5 py-0.5 text-[12px] text-zinc-600 dark:bg-white/[0.07] dark:text-zinc-300"
+                        >
+                          {alias}
+                        </span>
+                      ))}
+                      {tags.slice(0, 2).map((t) => (
+                        <span
+                          key={t}
+                          className="rounded-full bg-sky-500/10 px-2.5 py-0.5 text-[12px] text-sky-700 dark:bg-sky-400/15 dark:text-sky-300"
+                        >
+                          #{t}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+
+                  <p className="line-clamp-2 text-[13px] leading-relaxed text-zinc-500 dark:text-zinc-400">
+                    {person.profile_summary ||
+                      person.interaction_style ||
+                      "点击查看结构化画像、跨群记忆与编辑相处基调"}
+                  </p>
+                </motion.button>
+              );
+            })}
+          </div>
+
+          {/* Desktop macOS Master-Detail Split View (>= lg) */}
+          <div className="hidden items-start gap-5 lg:grid lg:grid-cols-12">
+            {/* Left Master List */}
+            <div className="surface-card sticky top-6 flex max-h-[calc(100dvh-160px)] flex-col overflow-hidden rounded-[24px] lg:col-span-4">
+              <div className="flex items-center justify-between border-b border-black/[0.05] px-4 py-3 dark:border-white/[0.07]">
+                <span className="text-[13px] font-semibold text-zinc-800 dark:text-zinc-100">
+                  熟人名录
+                </span>
+                <span className="tabular-nums text-[12px] text-zinc-400">
+                  {filtered.length} 位
+                </span>
+              </div>
+              <div className="min-h-0 flex-1 space-y-1 overflow-y-auto p-2.5">
+                {filtered.map((person) => {
+                  const pct = Math.round(person.intimacy * 100);
+                  const active =
+                    desktopSelected?.canonical_id === person.canonical_id;
+                  const tagCount = person.portrait_json?.tags?.length ?? 0;
+                  return (
+                    <button
+                      key={person.canonical_id}
+                      type="button"
+                      onClick={() => setDesktopSelectedId(person.canonical_id)}
+                      className={`flex w-full items-center gap-3 rounded-[16px] p-3 text-left transition ${
+                        active
+                          ? "bg-zinc-900 text-white shadow-sm dark:bg-zinc-100 dark:text-zinc-950"
+                          : "hover:bg-black/[0.04] dark:hover:bg-white/[0.05]"
+                      }`}
+                    >
+                      <PersonAvatar person={person} size="sm" />
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="truncate text-[14px] font-semibold">
+                            {person.primary_alias}
+                          </span>
+                          <span
+                            className={`tabular-nums shrink-0 text-[11.5px] font-medium ${
+                              active
+                                ? "text-white/75 dark:text-zinc-950/70"
+                                : "text-zinc-500 dark:text-zinc-400"
+                            }`}
+                          >
+                            {pct}%
+                          </span>
+                        </div>
+                        <div className="mt-1.5 h-1 w-full overflow-hidden rounded-full bg-black/[0.08] dark:bg-white/[0.1]">
+                          <div
+                            style={{ width: `${Math.max(4, pct)}%` }}
+                            className={`h-full rounded-full ${
+                              active
+                                ? "bg-amber-400"
+                                : "bg-gradient-to-r from-amber-400 to-rose-400"
+                            }`}
+                          />
+                        </div>
+                        <p
+                          className={`mt-1 truncate text-[11.5px] ${
+                            active
+                              ? "text-white/70 dark:text-zinc-950/65"
+                              : "text-zinc-400 dark:text-zinc-500"
+                          }`}
+                        >
+                          {person.profile_summary ||
+                            person.interaction_style ||
+                            (tagCount > 0 ? `${tagCount} 个画像标签` : person.canonical_id)}
+                        </p>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Right Inspector Detail Pane */}
+            <div className="surface-card rounded-[24px] p-6 lg:col-span-8">
+              {desktopSelected ? (
+                <div className="space-y-5">
+                  <div className="flex items-center justify-between gap-4 border-b border-black/[0.05] pb-4 dark:border-white/[0.07]">
+                    <div className="flex min-w-0 items-center gap-3.5">
+                      <PersonAvatar person={desktopSelected} size="lg" />
+                      <div className="min-w-0">
+                        <h3 className="truncate text-[20px] font-semibold tracking-tight text-zinc-900 dark:text-zinc-50">
+                          {desktopSelected.primary_alias}
+                        </h3>
+                        <p className="mt-0.5 truncate text-[12.5px] text-zinc-500 dark:text-zinc-400">
+                          ID · {desktopSelected.canonical_id}
+                        </p>
+                      </div>
+                    </div>
+                    <div className="shrink-0 text-right">
+                      <div className="text-[11px] text-zinc-400">当前亲密度</div>
+                      <div className="tabular-nums text-[22px] font-semibold text-zinc-900 dark:text-zinc-50">
+                        {Math.round(desktopSelected.intimacy * 100)}%
+                      </div>
+                    </div>
+                  </div>
+
+                  <PersonDetailPanel
+                    person={desktopSelected}
+                    token={token}
+                    onUpdated={handleUpdated}
+                    onUnauthorized={onUnauthorized}
+                  />
                 </div>
-
-                {person.nicknames && person.nicknames.length > 0 && (
-                  <div className="flex flex-wrap gap-1.5">
-                    {person.nicknames.slice(0, 5).map((alias) => (
-                      <span
-                        key={alias}
-                        className="rounded-full bg-black/[0.045] px-2.5 py-0.5 text-[12px] text-zinc-600 dark:bg-white/[0.07] dark:text-zinc-300"
-                      >
-                        {alias}
-                      </span>
-                    ))}
-                    {person.nicknames.length > 5 && (
-                      <span className="rounded-full bg-black/[0.03] px-2 py-0.5 text-[11px] text-zinc-400 dark:bg-white/[0.05]">
-                        +{person.nicknames.length - 5}
-                      </span>
-                    )}
-                  </div>
-                )}
-
-                <p className="line-clamp-2 text-[13px] leading-relaxed text-zinc-500 dark:text-zinc-400">
-                  {person.interaction_style || "点击查看跨群记忆与编辑相处基调"}
-                </p>
-              </motion.button>
-            );
-          })}
-        </div>
+              ) : null}
+            </div>
+          </div>
+        </>
       )}
 
+      {/* Mobile Inspector Sheet */}
       <PersonInspectorSheet
-        person={selected}
+        person={mobileSelected}
         token={token}
-        onClose={() => setSelected(null)}
+        onClose={() => setMobileSelected(null)}
         onUpdated={handleUpdated}
         onUnauthorized={onUnauthorized}
       />
