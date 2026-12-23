@@ -252,6 +252,59 @@ class RedisSensoryCache:
         await self._redis.delete(self.key("sleep_unread", channel_id))
         await self._redis.srem(self.key("sleep_unread", "channels"), channel_id)
 
+    # --- Runtime Controls Persistence (no expiry; survives container restarts) ---
+    async def save_runtime_controls(self, controls: dict[str, Any]) -> None:
+        await self._redis.set(
+            self.key("runtime_controls"),
+            json.dumps(controls, ensure_ascii=False),
+        )
+
+    async def load_runtime_controls(self) -> dict[str, Any] | None:
+        raw = await self._redis.get(self.key("runtime_controls"))
+        if not raw:
+            return None
+        try:
+            parsed = json.loads(raw)
+            return parsed if isinstance(parsed, dict) else None
+        except json.JSONDecodeError:
+            return None
+
+    # --- Channel Mute Countdown Persistence (TTL = remaining + 60s) ---
+    async def save_channel_mute(
+        self,
+        channel_id: str,
+        data: dict[str, Any],
+        *,
+        ttl_seconds: int,
+    ) -> None:
+        mute_key = self.key("channel_mute", channel_id)
+        ch_set = self.key("channel_mute", "channels")
+        ttl = max(60, int(ttl_seconds))
+        await self._redis.set(mute_key, json.dumps(data, ensure_ascii=False), ex=ttl)
+        await self._redis.sadd(ch_set, channel_id)
+
+    async def clear_channel_mute(self, channel_id: str) -> None:
+        await self._redis.delete(self.key("channel_mute", channel_id))
+        await self._redis.srem(self.key("channel_mute", "channels"), channel_id)
+
+    async def load_all_channel_mutes(self) -> dict[str, dict[str, Any]]:
+        ch_set = self.key("channel_mute", "channels")
+        channels = await self._redis.smembers(ch_set)
+        result: dict[str, dict[str, Any]] = {}
+        for cid in channels or []:
+            cid_s = str(cid)
+            raw = await self._redis.get(self.key("channel_mute", cid_s))
+            if not raw:
+                await self._redis.srem(ch_set, cid_s)
+                continue
+            try:
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict):
+                    result[cid_s] = parsed
+            except json.JSONDecodeError:
+                await self._redis.srem(ch_set, cid_s)
+        return result
+
     async def close(self) -> None:
         close_fn = getattr(self._redis, "aclose", None) or getattr(self._redis, "close", None)
         if close_fn is not None:

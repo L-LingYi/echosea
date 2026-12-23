@@ -411,6 +411,8 @@ class EchoSeaRuntime:
         loaded = await self._storage.load_state()
         if loaded is not None:
             self.state = loaded
+        await self._load_runtime_controls()
+        await self._load_channel_mutes()
         await self._load_daily_tokens()
         await self._load_day_events()
         await self._load_day_summaries()
@@ -583,6 +585,156 @@ class EchoSeaRuntime:
         self._buffer.push(enriched)
         self._schedule_debounce(enriched.channel_id)
 
+    @staticmethod
+    def _is_mute_send_error(err: str) -> bool:
+        low = (err or "").lower()
+        return (
+            "result=120" in low
+            or "retcode=120" in low
+            or "'result': 120" in low
+            or '"result": 120' in low
+            or "禁言" in err
+        )
+
+    def _apply_short_mute_fallback(
+        self,
+        channel_id: str,
+        now: datetime,
+        *,
+        seconds: int = 600,
+        reason: str = "result=120",
+    ) -> datetime:
+        """Set a short mute fallback on send failure (e.g. result=120) without shortening an existing mute."""
+        fallback_until = now + timedelta(seconds=max(60, int(seconds)))
+        existing_until = self._channel_muted_until.get(channel_id)
+        if existing_until is not None and existing_until >= fallback_until:
+            return existing_until
+        info = {
+            "operator_id": "",
+            "operator_name": "系统兜底",
+            "duration": max(60, int(seconds)),
+            "banned_at": now,
+            "is_whole_ban": False,
+            "fallback_reason": reason[:120],
+        }
+        self._channel_muted_until[channel_id] = fallback_until
+        self._channel_mute_info[channel_id] = info
+        self._spawn(self._persist_channel_mute(channel_id, fallback_until, info, now))
+        return fallback_until
+
+    async def _persist_channel_mute(
+        self,
+        channel_id: str,
+        muted_until: datetime,
+        info: dict[str, Any],
+        now: datetime,
+    ) -> None:
+        if self._redis_cache is None or not hasattr(self._redis_cache, "save_channel_mute"):
+            return
+        remaining = max(1, int((muted_until - now).total_seconds()))
+        payload = {
+            "muted_until": muted_until.isoformat(),
+            "operator_id": str(info.get("operator_id") or ""),
+            "operator_name": str(info.get("operator_name") or ""),
+            "duration": int(info.get("duration") or 0),
+            "banned_at": (
+                info["banned_at"].isoformat()
+                if isinstance(info.get("banned_at"), datetime)
+                else str(info.get("banned_at") or "")
+            ),
+            "is_whole_ban": bool(info.get("is_whole_ban")),
+        }
+        try:
+            await self._redis_cache.save_channel_mute(
+                channel_id, payload, ttl_seconds=remaining + 60
+            )
+        except Exception as exc:
+            logger.debug("Failed to persist channel_mute to Redis: %s", exc)
+
+    async def _clear_persisted_channel_mute(self, channel_id: str) -> None:
+        if self._redis_cache is None or not hasattr(self._redis_cache, "clear_channel_mute"):
+            return
+        try:
+            await self._redis_cache.clear_channel_mute(channel_id)
+        except Exception as exc:
+            logger.debug("Failed to clear channel_mute in Redis: %s", exc)
+
+    async def _load_channel_mutes(self) -> None:
+        if self._redis_cache is None or not hasattr(self._redis_cache, "load_all_channel_mutes"):
+            return
+        now = self._clock.now()
+        try:
+            saved = await self._redis_cache.load_all_channel_mutes()
+        except Exception as exc:
+            logger.debug("Failed to load channel_mutes from Redis: %s", exc)
+            return
+        restored = 0
+        for cid, data in (saved or {}).items():
+            raw_until = str(data.get("muted_until") or "").strip()
+            if not raw_until:
+                continue
+            try:
+                until = datetime.fromisoformat(raw_until)
+            except ValueError:
+                continue
+            if until <= now:
+                await self._clear_persisted_channel_mute(cid)
+                continue
+            banned_at: datetime | str = str(data.get("banned_at") or "")
+            try:
+                if banned_at:
+                    banned_at = datetime.fromisoformat(banned_at)
+            except ValueError:
+                pass
+            self._channel_muted_until[cid] = until
+            self._channel_mute_info[cid] = {
+                "operator_id": str(data.get("operator_id") or ""),
+                "operator_name": str(data.get("operator_name") or ""),
+                "duration": int(data.get("duration") or 0),
+                "banned_at": banned_at,
+                "is_whole_ban": bool(data.get("is_whole_ban")),
+            }
+            restored += 1
+        if restored:
+            logger.info("[禁言状态恢复] 从 Redis 恢复 %d 个未过期频道禁言", restored)
+
+    async def _persist_runtime_controls(self, controls: dict[str, Any]) -> None:
+        if self._redis_cache is None or not hasattr(self._redis_cache, "save_runtime_controls"):
+            return
+        payload = {
+            "shadow_mode": bool(controls.get("shadow_mode", False)),
+            "qq_guard_enabled": bool(controls.get("qq_guard_enabled", True)),
+            "qzone_enabled": bool(controls.get("qzone_enabled", False)),
+            "proactive_bubble_enabled": bool(controls.get("proactive_bubble_enabled", False)),
+        }
+        try:
+            await self._redis_cache.save_runtime_controls(payload)
+        except Exception as exc:
+            logger.debug("Failed to persist runtime_controls to Redis: %s", exc)
+
+    async def _load_runtime_controls(self) -> None:
+        if self._redis_cache is None or not hasattr(self._redis_cache, "load_runtime_controls"):
+            return
+        try:
+            saved = await self._redis_cache.load_runtime_controls()
+        except Exception as exc:
+            logger.debug("Failed to load runtime_controls from Redis: %s", exc)
+            return
+        if not saved:
+            return
+        self.update_runtime_controls(
+            shadow_mode=bool(saved["shadow_mode"]) if "shadow_mode" in saved else None,
+            qq_guard_enabled=bool(saved["qq_guard_enabled"]) if "qq_guard_enabled" in saved else None,
+            qzone_enabled=bool(saved["qzone_enabled"]) if "qzone_enabled" in saved else None,
+            proactive_bubble_enabled=(
+                bool(saved["proactive_bubble_enabled"])
+                if "proactive_bubble_enabled" in saved
+                else None
+            ),
+            _persist=False,
+        )
+        logger.info("[运行开关恢复] 从 Redis 恢复热开关: %s", saved)
+
     def is_channel_muted(self, channel_id: str, now: datetime | None = None) -> bool:
         """Return True if bot is currently muted in channel_id; auto-clear expired mutes."""
         until = self._channel_muted_until.get(channel_id)
@@ -593,6 +745,7 @@ class EchoSeaRuntime:
             return True
         self._channel_muted_until.pop(channel_id, None)
         self._channel_mute_info.pop(channel_id, None)
+        self._spawn(self._clear_persisted_channel_mute(channel_id))
         return False
 
     async def _resolve_user_readable_name(
@@ -678,14 +831,16 @@ class EchoSeaRuntime:
                 if (is_whole_ban and duration <= 0)
                 else now + timedelta(seconds=max(1, duration))
             )
-            self._channel_muted_until[channel_id] = muted_until
-            self._channel_mute_info[channel_id] = {
+            mute_info = {
                 "operator_id": operator_id,
                 "operator_name": operator_name,
                 "duration": duration,
                 "banned_at": now,
                 "is_whole_ban": is_whole_ban,
             }
+            self._channel_muted_until[channel_id] = muted_until
+            self._channel_mute_info[channel_id] = mute_info
+            self._spawn(self._persist_channel_mute(channel_id, muted_until, mute_info, now))
             existing_task = self._debounce_tasks.pop(channel_id, None)
             if existing_task is not None and not existing_task.done():
                 existing_task.cancel()
@@ -746,6 +901,7 @@ class EchoSeaRuntime:
         if is_self_ban and sub_type == "lift_ban":
             prev_info = self._channel_mute_info.pop(channel_id, None)
             prev_until = self._channel_muted_until.pop(channel_id, None)
+            self._spawn(self._clear_persisted_channel_mute(channel_id))
 
             if (
                 not is_whole_ban
@@ -1446,10 +1602,36 @@ class EchoSeaRuntime:
                     res.interrupted = interrupted
                     res.dropped_by_barge_in = dropped
                     res.feedback_record = fb
+                    res.send_error = getattr(self._speaker, "last_send_error", "")
+
+            send_err = (getattr(res, "send_error", "") or "").strip()
+            if send_err and self._is_mute_send_error(send_err):
+                self._apply_short_mute_fallback(
+                    channel_id,
+                    self._clock.now(),
+                    seconds=600,
+                    reason=send_err[:120],
+                )
+                logger.warning(
+                    "[发送受阻/疑似禁言] 频道=%s | 已启用10分钟静默兜底 | 错误=%s",
+                    channel_id,
+                    send_err[:180],
+                )
 
             if not res.sent_bubbles:
                 dropped_cnt = int(getattr(res.filter_report, "dropped_bubbles", 0) or 0) if res.filter_report is not None else 0
-                if res.interrupted:
+                if send_err:
+                    if self._is_mute_send_error(send_err):
+                        cancel_reason = f"send_blocked_muted({send_err[:120]})"
+                    else:
+                        cancel_reason = f"send_failed({send_err[:120]})"
+                        logger.warning(
+                            "[发送失败] 频道=%s | 规划气泡=%d | 错误=%s",
+                            channel_id,
+                            len(res.planned_bubbles),
+                            send_err[:180],
+                        )
+                elif res.interrupted:
                     cancel_reason = "barge_in(被新消息打断)"
                     logger.info(
                         "[发言取消] 频道=%s | 原因=%s | 规划气泡=%d | 打断丢弃=%d",
@@ -3046,6 +3228,7 @@ class EchoSeaRuntime:
         qq_guard_enabled: bool | None = None,
         qzone_enabled: bool | None = None,
         proactive_bubble_enabled: bool | None = None,
+        _persist: bool = True,
     ) -> dict[str, Any]:
         """Hot-toggle runtime safety switches without restarting the daemon."""
         if shadow_mode is not None:
@@ -3065,6 +3248,8 @@ class EchoSeaRuntime:
             self.proactive_bubble_enabled = bool(proactive_bubble_enabled)
 
         snapshot = self.runtime_status()
+        if _persist:
+            self._spawn(self._persist_runtime_controls(snapshot))
         self.event_bus.publish(
             kind="state",
             payload={

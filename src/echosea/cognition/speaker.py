@@ -59,6 +59,7 @@ class SpeakResult:
     feedback_record: UtteranceFeedback | None = None
     raw_text: str = ""
     voice_mode_active: bool = False
+    send_error: str = ""
 
 
 def _strip_code_fence(text: str) -> str:
@@ -249,6 +250,7 @@ class SpeakerEngine:
             known_aliases=aliases,
             intimacy=1.0,
         )
+        self.last_send_error: str = ""
 
     async def _default_pause(self, bubble: str) -> None:
         await asyncio.sleep(min(1.8, 0.35 + len(bubble) * 0.04))
@@ -387,6 +389,7 @@ class SpeakerEngine:
             feedback_record=feedback,
             raw_text=resp.text,
             voice_mode_active=voice_mode_active,
+            send_error=self.last_send_error,
         )
 
     async def deliver_text_bubbles(
@@ -402,6 +405,7 @@ class SpeakerEngine:
         sent: list[str] = []
         dropped_barge: list[str] = []
         interrupted = False
+        self.last_send_error = ""
         valid_reply_ids = {
             e.event_id
             for e in (*batch.recent_history, *batch.events)
@@ -426,6 +430,7 @@ class SpeakerEngine:
                     )
                 )
             except Exception as exc:
+                self.last_send_error = str(exc)
                 logger.warning("send_bubble failed on %s (idx=%d): %s", batch.channel_id, idx, exc)
                 break
             sent.append(text)

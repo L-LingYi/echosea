@@ -444,6 +444,7 @@ class DreamConsolidator:
             return report
 
         lessons = await self._storage.list_recent_lessons(channel_id, limit=5)
+        approved_proposals = await self._storage.list_proposals(status="approved")
 
         def _fmt_sender(ev: UnifiedEvent) -> str:
             if str(ev.event_id or "").startswith("bot-") or (
@@ -467,10 +468,16 @@ class DreamConsolidator:
             if day_summary.strip()
             else ""
         )
+        approved_prop_lines = "\n".join(
+            f"- {p.proposed_change}"
+            for p in approved_proposals
+            if (p.proposed_change or "").strip()
+        )
         user_prompt = (
             f"{summary_block}"
             f"[今日对话记录]\n{log_lines or '无'}\n\n"
-            f"[今日避坑反思]\n{lesson_lines or '无'}"
+            f"[今日避坑反思]\n{lesson_lines or '无'}\n\n"
+            f"[当前已生效的长期人设提案]\n{approved_prop_lines or '无'}"
         )
 
         resp = await self._router.complete(
