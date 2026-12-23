@@ -1,4 +1,4 @@
-﻿"""Resident asyncio cognitive runtime wiring SnowLuma, cognition loop, stickers, feedback, surf, dream, proactive bubble, and EventBus."""
+"""Resident asyncio cognitive runtime wiring SnowLuma, cognition loop, stickers, feedback, surf, dream, proactive bubble, and EventBus."""
 
 import asyncio
 import inspect
@@ -413,6 +413,7 @@ class EchoSeaRuntime:
             self.state = loaded
         await self._load_runtime_controls()
         await self._load_channel_mutes()
+        await self._load_proactive_cooldowns()
         await self._load_daily_tokens()
         await self._load_day_events()
         await self._load_day_summaries()
@@ -734,6 +735,83 @@ class EchoSeaRuntime:
             _persist=False,
         )
         logger.info("[运行开关恢复] 从 Redis 恢复热开关: %s", saved)
+
+    async def _is_proactive_cue_used(self, cue_id: str) -> bool:
+        if cue_id in self._used_proactive_ids:
+            return True
+        if self._redis_cache is not None and hasattr(self._redis_cache, "is_proactive_used"):
+            try:
+                used = await self._redis_cache.is_proactive_used(cue_id)
+                if used:
+                    self._used_proactive_ids.add(cue_id)
+                    return True
+            except Exception as exc:
+                logger.debug("Failed to check proactive_used in Redis: %s", exc)
+        return False
+
+    async def _mark_proactive_cue_used(self, cue_id: str) -> None:
+        self._used_proactive_ids.add(cue_id)
+        if self._redis_cache is not None and hasattr(self._redis_cache, "mark_proactive_used"):
+            try:
+                await self._redis_cache.mark_proactive_used(cue_id)
+            except Exception as exc:
+                logger.debug("Failed to persist proactive_used to Redis: %s", exc)
+
+    async def _persist_proactive_cooldown(
+        self, channel_id: str, until: datetime, now: datetime
+    ) -> None:
+        if self._redis_cache is None or not hasattr(self._redis_cache, "save_proactive_cooldown"):
+            return
+        remaining = max(1, int((until - now).total_seconds()))
+        try:
+            await self._redis_cache.save_proactive_cooldown(
+                channel_id, until.isoformat(), ttl_seconds=remaining + 60
+            )
+        except Exception as exc:
+            logger.debug("Failed to persist proactive_cooldown to Redis: %s", exc)
+
+    async def _clear_persisted_proactive_cooldown(self, channel_id: str) -> None:
+        if self._redis_cache is None or not hasattr(self._redis_cache, "clear_proactive_cooldown"):
+            return
+        try:
+            await self._redis_cache.clear_proactive_cooldown(channel_id)
+        except Exception as exc:
+            logger.debug("Failed to clear proactive_cooldown in Redis: %s", exc)
+
+    def _set_proactive_cooldown(
+        self, channel_id: str, until: datetime, now: datetime
+    ) -> datetime:
+        existing = self._proactive_cooldown_until.get(channel_id)
+        final_until = existing if (existing is not None and existing >= until) else until
+        self._proactive_cooldown_until[channel_id] = final_until
+        self._spawn(self._persist_proactive_cooldown(channel_id, final_until, now))
+        return final_until
+
+    async def _load_proactive_cooldowns(self) -> None:
+        if self._redis_cache is None or not hasattr(
+            self._redis_cache, "load_all_proactive_cooldowns"
+        ):
+            return
+        now = self._clock.now()
+        try:
+            saved = await self._redis_cache.load_all_proactive_cooldowns()
+        except Exception as exc:
+            logger.debug("Failed to load proactive_cooldowns from Redis: %s", exc)
+            return
+        restored = 0
+        for cid, raw_until in (saved or {}).items():
+            try:
+                until = datetime.fromisoformat(str(raw_until).strip())
+            except ValueError:
+                await self._clear_persisted_proactive_cooldown(cid)
+                continue
+            if until <= now:
+                await self._clear_persisted_proactive_cooldown(cid)
+                continue
+            self._proactive_cooldown_until[cid] = until
+            restored += 1
+        if restored:
+            logger.info("[主动冒泡冷却恢复] 从 Redis 恢复 %d 个未过期频道冷却", restored)
 
     def is_channel_muted(self, channel_id: str, now: datetime | None = None) -> bool:
         """Return True if bot is currently muted in channel_id; auto-clear expired mutes."""
@@ -1886,8 +1964,9 @@ class EchoSeaRuntime:
                 if is_proactive and (
                     not follow_ups or evaluated.outcome == FeedbackOutcome.COLD_IGNORED
                 ):
-                    until = self._clock.now() + timedelta(hours=self._proactive_cold_cooldown_hours)
-                    self._proactive_cooldown_until[record.channel_id] = until
+                    now_fb = self._clock.now()
+                    until = now_fb + timedelta(hours=self._proactive_cold_cooldown_hours)
+                    until = self._set_proactive_cooldown(record.channel_id, until, now_fb)
                     logger.info(
                         "[主动冒泡退潮] 频道=%s 无人回应 -> 进入 %.1fh 冷场冷却 (至 %s)",
                         record.channel_id,
@@ -2019,11 +2098,16 @@ class EchoSeaRuntime:
         monologue = ""
         cue_context = ""
 
+        chosen_thought_id = ""
         thoughts = await self._storage.list_active_thoughts(channel_id, now)
-        unused_thoughts = [t for t in thoughts if t.thought_id not in self._used_proactive_ids]
+        unused_thoughts = []
+        for t in thoughts:
+            if not await self._is_proactive_cue_used(t.thought_id):
+                unused_thoughts.append(t)
         if unused_thoughts:
             chosen = unused_thoughts[0]
             cue_id = chosen.thought_id
+            chosen_thought_id = chosen.thought_id
             chosen.used_at = now
             monologue = f"突然想起之前惦记的事：{chosen.thought_text}"
             cue_context = (
@@ -2032,11 +2116,10 @@ class EchoSeaRuntime:
             )
         else:
             world_items = await self._storage.list_valid_world_context(now, limit=6)
-            linked = [
-                w
-                for w in world_items
-                if w.related_aliases and w.item_id not in self._used_proactive_ids
-            ]
+            linked = []
+            for w in world_items:
+                if w.related_aliases and not await self._is_proactive_cue_used(w.item_id):
+                    linked.append(w)
             if linked:
                 w = linked[0]
                 cue_id = w.item_id
@@ -2052,8 +2135,10 @@ class EchoSeaRuntime:
 
         lock = self._channel_locks.setdefault(channel_id, asyncio.Lock())
         async with lock:
-            self._used_proactive_ids.add(cue_id)
-            ch_type = "private" if channel_id.startswith("private:") else "group"
+            if chosen_thought_id and hasattr(self._storage, "mark_thought_used"):
+                await self._storage.mark_thought_used(chosen_thought_id, now)
+            await self._mark_proactive_cue_used(cue_id)
+            ch_type = "dm" if channel_id.startswith(("dm:", "private:")) else "group"
             synthetic = UnifiedEvent(
                 event_id=f"proactive-{uuid.uuid4().hex[:8]}",
                 event_type=EventType.MESSAGE,
@@ -2085,6 +2170,9 @@ class EchoSeaRuntime:
                 sent_now = self._clock.now()
                 self.record_bot_bubbles(res.sent_bubbles, sent_now)
                 self._record_bot_day_event(channel_id, res.sent_bubbles, sent_now)
+                self._set_proactive_cooldown(
+                    channel_id, sent_now + timedelta(hours=2), sent_now
+                )
             if not res.sent_bubbles and not res.interrupted:
                 logger.warning(
                     "[主动冒泡截断/空响应] 频道=%s | raw_tail=%r",

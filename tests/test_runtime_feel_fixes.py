@@ -1,4 +1,4 @@
-﻿"""Unit tests for the 4 production runtime & feel fixes:
+"""Unit tests for the 4 production runtime & feel fixes:
 1. send_sticker empty/miss graceful degradation (react_emoji -> speaker)
 2. Speaker empty/truncation WARNING log with raw_tail + 2048 max_tokens & router extra_body
 3. Self-alias & persona anchors awareness without @ mention
@@ -396,7 +396,7 @@ async def test_proactive_bubble_restrained_and_cold_cooldown(
 
     # Wait for delayed feedback (no human follow-up -> triggers 12h cold-room cooldown)
     for _ in range(30):
-        if "group:888" in runtime._proactive_cooldown_until:  # noqa: SLF001
+        if any("[主动冒泡退潮]" in rec.message for rec in caplog.records):
             break
         await asyncio.sleep(0.03)
     assert "group:888" in runtime._proactive_cooldown_until  # noqa: SLF001

@@ -305,6 +305,50 @@ class RedisSensoryCache:
                 await self._redis.srem(ch_set, cid_s)
         return result
 
+    # --- Proactive Bubble Used Cue IDs (TTL 14 days) & Channel Cooldowns ---
+    async def mark_proactive_used(
+        self, cue_id: str, *, ttl_seconds: int = 14 * 86400
+    ) -> None:
+        await self._redis.set(
+            self.key("proactive_used", cue_id),
+            "1",
+            ex=max(60, int(ttl_seconds)),
+        )
+
+    async def is_proactive_used(self, cue_id: str) -> bool:
+        raw = await self._redis.get(self.key("proactive_used", cue_id))
+        return raw is not None
+
+    async def save_proactive_cooldown(
+        self,
+        channel_id: str,
+        until_iso: str,
+        *,
+        ttl_seconds: int,
+    ) -> None:
+        cd_key = self.key("proactive_cooldown", channel_id)
+        ch_set = self.key("proactive_cooldown", "channels")
+        ttl = max(60, int(ttl_seconds))
+        await self._redis.set(cd_key, until_iso, ex=ttl)
+        await self._redis.sadd(ch_set, channel_id)
+
+    async def clear_proactive_cooldown(self, channel_id: str) -> None:
+        await self._redis.delete(self.key("proactive_cooldown", channel_id))
+        await self._redis.srem(self.key("proactive_cooldown", "channels"), channel_id)
+
+    async def load_all_proactive_cooldowns(self) -> dict[str, str]:
+        ch_set = self.key("proactive_cooldown", "channels")
+        channels = await self._redis.smembers(ch_set)
+        result: dict[str, str] = {}
+        for cid in channels or []:
+            cid_s = str(cid)
+            raw = await self._redis.get(self.key("proactive_cooldown", cid_s))
+            if not raw:
+                await self._redis.srem(ch_set, cid_s)
+                continue
+            result[cid_s] = str(raw)
+        return result
+
     async def close(self) -> None:
         close_fn = getattr(self._redis, "aclose", None) or getattr(self._redis, "close", None)
         if close_fn is not None:

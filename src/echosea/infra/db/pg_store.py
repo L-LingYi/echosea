@@ -685,6 +685,11 @@ class PostgresStorage:
                 ),
             )
 
+    async def mark_thought_used(self, thought_id: str, used_at: datetime) -> None:
+        sql = "UPDATE lingering_thoughts SET used_at = %s WHERE thought_id = %s"
+        async with self._pool.connection() as conn:
+            await conn.execute(sql, (used_at, thought_id))
+
     async def list_active_thoughts(
         self, channel_id: str, now: datetime
     ) -> list[LingeringThought]:

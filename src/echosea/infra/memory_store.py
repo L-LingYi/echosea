@@ -196,6 +196,11 @@ class InMemoryStorage:
     async def add_lingering_thought(self, thought: LingeringThought) -> None:
         self._thoughts[thought.thought_id] = thought
 
+    async def mark_thought_used(self, thought_id: str, used_at: datetime) -> None:
+        thought = self._thoughts.get(thought_id)
+        if thought is not None:
+            thought.used_at = used_at
+
     async def list_active_thoughts(
         self, channel_id: str, now: datetime
     ) -> list[LingeringThought]:
