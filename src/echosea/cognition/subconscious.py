@@ -1,7 +1,8 @@
 """Subconscious stream replacing numeric-threshold gatekeepers."""
 
 import json
-from typing import Literal
+from datetime import datetime
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -161,6 +162,73 @@ class SubconsciousStream:
 
         ch_state.apply_interaction(urge_delta=thought.urge_delta, now=now)
         return thought, ctx
+
+    async def evaluate_proactive_cue(
+        self,
+        *,
+        channel_id: str,
+        cue_kind: str,
+        cue_text: str,
+        cue_source: str,
+        recent_history: list[Any],
+        now: datetime,
+    ) -> tuple[bool, str]:
+        """Lightweight subconscious intuition gate before firing a proactive bubble."""
+        hist_lines = []
+        for ev in recent_history[-6:]:
+            who = (
+                ev.sender.primary_alias
+                if getattr(ev, "sender", None) is not None
+                else str((getattr(ev, "raw_meta", None) or {}).get("display_name") or "群友")
+            )
+            txt = (getattr(ev, "text", "") or "").strip()
+            if txt:
+                hist_lines.append(f"- [{ev.timestamp.strftime('%H:%M')}] {who}: {txt[:80]}")
+        hist_block = "\n".join(hist_lines) if hist_lines else "（近期安静，无新对话）"
+
+        sys_prompt = (
+            f"你是「{self._persona_name}」的潜意识直觉把关器。\n"
+            "现在频道安静了一段时间，系统递来一条候选起念，请你以真人的社交直觉判断："
+            "此刻主动往这个频道提这件事，会不会突兀、像打卡、像翻旧账，或者其实完全没必要打扰？\n"
+            "【宁缺毋滥原则】：\n"
+            "- 旧调侃梗、随口玩笑（如发霉草莓、床单、冷笑话）、无现实牵挂的碎碎念、或跟频道气氛不搭的硬聊 -> 必须返回 should_speak=false。\n"
+            "- 只有熟人明确提过的现实牵挂/状态（如发烧生病、面试考试、重要约定）或极契合熟人胃口的新鲜见闻，才可返回 should_speak=true。\n"
+            "- 若 should_speak=true，请写一句自然的第一人称内心起念 monologue（严禁出现“突然想起之前惦记的事”“突然想起来”等程序化打卡模板腔）。\n"
+            '严格输出 JSON：{"should_speak": true或false, "monologue": "自然起念（不开口则留空）", "reason": "简短直觉理由"}'
+        )
+        user_prompt = (
+            f"[当前时间] {now.strftime('%Y-%m-%d %H:%M')}\n"
+            f"[频道] {channel_id}\n"
+            f"[候选起念类型] {cue_kind}\n"
+            f"[候选内容] {cue_text}\n"
+            f"[来源上下文] {cue_source or '无'}\n\n"
+            f"[频道最近几条记录]\n{hist_block}"
+        )
+        resp = await self._router.complete(
+            LLMRequest(
+                channel=BrainChannel.SUBCONSCIOUS,
+                system_prompt=sys_prompt,
+                user_prompt=user_prompt,
+                max_tokens=512,
+                temperature=0.4,
+                expect_json=True,
+            )
+        )
+        data = resp.parsed_json
+        if not isinstance(data, dict):
+            raw = (resp.text or "").strip()
+            if raw.startswith("```"):
+                raw = raw.strip("`").lstrip("json").strip()
+            try:
+                parsed = json.loads(raw)
+                data = parsed if isinstance(parsed, dict) else {}
+            except Exception:
+                data = {}
+        should_speak = data.get("should_speak") is True
+        monologue = str(data.get("monologue") or "").strip()
+        if should_speak and not monologue:
+            monologue = cue_text
+        return should_speak, monologue
 
     async def _invoke(self, system_prompt: str, user_prompt: str) -> SubconsciousThought:
         resp = await self._router.complete(

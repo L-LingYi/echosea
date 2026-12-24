@@ -9,7 +9,7 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from echosea.cognition.prompt_loader import PromptLoader
-from echosea.domain.events import UnifiedEvent
+from echosea.domain.events import EventType, UnifiedEvent
 from echosea.domain.memory import (
     CorePersonaProposal,
     DailyMoodNote,
@@ -441,6 +441,25 @@ class DreamConsolidator:
         report.pruned_identities = await self._cleanup_identities(now)
 
         if not day_events and not day_summary.strip():
+            return report
+
+        def _is_real_human_event(ev: UnifiedEvent) -> bool:
+            if ev.event_type == EventType.SYSTEM:
+                return False
+            eid = str(ev.event_id or "")
+            if eid.startswith(("bot-", "proactive-")):
+                return False
+            if ev.sender is not None and ev.sender.canonical_id == "bot-daidai":
+                return False
+            return True
+
+        human_events = [ev for ev in day_events if _is_real_human_event(ev)]
+        if not human_events and not day_summary.strip():
+            logger.info(
+                "[做梦跳过] 频道=%s 当日无真实人类发言（仅机器人/系统事件 %d 条），跳过巩固避免自我回声",
+                channel_id,
+                len(day_events),
+            )
             return report
 
         lessons = await self._storage.list_recent_lessons(channel_id, limit=5)

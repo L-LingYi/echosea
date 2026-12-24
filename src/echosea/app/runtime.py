@@ -306,6 +306,7 @@ class EchoSeaRuntime:
         self._proactive_min_idle_minutes = float(proactive_min_idle_minutes)
         self._proactive_cold_cooldown_hours = float(proactive_cold_cooldown_hours)
         self._proactive_cooldown_until: dict[str, datetime] = {}
+        self._proactive_awaiting_human: set[str] = set()
         self._used_proactive_ids: set[str] = set()
         self._last_channel_activity: dict[str, datetime] = {}
         self._channel_names: dict[str, str] = {}
@@ -414,6 +415,8 @@ class EchoSeaRuntime:
         await self._load_runtime_controls()
         await self._load_channel_mutes()
         await self._load_proactive_cooldowns()
+        await self._load_proactive_awaiting_human()
+        await self._load_last_dream_date()
         await self._load_daily_tokens()
         await self._load_day_events()
         await self._load_day_summaries()
@@ -463,6 +466,12 @@ class EchoSeaRuntime:
         now = self._clock.now()
         self.last_active_at = now
         self._last_channel_activity[enriched.channel_id] = now
+        if (
+            enriched.event_type == EventType.MESSAGE
+            and not str(enriched.event_id or "").startswith(("bot-", "proactive-"))
+            and (enriched.sender is None or enriched.sender.canonical_id != "bot-daidai")
+        ):
+            self._clear_proactive_awaiting_human(enriched.channel_id)
         try:
             await reset_ignored_streak_on_interaction(
                 self._storage,
@@ -812,6 +821,69 @@ class EchoSeaRuntime:
             restored += 1
         if restored:
             logger.info("[主动冒泡冷却恢复] 从 Redis 恢复 %d 个未过期频道冷却", restored)
+
+    def _mark_proactive_awaiting_human(self, channel_id: str) -> None:
+        self._proactive_awaiting_human.add(channel_id)
+        if self._redis_cache is not None and hasattr(
+            self._redis_cache, "set_proactive_awaiting_human"
+        ):
+            self._spawn(self._persist_proactive_awaiting_human(channel_id, True))
+
+    def _clear_proactive_awaiting_human(self, channel_id: str) -> None:
+        was_waiting = channel_id in self._proactive_awaiting_human
+        self._proactive_awaiting_human.discard(channel_id)
+        if was_waiting and self._redis_cache is not None and hasattr(
+            self._redis_cache, "clear_proactive_awaiting_human"
+        ):
+            self._spawn(self._persist_proactive_awaiting_human(channel_id, False))
+
+    async def _persist_proactive_awaiting_human(
+        self, channel_id: str, awaiting: bool
+    ) -> None:
+        try:
+            if awaiting:
+                await self._redis_cache.set_proactive_awaiting_human(channel_id)
+            else:
+                await self._redis_cache.clear_proactive_awaiting_human(channel_id)
+        except Exception as exc:
+            logger.debug("Failed to persist proactive_awaiting_human: %s", exc)
+
+    async def _load_proactive_awaiting_human(self) -> None:
+        if self._redis_cache is None or not hasattr(
+            self._redis_cache, "load_all_proactive_awaiting_human"
+        ):
+            return
+        try:
+            saved = await self._redis_cache.load_all_proactive_awaiting_human()
+        except Exception as exc:
+            logger.debug("Failed to load proactive_awaiting_human from Redis: %s", exc)
+            return
+        if saved:
+            self._proactive_awaiting_human.update(str(c) for c in saved)
+            logger.info(
+                "[主动冒泡防连扰恢复] 从 Redis 恢复 %d 个等待人类回应频道",
+                len(saved),
+            )
+
+    async def _persist_last_dream_date(self, date_str: str) -> None:
+        if self._redis_cache is None or not hasattr(self._redis_cache, "save_last_dream_date"):
+            return
+        try:
+            await self._redis_cache.save_last_dream_date(date_str)
+        except Exception as exc:
+            logger.debug("Failed to persist last_dream_date to Redis: %s", exc)
+
+    async def _load_last_dream_date(self) -> None:
+        if self._redis_cache is None or not hasattr(self._redis_cache, "load_last_dream_date"):
+            return
+        try:
+            saved = await self._redis_cache.load_last_dream_date()
+        except Exception as exc:
+            logger.debug("Failed to load last_dream_date from Redis: %s", exc)
+            return
+        if saved:
+            self._last_dream_date = str(saved).strip()
+            logger.info("[做梦日期恢复] 从 Redis 恢复 last_dream_date=%s", self._last_dream_date)
 
     def is_channel_muted(self, channel_id: str, now: datetime | None = None) -> bool:
         """Return True if bot is currently muted in channel_id; auto-clear expired mutes."""
@@ -2069,6 +2141,9 @@ class EchoSeaRuntime:
         if self.state.global_state.energy < self._proactive_min_energy:
             return False
 
+        if channel_id in self._proactive_awaiting_human:
+            return False
+
         cooldown_until = self._proactive_cooldown_until.get(channel_id)
         if cooldown_until is not None and now < cooldown_until:
             return False
@@ -2095,7 +2170,9 @@ class EchoSeaRuntime:
 
         # Strictly select personal lingering thought OR acquaintance-linked world item (never generic news)
         cue_id = ""
-        monologue = ""
+        cue_kind = ""
+        cue_text = ""
+        cue_source = ""
         cue_context = ""
 
         chosen_thought_id = ""
@@ -2109,10 +2186,12 @@ class EchoSeaRuntime:
             cue_id = chosen.thought_id
             chosen_thought_id = chosen.thought_id
             chosen.used_at = now
-            monologue = f"突然想起之前惦记的事：{chosen.thought_text}"
+            cue_kind = "余韵牵挂"
+            cue_text = chosen.thought_text
+            cue_source = chosen.evidence_excerpt
             cue_context = (
-                f"[主动冒泡起念（余韵惦记，随口一提即可，别像打卡）]\n"
-                f"- 念头：{chosen.thought_text}\n- 来源记忆：{chosen.evidence_excerpt}"
+                f"[主动起念背景（自然随口聊一句即可，绝不打卡腔或硬提“突然想起”）]\n"
+                f"- 牵挂：{chosen.thought_text}\n- 原话背景：{chosen.evidence_excerpt}"
             )
         else:
             world_items = await self._storage.list_valid_world_context(now, limit=6)
@@ -2123,11 +2202,13 @@ class EchoSeaRuntime:
             if linked:
                 w = linked[0]
                 cue_id = w.item_id
-                monologue = f"刚刷到个跟{'、'.join(w.related_aliases)}有关的：{w.topic}，{w.subjective_take}"
+                cue_kind = "熟人相关见闻"
+                cue_text = f"{w.topic}（{w.subjective_take}）"
+                cue_source = f"相关熟人：{', '.join(w.related_aliases)}"
                 cue_context = (
-                    f"[主动冒泡起念（刷到和熟人相关的见闻，随口吐槽或分享一句，绝不播报新闻）]\n"
+                    f"[主动起念背景（顺口分享或轻吐槽一句，绝不播报新闻）]\n"
                     f"- 相关熟人：{', '.join(w.related_aliases)}\n"
-                    f"- 话题：{w.topic}\n- 主观想法：{w.subjective_take}"
+                    f"- 话题：{w.topic}\n- 个人看法：{w.subjective_take}"
                 )
 
         if not cue_id:
@@ -2138,6 +2219,28 @@ class EchoSeaRuntime:
             if chosen_thought_id and hasattr(self._storage, "mark_thought_used"):
                 await self._storage.mark_thought_used(chosen_thought_id, now)
             await self._mark_proactive_cue_used(cue_id)
+
+            # Subconscious intuition gate: decide whether speaking now feels natural or forced
+            if hasattr(self._subconscious, "evaluate_proactive_cue"):
+                should_speak, monologue = await self._subconscious.evaluate_proactive_cue(
+                    channel_id=channel_id,
+                    cue_kind=cue_kind,
+                    cue_text=cue_text,
+                    cue_source=cue_source,
+                    recent_history=list(recent[-6:]),
+                    now=now,
+                )
+            else:
+                should_speak, monologue = True, cue_text
+
+            if not should_speak:
+                logger.info(
+                    "[主动冒泡潜意识放弃] 频道=%s | 候选=%s | 已消费跳过不打扰",
+                    channel_id,
+                    cue_id,
+                )
+                return False
+
             ch_type = "dm" if channel_id.startswith(("dm:", "private:")) else "group"
             synthetic = UnifiedEvent(
                 event_id=f"proactive-{uuid.uuid4().hex[:8]}",
@@ -2173,6 +2276,7 @@ class EchoSeaRuntime:
                 self._set_proactive_cooldown(
                     channel_id, sent_now + timedelta(hours=2), sent_now
                 )
+                self._mark_proactive_awaiting_human(channel_id)
             if not res.sent_bubbles and not res.interrupted:
                 logger.warning(
                     "[主动冒泡截断/空响应] 频道=%s | raw_tail=%r",
@@ -2805,7 +2909,7 @@ class EchoSeaRuntime:
         profile = IdentityProfile(
             canonical_id=f"auto-{platform}-{uid}",
             primary_alias=alias,
-            nicknames=[],
+            nicknames=[alias] if alias else [],
             platform_bindings={key: alias},
             intimacy=0.25,
             interaction_style="群里慢慢混脸熟的群友",
@@ -3121,6 +3225,7 @@ class EchoSeaRuntime:
                 if not (3 <= now.hour < 5) or self._last_dream_date == today:
                     continue
                 self._last_dream_date = today
+                self._spawn(self._persist_last_dream_date(today))
                 await self.trigger_dream_now()
 
     @staticmethod

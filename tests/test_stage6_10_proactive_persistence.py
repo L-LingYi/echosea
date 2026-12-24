@@ -86,6 +86,9 @@ class ScriptedRouter:
     async def complete(self, req: Any) -> LLMResponse:
         self.calls.append(req)
         if getattr(req, "expect_json", False):
+            if "潜意识直觉把关器" in (getattr(req, "system_prompt", "") or ""):
+                gate = {"should_speak": True, "monologue": "顺口聊一句"}
+                return LLMResponse(text=json.dumps(gate, ensure_ascii=False), parsed_json=gate)
             payload = {
                 "outcome": "cold_ignored",
                 "delta_battery": -2.0,

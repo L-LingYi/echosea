@@ -349,6 +349,42 @@ class RedisSensoryCache:
             result[cid_s] = str(raw)
         return result
 
+    # --- Proactive Awaiting-Human Guard (no TTL; cleared on any real human message) ---
+    async def set_proactive_awaiting_human(self, channel_id: str) -> None:
+        await self._redis.set(self.key("proactive_awaiting_human", channel_id), "1")
+        await self._redis.sadd(self.key("proactive_awaiting_human", "channels"), channel_id)
+
+    async def clear_proactive_awaiting_human(self, channel_id: str) -> None:
+        await self._redis.delete(self.key("proactive_awaiting_human", channel_id))
+        await self._redis.srem(self.key("proactive_awaiting_human", "channels"), channel_id)
+
+    async def load_all_proactive_awaiting_human(self) -> set[str]:
+        ch_set = self.key("proactive_awaiting_human", "channels")
+        channels = await self._redis.smembers(ch_set)
+        result: set[str] = set()
+        for cid in channels or []:
+            cid_s = str(cid)
+            raw = await self._redis.get(self.key("proactive_awaiting_human", cid_s))
+            if raw is not None:
+                result.add(cid_s)
+            else:
+                await self._redis.srem(ch_set, cid_s)
+        return result
+
+    # --- Last Dream Date Persistence (TTL 48h; prevents duplicate dream on 03:00-05:00 restarts) ---
+    async def save_last_dream_date(
+        self, date_str: str, *, ttl_seconds: int = 48 * 3600
+    ) -> None:
+        await self._redis.set(
+            self.key("last_dream_date"),
+            str(date_str),
+            ex=max(3600, int(ttl_seconds)),
+        )
+
+    async def load_last_dream_date(self) -> str:
+        raw = await self._redis.get(self.key("last_dream_date"))
+        return str(raw).strip() if raw else ""
+
     async def close(self) -> None:
         close_fn = getattr(self._redis, "aclose", None) or getattr(self._redis, "close", None)
         if close_fn is not None:

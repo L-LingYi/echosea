@@ -63,6 +63,9 @@ class _ScriptedRouter:
         self.requests.append(request)
         if request.channel == BrainChannel.MAIN:
             return LLMResponse(text=self._speaker_raw, parsed_json=None, model_used="stub-main")
+        if "潜意识直觉把关器" in request.system_prompt:
+            gate = {"should_speak": True, "monologue": "顺口问问露营咋样了"}
+            return LLMResponse(text=json.dumps(gate, ensure_ascii=False), parsed_json=gate, model_used="stub-gate")
         if "delta_battery" in request.system_prompt or "lesson_note" in request.system_prompt:
             fb = {
                 "outcome": self._feedback_outcome,
